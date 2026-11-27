@@ -18,11 +18,15 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly ICondition condition;
     private readonly IFramework framework;
     private readonly IPluginLog log;
+    private readonly IDataManager presetData;
     private readonly ICallGateProvider<bool> busyProvider;
     private readonly ICallGateProvider<bool> sceneProvider;
     private readonly ICallGateSubscriber<bool> studioTransition;
     private readonly CancellationTokenSource lifetime = new();
     private bool open;
+    private bool selectTower;
+    private enum CaptureMode { Manual, Automatic, Fixed }
+    private CaptureMode captureMode = CaptureMode.Manual;
     private bool towerByDuration = true;
     private float towerSeconds = 4;
     private int towerFrames = 240;
@@ -33,10 +37,20 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private sealed class CaptureJob(bool tower, string notice)
     {
-        internal bool Tower { get; } = tower;
+        internal bool Tower => tower || TowerTake != null;
         internal volatile string Notice = notice;
         internal volatile string? RawIndex;
         internal volatile bool UsingScene;
+        internal volatile bool CanCancel;
+        internal volatile bool CancelRequested;
+        internal volatile bool StopRequested;
+        internal volatile bool ManualRecordingAcknowledged;
+        internal bool ManualStop;
+        internal bool AutoStart;
+        internal bool FromSavedRecording;
+        internal bool HasImporter;
+        internal bool RetryUseful = true;
+        internal string? Detail;
         internal FanSequenceRecording? Fan;
         internal TowerRecording? TowerTake;
         internal Task<string?> Work = null!;
@@ -44,7 +58,8 @@ public sealed partial class Plugin : IDalamudPlugin
     }
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IClientState client, ICondition condition,
-        IFramework framework, IPluginLog log)
+        IFramework framework, IPluginLog log, IKeyState keys, ITextureProvider textures, IDataManager presetData,
+        IGameGui gameGui, IObjectTable objects)
     {
         this.pi = pi;
         this.commands = commands;
@@ -52,12 +67,22 @@ public sealed partial class Plugin : IDalamudPlugin
         this.condition = condition;
         this.framework = framework;
         this.log = log;
+        this.presetData = presetData;
+        verificationGameGui = gameGui;
+        verificationObjects = objects;
+        InitializePresets();
+        this.keys = keys;
+        this.reviewTextures = textures;
+        shortcutSettings = pi.GetPluginConfig() as RecorderShortcutSettings ?? new RecorderShortcutSettings();
         studioTransition = pi.GetIpcSubscriber<bool>("RoundTableStudio.IsTransitioning");
         busyProvider = pi.GetIpcProvider<bool>("VfxRecorder.IsBusy");
         busyProvider.RegisterFunc(IsBusy);
         sceneProvider = pi.GetIpcProvider<bool>("VfxRecorder.IsUsingScene");
         sceneProvider.RegisterFunc(IsUsingScene);
-        commands.AddHandler("/vfxrec", new CommandInfo((_, _) => Show()) { HelpMessage = "打开 VFX Recorder 特效录制面板。" });
+        commands.AddHandler("/vfxrec", new CommandInfo((_, args) => HandleCommand(args))
+        {
+            HelpMessage = "打开特效录制面板。start [fan|tower] 手动开始，stop 停止并保存，toggle 切换录制。"
+        });
         pi.UiBuilder.Draw += Draw;
         pi.UiBuilder.OpenMainUi += Show;
         framework.Update += Update;
@@ -65,9 +90,9 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void Show() => open = true;
 
-    private bool IsBusy() => job != null || RendererFrameBusy;
+    private bool IsBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy;
 
-    private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy;
+    private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene;
 
     private bool StudioTransitioning()
     {
@@ -81,68 +106,123 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void Draw()
     {
+        PollShortcut();
+        savedDialogs.Draw();
         if (!open) return;
+        ImGui.SetNextWindowSize(new System.Numerics.Vector2(560, 520), ImGuiCond.FirstUseEver);
         bool visible = ImGui.Begin("VFX Recorder / 特效录制", ref open);
         if (visible)
         {
-            bool canBegin = CanBegin();
-            ImGui.TextWrapped("先取景，看到采集请求已发出的提示后再施放蓝扇或播放 m0119 地面预览。");
-            ImGui.BeginDisabled(!canBegin);
-            if (ImGui.Button("录制蓝扇")) BeginCapture(false);
-
-            ImGui.Separator();
-            ImGui.TextUnformatted("m0119 分摊塔");
-            if (ImGui.RadioButton("按时长", towerByDuration)) towerByDuration = true;
-            ImGui.SameLine();
-            if (ImGui.RadioButton("固定帧数", !towerByDuration)) towerByDuration = false;
-            int count;
-            if (towerByDuration)
-            {
-                if (ImGui.InputFloat("时长（秒）", ref towerSeconds, 0.5f, 1, "%.3f"))
-                    towerSeconds = float.IsFinite(towerSeconds)
-                        ? Math.Clamp(towerSeconds, (float)TowerSequence.MinFrames / TowerSequence.Fps,
-                            (float)TowerSequence.MaxFrames / TowerSequence.Fps)
-                        : 4;
-                count = Math.Clamp((int)MathF.Round(towerSeconds * TowerSequence.Fps, MidpointRounding.AwayFromZero),
-                    TowerSequence.MinFrames, TowerSequence.MaxFrames);
-            }
-            else
-            {
-                if (ImGui.InputInt("采样帧数", ref towerFrames))
-                    towerFrames = Math.Clamp(towerFrames, TowerSequence.MinFrames, TowerSequence.MaxFrames);
-                count = towerFrames;
-            }
-            ImGui.TextUnformatted(FormattableString.Invariant($"{count} 帧 · 60 Hz · {count / (double)TowerSequence.Fps:F3} 秒"));
-            if (ImGui.Button("录制分摊塔")) BeginCapture(true, count);
+            ImGui.BeginDisabled(IsBusy());
+            DrawPresetPicker();
             ImGui.EndDisabled();
-            if (!client.IsLoggedIn) ImGui.TextWrapped("请先登录角色。");
+            if (pickedPreset is { CaptureKind: PresetCaptureKind.Unverified } candidate) DrawPresetVerification(candidate);
+            if (SelectedPresetCanRecord && job == null) DrawCaptureControls();
             DrawResult();
-            DrawRendererFrame();
+            ImGui.BeginDisabled(VerificationBusy);
+            DrawReview();
+            ImGui.EndDisabled();
+            if (ImGui.TreeNode("更多操作"))
+            {
+                if (!IsBusy()) DrawSavedRecording();
+                if (job == null && result is { } last)
+                {
+                    if (last.RawIndex is { } raw)
+                    {
+                        ImGui.TextWrapped(raw);
+                        if (ImGui.Button("打开原始录制目录")) OpenDirectory(Path.GetDirectoryName(raw)!);
+                        ImGui.SameLine();
+                        if (ImGui.Button("复制原始索引路径")) ImGui.SetClipboardText(raw);
+                    }
+                    if (last.Detail is { } detail)
+                    {
+                        ImGui.TextWrapped(detail);
+                        if (ImGui.Button("复制错误详情")) ImGui.SetClipboardText(detail);
+                    }
+                }
+                DrawRendererFrame();
+                ImGui.TreePop();
+            }
         }
         ImGui.End();
+    }
+
+    private void DrawCaptureControls()
+    {
+        ImGui.Separator();
+        ImGui.BeginDisabled(IsBusy());
+        ImGui.TextUnformatted("录制方式");
+        if (ImGui.RadioButton("手动开始 / 停止", captureMode == CaptureMode.Manual)) captureMode = CaptureMode.Manual;
+        ImGui.SameLine();
+        if (ImGui.RadioButton("等特效出现", captureMode == CaptureMode.Automatic)) captureMode = CaptureMode.Automatic;
+        ImGui.SameLine();
+        if (ImGui.RadioButton("立即录一段", captureMode == CaptureMode.Fixed)) captureMode = CaptureMode.Fixed;
+        int count = captureMode == CaptureMode.Manual ? ManualLimit(selectTower) :
+            selectTower ? DrawTowerDuration() : FanSequenceBridge.FrameCount;
+        string duration = FormattableString.Invariant($"按 60 帧/秒采 {count} 帧（约 {count / 60.0:0.##} 秒）");
+        if (captureMode == CaptureMode.Manual)
+        {
+            ImGui.TextWrapped($"看到「正在录制」后播放特效，播完点「停止并保存」。上限 {count} 帧（约 {count / 60} 秒），录满后进入回看。");
+            DrawShortcutSettings();
+        }
+        else ImGui.TextWrapped(captureMode == CaptureMode.Automatic
+            ? $"先保持空场，看到「等待特效」后触发。识别到特效后{duration}。最多等 2 分钟。"
+            : $"发出请求后立即触发特效。采集扩展收到请求后{duration}。");
+        if (captureMode == CaptureMode.Fixed && !selectTower)
+            ImGui.TextWrapped("旧版中央取样模式录 240 个连续游戏画面，时长随游戏帧率变化。");
+        bool canBegin = CanBegin();
+        ImGui.BeginDisabled(!canBegin);
+        if (ImGui.Button(captureMode == CaptureMode.Automatic ? "准备录制" : "开始录制")) BeginCapture(selectTower, count);
+        ImGui.EndDisabled();
+        if (selectTower && captureMode == CaptureMode.Manual) DrawEditorGroundAction();
+        if (!client.IsLoggedIn) ImGui.TextWrapped("登录角色后即可录制。");
+        else if (!canBegin) ImGui.TextWrapped("请等当前切场或采集完成。");
+        ImGui.EndDisabled();
+    }
+
+    private int DrawTowerDuration()
+    {
+        if (ImGui.RadioButton("按时长", towerByDuration)) towerByDuration = true;
+        ImGui.SameLine();
+        if (ImGui.RadioButton("按帧数", !towerByDuration)) towerByDuration = false;
+        if (towerByDuration)
+        {
+            if (ImGui.InputFloat("时长（秒）", ref towerSeconds, 0.5f, 1, "%.3f"))
+                towerSeconds = float.IsFinite(towerSeconds)
+                    ? Math.Clamp(towerSeconds, (float)TowerSequence.MinFrames / TowerSequence.Fps,
+                        (float)TowerSequence.MaxFrames / TowerSequence.Fps) : 4;
+            return Math.Clamp((int)MathF.Round(towerSeconds * TowerSequence.Fps, MidpointRounding.AwayFromZero),
+                TowerSequence.MinFrames, TowerSequence.MaxFrames);
+        }
+        if (ImGui.InputInt("采样帧数", ref towerFrames))
+            towerFrames = Math.Clamp(towerFrames, TowerSequence.MinFrames, TowerSequence.MaxFrames);
+        return towerFrames;
     }
 
     private void DrawResult()
     {
         if (job is { } active)
         {
-            ImGui.TextWrapped(active.Notice);
+            ImGui.Separator();
+            ImGui.TextWrapped(active.StopRequested && active.UsingScene ? "已请求停止，正在等采集扩展保存原始帧。" :
+                active.CancelRequested && active.UsingScene ? "已请求取消，正在等采集扩展结束本次录制。" : active.Notice);
+            if (active.ManualStop && active.UsingScene && !active.StopRequested && !active.CancelRequested && ImGui.Button("停止并保存"))
+                active.StopRequested = true;
+            if (active.CanCancel && active.UsingScene && !active.StopRequested && !active.CancelRequested && ImGui.Button("取消本次录制"))
+                active.CancelRequested = true;
             return;
         }
 
-        if (status.Length != 0) ImGui.TextWrapped(status);
-        if (output is { } directory && ImGui.Button("打开 AE 素材目录")) OpenDirectory(directory);
-        if (result?.RawIndex is { } rawIndex)
+        if (status.Length != 0)
         {
-            ImGui.TextWrapped(rawIndex);
-            if (ImGui.Button("打开原始录制目录")) OpenDirectory(Path.GetDirectoryName(rawIndex)!);
-            ImGui.SameLine();
-            if (ImGui.Button("复制原始索引路径")) ImGui.SetClipboardText(rawIndex);
+            ImGui.Separator();
+            ImGui.TextWrapped(status);
         }
-        if (output == null && result is { CanExport: true } retry)
+        if (output is { } directory && ImGui.Button("打开 AE 素材目录")) OpenDirectory(directory);
+        if (output == null && result is { CanExport: true, RetryUseful: true, ManualStop: false } retry)
         {
             ImGui.BeginDisabled(IsBusy());
-            if (ImGui.Button("重试整理 AE 序列")) BeginCapture(retry.Tower, retry: retry);
+            if (ImGui.Button("重试整理")) BeginCapture(retry.Tower, retry: retry);
             ImGui.EndDisabled();
         }
     }
@@ -159,9 +239,12 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void BeginCapture(bool tower, int count = 0, CaptureJob? retry = null)
     {
-        if (IsBusy() || retry == null && !CanBegin()) return;
-        var capture = new CaptureJob(tower, retry == null ? "正在查找本次游戏的采集信号。" : "正在重新整理 AE 序列。")
+        if (IsBusy() || retry == null && (!SelectedPresetCanRecord || tower != selectTower || !CanBegin())) return;
+        ClearReview();
+        var capture = new CaptureJob(tower, retry == null ? "正在连接采集扩展。" : "正在本机重新整理 AE 素材。")
         {
+            AutoStart = retry == null && captureMode == CaptureMode.Automatic,
+            ManualStop = retry == null && captureMode == CaptureMode.Manual,
             RawIndex = retry?.RawIndex,
             Fan = retry?.Fan,
             TowerTake = retry?.TowerTake,
@@ -182,44 +265,78 @@ public sealed partial class Plugin : IDalamudPlugin
         }
         finally { capture.UsingScene = false; }
 
+        if (capture.ManualStop) return null;
+
         if (capture.TowerTake is { CanExport: true } tower)
         {
-            string? exe = TowerSequence.ToolPath(assembly);
-            if (exe == null) return null;
-            capture.Notice = "原始录制已保存，正在整理分摊塔 AE 序列。";
-            return await TowerSequence.ExportAsync(exe, tower, cancellation).ConfigureAwait(false);
+            bool existing = Directory.Exists(TowerSequence.OutputPath(tower));
+            string? exe = existing ? null : TowerSequence.ToolPath(assembly);
+            if (!existing && exe == null) return null;
+            capture.Notice = "正在本机整理分摊塔 AE 素材。可以移动角色或切换场地，请保持插件开启。";
+            return await TowerSequence.ExportAsync(exe, tower, cancellation, available => capture.HasImporter = available).ConfigureAwait(false);
         }
         if (capture.Fan is not { CanExport: true } fan) return null;
 
         string exporter = FanSequenceExporter.ToolPath(assembly);
-        if (!File.Exists(exporter)) return null;
-        capture.Notice = "原始录制已保存，正在整理蓝扇 AE 序列。";
+        if (!Directory.Exists(FanSequenceExporter.OutputPath(fan)) && !File.Exists(exporter)) return null;
+        capture.Notice = "正在本机整理蓝扇 AE 素材。可以移动角色或切换场地，请保持插件开启。";
         return await FanSequenceExporter.ExportAsync(exporter, fan, cancellation).ConfigureAwait(false);
     }
 
     private static async Task RecordAsync(CaptureJob capture, FileInfo assembly, int count, CancellationToken cancellation)
     {
         var session = FanSequenceBridge.CurrentSession();
+        string effect = capture.Tower ? "分摊塔" : "蓝扇";
+        string perform = capture.Tower ? "单独播放 m0119 分摊塔地面预览" : "施放一次蓝扇";
+        void Requested() => capture.Notice = capture.ManualStop
+            ? "已发出手动录制请求，正在等采集扩展确认起录。"
+            : capture.AutoStart
+            ? "正在确认空场，等到「等待特效」再开始播放或施放。"
+            : $"已发出即时录制请求，请立刻{perform}，保持机位直至采集结束。";
+        void Progress(SequenceSignal signal)
+        {
+            if (capture.ManualStop && signal == SequenceSignal.Capturing)
+                capture.ManualRecordingAcknowledged = true;
+            capture.Notice = capture.ManualStop
+                ? $"正在录制{effect}。现在可以{perform}，结束时点「停止并保存」。最多采 {count} 帧。"
+                : signal == SequenceSignal.WaitingForEffect
+                ? $"等待特效。现在可以{perform}，出现时自动开始。"
+                : capture.Tower
+                    ? "采集中。保持机位，持续播放分摊塔。录满所选帧数会自动停止，塔可以留在场上。"
+                    : $"采集中。已识别{effect}，保持机位，让蓝扇播完并自然消失。录满后自动整理。";
+            capture.CanCancel = true;
+        }
         if (capture.Tower)
         {
             capture.TowerTake = await TowerSequence.RecordAsync(session, count, report =>
             {
                 capture.RawIndex = report;
-                capture.Notice = "已发出采集请求。现在播放 m0119 分摊塔地面预览，保持机位与站位。";
-            }, cancellation).ConfigureAwait(false);
+                Requested();
+            }, cancellation, capture.AutoStart, Progress, () => capture.CancelRequested, capture.ManualStop, () => capture.StopRequested)
+                .ConfigureAwait(false);
             return;
         }
 
-        string exporter = FanSequenceExporter.ToolPath(assembly);
-        capture.Fan = await FanSequenceBridge.RecordAsync(session,
-            () => capture.Notice = "已发出采集请求。现在施放蓝扇，保持机位与站位。",
-            cancellation, FanSequenceExporter.SupportsPaced60(exporter), report => capture.RawIndex = report)
+        bool paced = capture.ManualStop;
+        if (!capture.ManualStop)
+        {
+            string exporter = FanSequenceExporter.ToolPath(assembly);
+            paced = capture.AutoStart ? FanSequenceExporter.SupportsAutoStart(exporter) : FanSequenceExporter.SupportsPaced60(exporter);
+        }
+        if (capture.AutoStart && !paced)
+            throw new InvalidOperationException("请更新蓝扇配套整理工具，或选择「立即录一段」用当前版本录制。");
+        capture.Fan = await FanSequenceBridge.RecordAsync(session, Requested,
+            cancellation, paced, report => capture.RawIndex = report, capture.AutoStart, Progress, () => capture.CancelRequested,
+            capture.ManualStop, () => capture.StopRequested, count)
             .ConfigureAwait(false);
     }
 
     private void Update(IFramework _)
     {
+        UpdatePresetVerification();
         PollRendererFrame();
+        UpdateReview();
+        UpdateEditorGround();
         if (job is not { Work.IsCompleted: true } done) return;
         job = null;
         result = done;
@@ -228,36 +345,93 @@ public sealed partial class Plugin : IDalamudPlugin
         {
             output = done.Work.GetAwaiter().GetResult();
             string? captureStatus = done.Fan?.Status ?? done.TowerTake?.Status;
-            status = output == null
-                ? done.CanExport ? "原始录制已保留。当前插件目录缺少对应的离线整理工具。"
-                    : $"原始索引已保留，录制未完成（{captureStatus}）。"
-                : done.Tower ? "分摊塔 AE 素材已整理，原始文件已保留。"
-                    : captureStatus == "fan_draw_budget_exhausted"
-                        ? $"已用有效片段整理蓝扇 AE 序列。使用 {FanSequenceExporter.Importer} 导入。"
-                        : $"蓝扇 AE 序列已整理。使用 {FanSequenceExporter.Importer} 导入。";
+            if (done.ManualStop && done.CanExport)
+            {
+                int frames = done.Fan?.FrameCount ?? done.TowerTake!.FrameCount;
+                string? reason = done.Fan?.StopReason ?? done.TowerTake?.StopReason;
+                status = frames == 0 ? "录制已结束，未取得可回看的帧。请重新录制。" :
+                    reason == "limit" ? $"达到录制上限，已保存 {frames} 帧。" : $"已读取 {frames} 帧原始录制。";
+                if (frames > 0)
+                {
+                    open = true;
+                    StartReview(done);
+                }
+            }
+            else if (output != null)
+            {
+                string effect = done.Tower ? "分摊塔" : "蓝扇";
+                string material = captureStatus == "fan_draw_budget_exhausted" ? "的可用片段" : "";
+                status = done.Tower && !done.HasImporter
+                    ? "已整理分摊塔素材。此版整理器需要手动导入。打开素材目录，按使用说明将两组 EXR 序列叠加在底图上。"
+                    : $"已整理{effect}{material}。打开素材目录，在 AE 的「文件 → 脚本 → 运行脚本文件」选择「{(done.Tower ? TowerSequence.Importer : FanSequenceExporter.Importer)}」。";
+            }
+            else if (done.CanExport)
+                status = "原始录制已保存。请在插件目录补齐对应的整理工具，再点「重试整理」。";
+            else
+            {
+                status = IncompleteNotice(done.Tower, captureStatus);
+                done.Detail = captureStatus;
+            }
         }
         catch (Exception error)
         {
             bool indexAvailable = File.Exists(done.RawIndex);
-            status = done.CanExport
-                ? $"AE 整理失败，原始录制已保留。{error.GetBaseException().Message}"
-                : indexAvailable ? $"无法验证原始索引，文件已保留。{error.GetBaseException().Message}"
-                    : $"录制未完成。{error.GetBaseException().Message}";
+            string detail = error.GetBaseException().Message;
+            done.Detail = detail;
+            if (done.CanExport && (detail.Contains("No whole fan cycle", StringComparison.OrdinalIgnoreCase) ||
+                detail.Contains("no qualifying native fan draws", StringComparison.OrdinalIgnoreCase) ||
+                detail.Contains("no bracketed, uncropped cast", StringComparison.OrdinalIgnoreCase)))
+            {
+                status = "原始录制已保存，但没有找到一轮完整蓝扇。请等空场再准备录制，施放一次并保持机位直到蓝扇消失。";
+                done.RetryUseful = false;
+            }
+            else if (done.CanExport)
+                status = "AE 素材整理失败，原始录制已保留。在「更多操作」查看错误详情，修正后点「重试整理」。";
+            else if (error is InvalidOperationException or InvalidDataException && detail.Length < 240 &&
+                detail.Any(c => c >= '\u4e00' && c <= '\u9fff') && !detail.Contains(":\\"))
+                status = detail;
+            else if (indexAvailable)
+                status = "原始索引未通过检查。请确认选中同一次录制的索引，并将它和全部逐帧文件放在一起。详情见「更多操作」。";
+            else if (done.FromSavedRecording)
+                status = "无法读取所选录制。请重新选择原始录制目录里的 draws 索引，并将它与本次逐帧文件放在一起。详情见「更多操作」。";
+            else if (error is TimeoutException)
+                status = "没有收到本次录制结果。请确认游戏仍在运行，查看「更多操作」中的详情后再试。";
+            else
+                status = "无法开始或完成本次操作。请在「更多操作」查看详情，确认采集扩展和录制目录可用后重试。";
             if (!indexAvailable) done.RawIndex = null;
             log.Warning(error, "VFX recording or export failed");
         }
     }
 
+    private static string IncompleteNotice(bool tower, string? reason)
+    {
+        string effect = tower ? "m0119 分摊塔地面预览" : "蓝扇";
+        return reason switch
+        {
+            "operation_trigger_timeout" => $"等待结束，2 分钟内没有识别到{effect}。请确认选对特效，再准备录制。",
+            "operation_tower_no_matched_draws" => "这段画面没有识别到分摊塔。请单独播放 m0119 地面预览，再录一次。",
+            "operation_tower_unconfirmed_group" => "记录到相似画面，但未确认完整的分摊塔绘制。请单独播放 m0119 地面预览，再录一次。",
+            "operation_fan_no_neutral_preroll" or "operation_tower_no_neutral_preroll" =>
+                $"镜头开始时{effect}已经出现。请等画面恢复空场，再准备录制。",
+            "cancelled" => "本次录制已取消，可以重新准备录制。",
+            "operation_unsupported_swapchain_size" => "当前游戏画幅超出采集范围。可将游戏分辨率调到 1920 × 1080 后重试。",
+            _ => $"这次{effect}录制未完成。请在「更多操作」查看原因，回到空场后重新录制。",
+        };
+    }
+
     public void Dispose()
     {
         pi.UiBuilder.Draw -= Draw;
+        savedDialogs.Reset();
         pi.UiBuilder.OpenMainUi -= Show;
         framework.Update -= Update;
         commands.RemoveHandler("/vfxrec");
         sceneProvider.UnregisterFunc();
         busyProvider.UnregisterFunc();
+        DisposeReview();
         DisposeRendererFrame();
         lifetime.Cancel();
+        DisposePresetVerification();
         if (job is { } pending)
             _ = pending.Work.ContinueWith(task => { _ = task.Exception; lifetime.Dispose(); },
                 CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);

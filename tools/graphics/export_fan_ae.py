@@ -58,8 +58,9 @@ def export(index, output, replayer, adapter_index=None):
     return result
 
 
-def export_paced(index, output):
+def export_paced(index, output, first=None, last=None, approved_review=None):
     from pack_fan_operations import export as export_operations
+    from operation_review import verify_review
 
     index = index.resolve(strict=True)
     output = output.resolve()
@@ -72,9 +73,11 @@ def export_paced(index, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".fan-export-") as work:
         staged = Path(work) / "sequence"
-        result = export_operations(index, staged, fps=60, whole_cycle=True)
+        result = export_operations(index, staged, fps=60, whole_cycle=not capture.get("manualStopMode", False),
+                                   first=first, last=last)
         if result["nativeIndexSha256"] != hashlib.sha256(source).hexdigest():
             raise ValueError("采集记录在导出期间发生变化。")
+        verify_review(approved_review, result["nativeIndexSha256"], result["sourceFrames"])
         importer = "导入全屏蓝扇.jsx"
         (staged / importer).rename(staged / PLUGIN_IMPORTER)
         guide = staged / "导入说明.txt"
@@ -94,15 +97,29 @@ def main():
             stream.reconfigure(encoding="utf-8", errors="replace")
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--index", required=True, type=Path)
-    cli.add_argument("--out", required=True, type=Path)
+    action = cli.add_mutually_exclusive_group(required=True)
+    action.add_argument("--out", type=Path)
+    action.add_argument("--review", type=Path, help="write a review JSON and labeled preview sheet")
+    cli.add_argument("--first", type=int, help="first raw frame, inclusive and zero-based")
+    cli.add_argument("--last", type=int, help="last raw frame, inclusive and zero-based")
+    cli.add_argument("--approved-review", type=Path, help="verify the selected raw frames against this saved preview")
     cli.add_argument("--replay-exe", type=Path, help="use this native replayer in a source checkout")
     cli.add_argument("--adapter-index", type=int, help="graphics adapter for an archived capture after a driver restart")
     cli.add_argument("--paced-operations", action="store_true", help="export a paced native full-viewport operation capture")
     args = cli.parse_args()
+    if (args.review or args.approved_review or args.first is not None or args.last is not None) and not args.paced_operations:
+        cli.error("Review and raw-frame trim require --paced-operations.")
+    if args.review and (args.approved_review or args.first is not None or args.last is not None):
+        cli.error("Apply --first or --last when exporting with --out.")
     program = Path(sys.executable if getattr(sys, "frozen", False) else __file__)
     try:
+        if args.review:
+            from operation_review import review
+            from pack_fan_operations import inspect_index
+            review(args.index, args.review, inspect_index, fan=True)
+            return
         if args.paced_operations:
-            result = export_paced(args.index, args.out)
+            result = export_paced(args.index, args.out, args.first, args.last, args.approved_review)
         else:
             result = export(args.index, args.out, args.replay_exe or program.with_name("replay_draw_packet.exe"),
                             args.adapter_index)

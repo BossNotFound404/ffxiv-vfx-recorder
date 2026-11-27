@@ -32,9 +32,12 @@
 #include "fan_texture_inventory.hpp"
 #include "draw_packet_inventory.hpp"
 #include "fan_rt0_tiles.hpp"
+#include "operation_trigger.hpp"
 
 using namespace reshade;
 using Microsoft::WRL::ComPtr;
+#include "draw_identity.hpp"
+
 namespace {
 constexpr size_t slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
 constexpr size_t max_rows = 8192;
@@ -206,6 +209,10 @@ std::unordered_map<uint64_t, unsigned> textures;
 std::unordered_map<uint64_t, unsigned> fan_textures;
 std::unordered_map<uint64_t, std::bitset<slots>> shader_slots;
 std::vector<draw> rows;
+std::shared_ptr<draw_identity::frame_cache> identity_cache;
+std::vector<draw_identity::row> identity_rows;
+unsigned identity_indirect_draws = 0;
+unsigned identity_deferred_submissions = 0;
 std::unordered_map<api::command_list *, std::vector<uint64_t>> graphics_queries;
 
 struct idle_present_qpc_window {
@@ -267,6 +274,7 @@ uint64_t thread_cookie() {
 }
 
 void finish_report(api::command_list *list, bool in_present_callback);
+bool waiting_for_operation_trigger();
 
 std::filesystem::path module_path(HMODULE module = nullptr) {
     wchar_t path[32768]{};
@@ -585,14 +593,20 @@ void destroy_device(api::device *device) {
     if (draw_packet_enabled || fan_packet_enabled) dp::forget(device);
 }
 
-D3D11_RENDER_TARGET_BLEND_DESC read_blend(ID3D11DeviceContext *context) {
+D3D11_RENDER_TARGET_BLEND_DESC read_blend(ID3D11DeviceContext *context, draw_identity::row *identity = nullptr) {
     ComPtr<ID3D11BlendState> state;
     context->OMGetBlendState(&state, nullptr, nullptr);
     if (state) {
         D3D11_BLEND_DESC desc{};
         state->GetDesc(&desc);
+        if (identity) {
+            auto &masks = identity->color_write_masks;
+            for (size_t slot = 0; slot < masks.size(); ++slot)
+                masks[slot] = desc.RenderTarget[desc.IndependentBlendEnable ? slot : 0].RenderTargetWriteMask;
+        }
         return desc.RenderTarget[0];
     }
+    if (identity) identity->color_write_masks.fill(D3D11_COLOR_WRITE_ENABLE_ALL);
     return {FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD,
             D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
 }
@@ -713,12 +727,6 @@ std::bitset<Size> bound_slots(Interface *(&bindings)[Size]) {
     return active;
 }
 
-bool stencil_ops_may_write(const D3D11_DEPTH_STENCILOP_DESC &ops) {
-    return ops.StencilFailOp != D3D11_STENCIL_OP_KEEP ||
-           ops.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
-           ops.StencilPassOp != D3D11_STENCIL_OP_KEEP;
-}
-
 void inspect_depth_stencil(ID3D11DeviceContext *context, ID3D11DepthStencilView *view, draw_pipeline &pipeline) {
     ComPtr<ID3D11DepthStencilState> state;
     context->OMGetDepthStencilState(&state, nullptr);
@@ -740,7 +748,8 @@ void inspect_depth_stencil(ID3D11DeviceContext *context, ID3D11DepthStencilView 
                              view_desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
     pipeline.stencil_may_write = has_stencil && !(view_desc.Flags & D3D11_DSV_READ_ONLY_STENCIL) &&
                                  pipeline.stencil_test && desc.StencilWriteMask != 0 &&
-                                 (stencil_ops_may_write(desc.FrontFace) || stencil_ops_may_write(desc.BackFace));
+                                 (draw_identity::stencil_ops_may_write(desc.FrontFace) ||
+                                  draw_identity::stencil_ops_may_write(desc.BackFace));
 }
 
 draw_pipeline inspect_pipeline(ID3D11DeviceContext *context, bool predication) {
@@ -1119,9 +1128,14 @@ bool record_fan_or_tower(api::command_list *list, ID3D11DeviceContext *context, 
 // Detect a native draw callback that straddles an interval boundary. Its
 // membership cannot be reconstructed from a later Present.
 std::atomic<unsigned> active_fan_callbacks{0};
+std::atomic<bool> retire_operation_after_draw{false};
+void finish_retired_operation_after_draw();
 struct counted_fan_callback {
     bool active = false;
-    ~counted_fan_callback() { if (active) --active_fan_callbacks; }
+    ~counted_fan_callback() {
+        if (active && --active_fan_callbacks == 0 && retire_operation_after_draw.load())
+            finish_retired_operation_after_draw();
+    }
 };
 
 bool record(api::command_list *list, const draw_arguments &args) {
@@ -1133,6 +1147,7 @@ bool record(api::command_list *list, const draw_arguments &args) {
     unsigned interval;
     size_t ordinal;
     bool fan, tower;
+    std::shared_ptr<draw_identity::frame_cache> identity_frame;
     {
         std::lock_guard lock(gate);
         if (!recording || !immediate || list->get_device() != immediate->get_device()) return false;
@@ -1141,8 +1156,10 @@ bool record(api::command_list *list, const draw_arguments &args) {
         if (rows.size() >= max_rows) return false;
         fan = fan_active;
         tower = tower_operation_mode;
+        if (identity_cache) identity_frame = identity_cache;
         if (fan && fan_textures.empty()) return false;
         if (tower && textures.empty()) return false;
+        if (tower && waiting_for_operation_trigger() && !tower_ground::could_match(args)) return false;
         if (fan || tower) { ++active_fan_callbacks; callback.active = true; }
         ordinal = size_t(draw_count) + indexed_count;
         interval = presents;
@@ -1166,16 +1183,34 @@ bool record(api::command_list *list, const draw_arguments &args) {
         }
     }
     if (fan || tower) return record_fan_or_tower(list, context, native_scope, args, used_slots, interval, ordinal, reflected, tower);
-    draw row{args, reflected, 0, GetCurrentThreadId(), read_blend(context), {}};
+    std::optional<draw_identity::row> identity_row;
+    if (identity_frame) identity_row.emplace();
+    draw row{args, reflected, 0, GetCurrentThreadId(),
+             read_blend(context, identity_row ? &*identity_row : nullptr), {}};
     std::array<ComPtr<ID3D11Resource>, slots> resources;
     ID3D11ShaderResourceView *views[slots]{};
     context->PSGetShaderResources(0, static_cast<UINT>(slots), views);
+    if (identity_row) {
+        // ReShade reports D3D11 DrawAuto as Draw(0, 0, 0, 0). Its effective
+        // geometry count is unknown without reading the stream-output state.
+        if (!args.indexed && !args.count && !args.instances && !args.first_element && !args.first_instance)
+            draw_identity::set_incomplete(*identity_row, "automatic_draw_arguments_unavailable");
+        try {
+            draw_identity::capture(context, shader.Get(), views, *identity_frame, *identity_row);
+        } catch (const std::bad_alloc &) {
+            draw_identity::set_incomplete(*identity_row, "identity_metadata_allocation_failed");
+        }
+    }
     for (unsigned slot = 0; slot < slots; ++slot) {
         ComPtr<ID3D11ShaderResourceView> view;
         view.Attach(views[slot]);
         if (!view) continue;
         ++row.bound_views;
-        if (used_slots.test(slot)) view->GetResource(&resources[slot]);
+        // The identity binding budget also bounds supplementary legacy
+        // texture matches in this report. Complete rows still cover all slots.
+        const bool recorded_slot = !identity_row ||
+            (!identity_row->ps_srvs.empty() && slot <= identity_row->ps_srvs.back().slot);
+        if (recorded_slot && used_slots.test(slot)) view->GetResource(&resources[slot]);
     }
     std::unique_lock lock(gate);
     if (!recording || immediate != list || presents != interval || rows.size() >= max_rows) return false;
@@ -1183,6 +1218,11 @@ bool record(api::command_list *list, const draw_arguments &args) {
         if (!resources[slot]) continue;
         const auto found = textures.find(reinterpret_cast<uint64_t>(resources[slot].Get()));
         if (found != textures.end()) row.matches.push_back({slot, found->second});
+    }
+    if (identity_row) {
+        identity_rows.push_back(std::move(*identity_row));
+        rows.push_back(std::move(row));
+        return false;
     }
     const auto match = select_capture(row, rows.size() + 1);
     const bool packet_candidate = draw_packet_enabled && match.index >= 0 && matches_packet_layer(row) &&
@@ -1483,6 +1523,7 @@ bool announce_ready() {
     std::ostringstream notice;
     notice << "{\"hostExecutable\":" << std::quoted(host_name()) << ",\"processId\":" << GetCurrentProcessId()
            << ",\"configurationSource\":" << std::quoted(configuration_source);
+    if (pixel_capture_enabled) notice << ",\"drawIdentitySupported\":true";
     if (draw_packet_enabled) notice << ",\"requestedPacketLayer\":" << std::quoted(packet_layer());
     if (fan_enabled) notice << ",\"fanCastSupported\":true,\"fanCastTimeoutMs\":" << fan_timeout_ms
                             << ",\"fanSequenceSupported\":true,\"fanSequenceRequestTokenBound\":true,\"fanSequenceMaxFrames\":" << fan_sequence_max_frames
@@ -1490,11 +1531,13 @@ bool announce_ready() {
                             << ",\"fanSequenceFullTargetSupported\":" << (fan_packet_enabled ? "true" : "false")
                             << ",\"fanSequenceFastFullTargetSupported\":true"
                             << ",\"fanSequencePaced60Supported\":true"
+                            << ",\"fanAutoStartSupported\":true,\"fanManualStopSupported\":true"
                             << ",\"fanLightPacketsSupported\":" << (fan_packet_enabled ? "true" : "false")
                             << ",\"fanCoveragePacketSupported\":" << (fan_packet_enabled ? "true" : "false");
-    if (whole_tower && manual) notice << ",\"towerGroundPaced60Supported\":true,\"towerGroundPaced60MaxFrames\":"
+    if (whole_tower && manual) notice << ",\"towerAutoStartSupported\":true,\"towerManualStopSupported\":true,\"towerGroundPaced60Supported\":true,\"towerGroundPaced60MaxFrames\":"
                                      << tower_ground::max_frames;
-    if (rearm_sidecar) notice << ",\"sessionShot\":" << session_shot;
+    if (fan_enabled || whole_tower) notice << ",\"autoStartTimeoutMs\":" << operation_trigger::timeout_ms;
+    if (!profile_report_base.empty()) notice << ",\"sessionShot\":" << session_shot;
     notice << ",\"token\":" << std::quoted(request_token) << "}\n";
     changes = FindFirstChangeNotificationW(std::filesystem::path(report_path).parent_path().c_str(), FALSE,
                                             FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
@@ -1517,8 +1560,9 @@ void advance_profile_shot() {
     request_token.clear();
 }
 
-enum class arm_request { none, tower, fan, fan_coverage_packet, fan_light_packets, fan_sequence, fan_sequence_full,
-                         fan_sequence_fast, fan_sequence_paced60, tower_ground_paced60, cancel_fan };
+enum class arm_request { none, tower, draw_identity, fan, fan_coverage_packet, fan_light_packets, fan_sequence, fan_sequence_full,
+                         fan_sequence_fast, fan_sequence_paced60, tower_ground_paced60, fan_auto60, tower_auto60,
+                         fan_manual60, tower_manual60, stop_save, cancel_fan };
 
 arm_request read_request() {
     if (changes != INVALID_HANDLE_VALUE) {
@@ -1539,6 +1583,7 @@ arm_request read_request() {
     if (command.substr(0, request_token.size()) != request_token) return arm_request::none;
     const auto suffix = command.substr(request_token.size());
     if (suffix.empty()) return arm_request::tower;
+    if (pixel_capture_enabled && suffix == ":draw-identity") return arm_request::draw_identity;
     if (fan_enabled && suffix == ":fan") return arm_request::fan;
     if (fan_packet_enabled && suffix == ":fan-coverage-packet") return arm_request::fan_coverage_packet;
     if (fan_packet_enabled && suffix == ":fan-light-packets") return arm_request::fan_light_packets;
@@ -1547,27 +1592,42 @@ arm_request read_request() {
     constexpr std::string_view fast_prefix = ":fan-sequence-fast:";
     constexpr std::string_view paced_prefix = ":fan-sequence-paced60:";
     constexpr std::string_view tower_prefix = ":tower-ground-paced60:";
+    constexpr std::string_view fan_auto_prefix = ":fan-auto60:";
+    constexpr std::string_view tower_auto_prefix = ":tower-auto60:";
+    constexpr std::string_view fan_manual_prefix = ":fan-manual60:";
+    constexpr std::string_view tower_manual_prefix = ":tower-manual60:";
+    const bool fan_manual = fan_enabled && suffix.substr(0, fan_manual_prefix.size()) == fan_manual_prefix;
+    const bool tower_manual = whole_tower && suffix.substr(0, tower_manual_prefix.size()) == tower_manual_prefix;
+    const bool fan_auto = fan_enabled && suffix.substr(0, fan_auto_prefix.size()) == fan_auto_prefix;
+    const bool tower_auto = whole_tower && suffix.substr(0, tower_auto_prefix.size()) == tower_auto_prefix;
     const bool full_sequence = suffix.substr(0, full_prefix.size()) == full_prefix;
     const bool fast_sequence = suffix.substr(0, fast_prefix.size()) == fast_prefix;
     const bool paced_sequence = suffix.substr(0, paced_prefix.size()) == paced_prefix;
     const bool tower_sequence = whole_tower && suffix.substr(0, tower_prefix.size()) == tower_prefix;
     if ((fan_packet_enabled && full_sequence) ||
         (fan_enabled && (fast_sequence || paced_sequence || suffix.substr(0, sequence_prefix.size()) == sequence_prefix)) ||
-        tower_sequence) {
-        const auto prefix_size = tower_sequence ? tower_prefix.size() : paced_sequence ? paced_prefix.size() : fast_sequence ? fast_prefix.size() :
+        tower_sequence || fan_auto || tower_auto || fan_manual || tower_manual) {
+        const auto prefix_size = tower_manual ? tower_manual_prefix.size() : fan_manual ? fan_manual_prefix.size() :
+                                 tower_auto ? tower_auto_prefix.size() : fan_auto ? fan_auto_prefix.size() :
+                                 tower_sequence ? tower_prefix.size() : paced_sequence ? paced_prefix.size() : fast_sequence ? fast_prefix.size() :
                                  full_sequence ? full_prefix.size() : sequence_prefix.size();
         const auto number = suffix.substr(prefix_size);
         unsigned frames = 0;
         const auto result = std::from_chars(number.data(), number.data() + number.size(), frames);
         if (result.ec == std::errc{} && result.ptr == number.data() + number.size() &&
-            frames >= 2 && frames <= (tower_sequence ? tower_ground::max_frames : fan_sequence_max_frames)) {
+            frames >= (fan_auto ? 3u : 2u) && frames <= (tower_sequence || tower_auto || tower_manual ? tower_ground::max_frames : fan_sequence_max_frames)) {
             requested_sequence_frames = frames;
+            if (fan_manual) return arm_request::fan_manual60;
+            if (tower_manual) return arm_request::tower_manual60;
+            if (fan_auto) return arm_request::fan_auto60;
+            if (tower_auto) return arm_request::tower_auto60;
             if (tower_sequence) return arm_request::tower_ground_paced60;
             if (paced_sequence) return arm_request::fan_sequence_paced60;
             return fast_sequence ? arm_request::fan_sequence_fast : (full_sequence ? arm_request::fan_sequence_full : arm_request::fan_sequence);
         }
     }
     if ((fan_enabled || whole_tower) && suffix == ":cancel") return arm_request::cancel_fan;
+    if ((fan_enabled || whole_tower) && suffix == ":stop-save") return arm_request::stop_save;
     return arm_request::none;
 }
 
@@ -1695,7 +1755,8 @@ void write_fan_light_packets(std::ostringstream &out) {
 
 template<class Captures>
 void write_events(std::ostringstream &out, const std::vector<draw> &records,
-                  const Captures &captures, bool fan_mode) {
+                  const Captures &captures, bool fan_mode,
+                  const std::vector<draw_identity::row> *identities = nullptr) {
     out << ",\"events\":[\n";
     for (size_t n = 0; n < records.size(); ++n) {
         const auto &r = records[n];
@@ -1714,6 +1775,7 @@ void write_events(std::ostringstream &out, const std::vector<draw> &records,
             << ",\"srcAlphaBlend\":" << b.SrcBlendAlpha << ",\"dstAlphaBlend\":" << b.DestBlendAlpha
             << ",\"alphaBlendOp\":" << b.BlendOpAlpha << ",\"writeMask\":" << unsigned(b.RenderTargetWriteMask)
             << ",\"boundPsViews\":" << r.bound_views << ",\"psSlotsReflected\":" << r.reflected;
+        if (identities) draw_identity::write_row(out, (*identities)[n]);
         if (fan_mode) {
             out << ",\"fanTextures\":[";
             for (size_t j = 0; j < r.matches.size(); ++j) {
@@ -1792,7 +1854,7 @@ void write_report(const api::resource_desc &back_buffer) {
         << ",\"hostExecutable\":" << std::quoted(host_name())
         << ",\"captureMode\":\"" << (manual ? "manual" : "present_number") << "\""
         << ",\"configurationSource\":" << std::quoted(configuration_source)
-        << ",\"pixelCaptureMode\":" << std::quoted(pixel_capture_mode)
+        << ",\"pixelCaptureMode\":" << std::quoted(identity_cache ? "draw_identity_terminal_rt0" : pixel_capture_mode)
         << ",\"processId\":" << GetCurrentProcessId() << ",\"present\":" << sampled_present
         << ",\"armPresentThreadId\":" << arm_present_thread << ",\"sampledPresentThreadId\":" << sampled_present_thread
         << ",\"width\":" << size.width << ",\"height\":" << size.height
@@ -1800,11 +1862,28 @@ void write_report(const api::resource_desc &back_buffer) {
         << ",\"deferredDrawsObserved\":" << deferred << ",\"detailRowsDropped\":" << (draw_count + indexed_count - rows.size())
         << ",\"recognizedLiveTextures\":" << textures.size();
     if (rearm_sidecar) out << ",\"sessionShot\":" << session_shot;
-    if (draw_packet_enabled && !fan_active) {
+    if (identity_cache) {
+        const auto incomplete = std::count_if(identity_rows.begin(), identity_rows.end(), [](const auto &row) {
+            return row.incomplete_reason != nullptr;
+        });
+        const auto &session = draw_identity::session_ids().session;
+        const bool complete = !session.empty() && !incomplete && !deferred && !identity_indirect_draws &&
+                              !identity_deferred_submissions &&
+                              size_t(draw_count) + indexed_count == rows.size();
+        out << ",\"drawIdentityVersion\":" << draw_identity::version
+            << ",\"drawIdentitySession\":" << std::quoted(session)
+            << ",\"drawIdentityStatus\":" << std::quoted(complete ? "complete" : "incomplete")
+            << ",\"drawIdentityBindingBudget\":" << draw_identity::binding_budget
+            << ",\"drawIdentityIncompleteRows\":" << incomplete
+            << ",\"indirectDrawsObserved\":" << identity_indirect_draws
+            << ",\"deferredSubmissionsObserved\":" << identity_deferred_submissions;
+        write_terminal(out, pixel_captures[terminal_index]);
+    }
+    if (draw_packet_enabled && !fan_active && !identity_cache) {
         write_packet_selection(out);
         write_packet_metadata(out);
     }
-    if (whole_tower && !fan_active) {
+    if (whole_tower && !fan_active && !identity_cache) {
         out << ",\"wholeTowerMode\":true,\"wholeTowerBudget\":{\"maxDrawPairs\":" << terminal_index
             << ",\"earlyInventoryLimit\":" << early_slots << ",\"lateInventoryLimit\":" << late_slots
             << ",\"neighborLimit\":" << neighbor_slots << ",\"neighborDistance\":" << neighbor_distance
@@ -1842,7 +1921,7 @@ void write_report(const api::resource_desc &back_buffer) {
         if (sampled_present) write_terminal(out, pixel_captures[terminal_index]);
         if (fan_packet_requested || fan_light_packets_requested) write_packet_metadata(out);
     }
-    write_events(out, rows, pixel_captures, fan_active);
+    write_events(out, rows, pixel_captures, fan_active, identity_cache ? &identity_rows : nullptr);
     if (!publish_new(report_path, out.str())) log::message(log::level::error, "Draw probe could not publish a new report.");
 }
 
@@ -1865,7 +1944,7 @@ void finish_report(api::command_list *list, bool in_present_callback) {
         // Present may run on a different thread. Do the immediate-context maps
         // only on the thread which queued this pair on this same context.
         readback_in_progress = true;
-        const bool protected_present_readback = in_present_callback && (whole_tower || fan_active);
+        const bool protected_present_readback = in_present_callback && (whole_tower || fan_active || identity_cache);
         lock.unlock();
         auto *context = reinterpret_cast<ID3D11DeviceContext *>(list->get_native());
         const auto flags = in_present_callback && !protected_present_readback ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT;
@@ -1902,6 +1981,9 @@ void finish_report(api::command_list *list, bool in_present_callback) {
     report_pending = false;
     write_report(sampled_back_buffer);
     rows.clear();
+    identity_rows.clear();
+    identity_cache.reset();
+    identity_indirect_draws = identity_deferred_submissions = 0;
     fan_active = false;
     if (rearm_sidecar) {
         // The sampled interval is closed and all staging resources are detached.
@@ -1992,9 +2074,20 @@ void begin_fan_arm(arm_request request) {
 bool reject_operation_indirect(api::command_list *list, api::indirect_command type, api::resource, uint64_t, uint32_t, uint32_t) {
     if (!recording.load() || (type != api::indirect_command::draw && type != api::indirect_command::draw_indexed)) return false;
     std::lock_guard lock(gate);
-    if (operation_mode && immediate && list->get_device() == immediate->get_device())
-        stop_operation("operation_indirect_draw_unobserved", presents + 1);
+    if (recording && identity_cache && immediate && list->get_device() == immediate->get_device()) ++identity_indirect_draws;
+    if (operation_mode && immediate && list->get_device() == immediate->get_device()) {
+        if (waiting_for_operation_trigger()) operation_capture.trigger.unobserved = true;
+        else stop_operation("operation_indirect_draw_unobserved", presents + 1);
+    }
     return false;
+}
+
+void observe_secondary_list(api::command_list *list, api::command_list *) {
+    if (!recording.load()) return;
+    std::lock_guard lock(gate);
+    // The same ReShade event fires when a deferred context finishes recording.
+    // Only the immediate context executing it affects the sampled interval.
+    if (recording && identity_cache && list == immediate) ++identity_deferred_submissions;
 }
 
 void on_present(api::command_queue *queue, api::swapchain *swapchain, const api::rect *,
@@ -2016,7 +2109,7 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
         return;
     }
     if (done) {
-        const bool read_on_present = whole_tower || fan_active;
+        const bool read_on_present = whole_tower || fan_active || identity_cache;
         auto *list = read_on_present ? queue->get_immediate_command_list() : nullptr;
         lock.unlock();
         finish_report(list, read_on_present);
@@ -2024,7 +2117,7 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
     }
     if (recording) {
         decltype(pixel_captures) discarded;
-        bool terminal_needed = whole_tower;
+        bool terminal_needed = whole_tower || identity_cache;
         bool sampled = true;
         if (fan_active) {
             ++fan_waited_presents;
@@ -2099,21 +2192,34 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
     }
     const auto request = manual ? read_request() :
         (presents == target_present - 1 ? arm_request::tower : arm_request::none);
-    const bool tower_sequence = request == arm_request::tower_ground_paced60;
-    if (request == arm_request::tower || request == arm_request::fan ||
+    const bool auto_start = request == arm_request::fan_auto60 || request == arm_request::tower_auto60;
+    const bool manual_stop = request == arm_request::fan_manual60 || request == arm_request::tower_manual60;
+    const bool tower_sequence = request == arm_request::tower_ground_paced60 || request == arm_request::tower_auto60 ||
+                                request == arm_request::tower_manual60;
+    const bool paced_operation = request == arm_request::fan_sequence_paced60 || tower_sequence || auto_start || manual_stop;
+    const bool operation = request == arm_request::fan_sequence_fast || paced_operation;
+    if (request == arm_request::tower || request == arm_request::draw_identity || request == arm_request::fan ||
         request == arm_request::fan_coverage_packet || request == arm_request::fan_light_packets ||
         request == arm_request::fan_sequence || request == arm_request::fan_sequence_full ||
-        request == arm_request::fan_sequence_fast || request == arm_request::fan_sequence_paced60 || tower_sequence) {
-        if (request == arm_request::tower) stop_request_watch();
+        operation) {
+        if (request == arm_request::tower || request == arm_request::draw_identity) stop_request_watch();
         else if (!tower_sequence) begin_fan_arm(request);
         immediate = queue->get_immediate_command_list();
         arm_present_thread = GetCurrentThreadId();
-        if (request == arm_request::fan_sequence_fast || request == arm_request::fan_sequence_paced60 || tower_sequence) {
+        if (operation) {
             operation_mode = true;
             tower_operation_mode = tower_sequence;
-            begin_operation(lock, swapchain, present_time.QuadPart,
-                            request == arm_request::fan_sequence_paced60 || tower_sequence, tower_sequence);
+            begin_operation(lock, swapchain, present_time.QuadPart, paced_operation, tower_sequence, auto_start, manual_stop);
         } else {
+            if (request == arm_request::draw_identity) {
+                identity_cache = std::make_shared<draw_identity::frame_cache>();
+                rows.reserve(max_rows);
+                identity_rows.reserve(max_rows);
+                // Identity sampling can use the sidecar without enabling a
+                // known-effect capture mode. The first identity arm enables
+                // subsequent shot-specific ready files for this session.
+                if (!profile_report_base.empty()) rearm_sidecar = true;
+            }
             recording = true;
             if (request == arm_request::fan_sequence || request == arm_request::fan_sequence_full)
                 begin_sequence(present_time.QuadPart, request == arm_request::fan_sequence_full, swapchain);
@@ -2131,8 +2237,9 @@ void destroy_swapchain(api::swapchain *swapchain, bool) {
     if (operation_capture.active) {
         auto &s = operation_capture;
         s.retired = true;
+        retire_operation_after_draw = true;
         chain = nullptr;
-        if (!s.sealed && (s.busy || s.observed != s.writer->target || !s.queued.empty())) {
+        if (!s.sealed && (s.busy || s.accepting || !s.queued.empty())) {
             const auto fault_present = s.paced ? presents + (presents < UINT_MAX) : s.writer->arm_present + s.observed + 1;
             stop_operation("operation_swapchain_destroyed", fault_present);
         }
@@ -2190,6 +2297,9 @@ void destroy_swapchain(api::swapchain *swapchain, bool) {
     draw_count = indexed_count = deferred = 0;
     early_budget_dropped = late_budget_dropped = neighbor_budget_dropped = late_budget_borrowed = 0;
     rows.clear();
+    identity_rows.clear();
+    identity_cache.reset();
+    identity_indirect_draws = identity_deferred_submissions = 0;
     std::swap(pixel_captures, completed_captures);
 }
 } // namespace
@@ -2218,6 +2328,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
             register_event<addon_event::draw>(on_draw);
             register_event<addon_event::draw_indexed>(on_indexed);
             register_event<addon_event::draw_or_dispatch_indirect>(reject_operation_indirect);
+            register_event<addon_event::execute_secondary_command_list>(observe_secondary_list);
             register_event<addon_event::begin_query>(begin_graphics_query);
             register_event<addon_event::end_query>(end_graphics_query);
             register_event<addon_event::present>(on_present);

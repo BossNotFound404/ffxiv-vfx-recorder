@@ -9,6 +9,8 @@ namespace RoundTableStudio;
 internal sealed record TowerRecording(string Report, string Status, int FrameCount, string IndexSha256)
 {
     internal bool CanExport => Status == "complete";
+    internal bool ManualStop { get; init; }
+    internal string? StopReason { get; init; }
 }
 
 internal static class TowerSequence
@@ -16,35 +18,37 @@ internal static class TowerSequence
     internal const int Fps = 60;
     internal const int MinFrames = 2;
     internal const int MaxFrames = 900;
+    internal const string Importer = "导入分摊塔序列.jsx";
     private const int IndexLimit = 4 * 1024 * 1024;
     private const string Asset = "vfx/omen/eff/m0119_trap_01t.avfx";
     private const string AssetSha256 = "84cac894154232a3c63c39282341160de63c130126919c25a178eb59038cbfc5";
     private const string Identification = "isolated_selected_preview_with_ordered_draw_signatures";
 
     internal static async Task<TowerRecording> RecordAsync(FanProbeSession session, int count, Action<string> requested,
-        CancellationToken cancellation)
+        CancellationToken cancellation, bool autoStart = false, Action<SequenceSignal>? progress = null,
+        Func<bool>? cancelRequested = null, bool manualStop = false, Func<bool>? stopRequested = null)
     {
         if (count is < MinFrames or > MaxFrames) throw new ArgumentOutOfRangeException(nameof(count));
         var timer = Stopwatch.StartNew();
         FanSequenceRequest? request;
-        while ((request = FindReady(session, count)) == null)
+        while ((request = FindReady(session, count, autoStart, manualStop)) == null)
         {
             if (timer.Elapsed >= FanSequenceBridge.ReadyTimeout)
                 throw new InvalidOperationException($"采集扩展尚无可用的新镜头。{session.Directory}");
             await Task.Delay(FanSequenceBridge.PollDelay, cancellation).ConfigureAwait(false);
         }
         cancellation.ThrowIfCancellationRequested();
-        if (FindReady(session, count) != request)
+        if (FindReady(session, count, autoStart, manualStop) != request)
             throw new InvalidOperationException("采集扩展已切换镜头，请重新点击录制。");
 
-        FanSequenceBridge.PublishRequestFile(request, "tower-ground-paced60", count);
+        FanSequenceBridge.PublishRequestFile(request, manualStop ? "tower-manual60" : autoStart ? "tower-auto60" : "tower-ground-paced60", count);
         requested(request.Report);
-        await FanSequenceBridge.AwaitReportFileAsync(request, FanSequenceBridge.CaptureTimeout, cancellation)
+        await FanSequenceBridge.AwaitReportFileAsync(request, FanSequenceBridge.ReportTimeout(autoStart), cancellation, progress, cancelRequested, stopRequested)
             .ConfigureAwait(false);
         return ReadCompleted(request, count);
     }
 
-    private static FanSequenceRequest? FindReady(FanProbeSession session, int count)
+    internal static FanSequenceRequest? FindReady(FanProbeSession session, int count, bool autoStart, bool manualStop = false)
     {
         var ready = FanSequenceBridge.ReadReady(session);
         if (ready == null) return null;
@@ -52,16 +56,21 @@ internal static class TowerSequence
         if (!FanSequenceBridge.ReadFlag(notice, "towerGroundPaced60Supported") ||
             FanSequenceBridge.ReadInt(notice, "towerGroundPaced60MaxFrames") < count)
             throw new InvalidOperationException("当前采集扩展未启用 m0119 分摊塔录制，或不支持所选帧数。");
-        return request;
+        if (autoStart && !FanSequenceBridge.SupportsAutoStart(notice, "towerAutoStartSupported"))
+            throw new InvalidOperationException("当前采集扩展不支持等待分摊塔出现。请更新配套扩展，或选择「立即录一段」。");
+        if (manualStop && (autoStart || !FanSequenceBridge.ReadFlag(notice, "towerManualStopSupported")))
+            throw new InvalidOperationException("当前采集扩展不支持手动录制分摊塔。请更新配套扩展并重启游戏，或选择「立即录一段」。");
+        return request with { AutoStart = autoStart, RequestedFrames = count, ManualStop = manualStop };
     }
 
-    private static TowerRecording ReadCompleted(FanSequenceRequest request, int count)
+    internal static TowerRecording ReadCompleted(FanSequenceRequest request, int count)
     {
         byte[] bytes = FanSequenceBridge.ReadFile(request.Report, IndexLimit);
         using var document = JsonDocument.Parse(bytes);
         var report = document.RootElement;
         if (FanSequenceBridge.ReadString(report, "schema") != "tower-native-operation-sequence-v1" ||
             !FanSequenceBridge.MatchesSession(report, request.Session, request.Shot) ||
+            !FanSequenceBridge.MatchesStart(report, request) || count is < MinFrames or > MaxFrames ||
             FanSequenceBridge.ReadString(report, "requestToken") != request.Token ||
             FanSequenceBridge.ReadInt(report, "requestedFrames") != count ||
             FanSequenceBridge.ReadString(report, "asset") != Asset ||
@@ -80,9 +89,10 @@ internal static class TowerSequence
 
         if (status == "complete")
         {
-            if (observed != count || frames.GetArrayLength() != count || FanSequenceBridge.ReadInt(report, "faultPresent") != 0)
+            if (!FanSequenceBridge.CompletedFrameCountMatches(report, request, observed, frames.GetArrayLength()) ||
+                FanSequenceBridge.ReadInt(report, "faultPresent") != 0)
                 throw new InvalidDataException("分摊塔索引的帧数或完成状态不一致。");
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < observed; i++)
             {
                 var frame = frames[i];
                 string filename = FormattableString.Invariant($"{Path.GetFileName(request.Report)}.frame-{i}.fanop");
@@ -93,7 +103,11 @@ internal static class TowerSequence
                     throw new InvalidDataException($"分摊塔原始帧缺失或大小不符。{filename}");
             }
         }
-        return new(request.Report, status, count, Convert.ToHexString(SHA256.HashData(bytes)));
+        return new(request.Report, status, frames.GetArrayLength(), Convert.ToHexString(SHA256.HashData(bytes)))
+        {
+            ManualStop = request.ManualStop,
+            StopReason = FanSequenceBridge.ReadString(report, "stopReason"),
+        };
     }
 
     internal static string? ToolPath(FileInfo assembly)
@@ -105,16 +119,20 @@ internal static class TowerSequence
         return exe.FullName;
     }
 
-    internal static async Task<string> ExportAsync(string exe, TowerRecording recording, CancellationToken cancellation)
+    internal static string OutputPath(TowerRecording recording) => Path.ChangeExtension(recording.Report, null) + "-Tower-AE";
+
+    internal static async Task<string> ExportAsync(string? exe, TowerRecording recording, CancellationToken cancellation,
+        Action<bool>? importerAvailable = null)
     {
         if (!recording.CanExport || !string.Equals(recording.IndexSha256,
             Convert.ToHexString(SHA256.HashData(FanSequenceBridge.ReadFile(recording.Report, IndexLimit))),
             StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("分摊塔原始索引无法整理或已发生变化。");
 
-        string output = Path.ChangeExtension(recording.Report, null) + "-Tower-AE";
+        string output = OutputPath(recording);
         if (!Directory.Exists(output))
         {
+            if (exe == null) throw new FileNotFoundException("插件目录缺少分摊塔 AE 整理工具。");
             var start = new ProcessStartInfo(exe)
             {
                 WorkingDirectory = Path.GetDirectoryName(exe)!,
@@ -148,6 +166,11 @@ internal static class TowerSequence
                 !IsMediaFile(Path.Combine(output, "coverage", $"coverage_{imageNumber}.png")))
                 throw new InvalidDataException($"分摊塔整理目录缺少第 {i} 帧的素材。{output}");
         }
+        bool declaresImporter = manifest.TryGetProperty("importer", out _);
+        if (declaresImporter && (FanSequenceBridge.ReadString(manifest, "importer") != Importer ||
+            !IsMediaFile(Path.Combine(output, Importer))))
+            throw new InvalidDataException("分摊塔素材缺少清单中指定的 AE 导入脚本。");
+        importerAvailable?.Invoke(declaresImporter);
         return output;
     }
 

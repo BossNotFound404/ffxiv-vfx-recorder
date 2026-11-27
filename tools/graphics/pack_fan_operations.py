@@ -34,6 +34,34 @@ def integer(row, key, lower, upper):
     return value
 
 
+def capture_count(record, limit):
+    budget = integer(record, "requestedFrames", 2, limit)
+    manual = record.get("manualStopMode", False)
+    if type(manual) is not bool:
+        raise ValueError("Invalid manual recording mode.")
+    if not manual:
+        return integer(record, "observedFrames", budget, budget)
+    if record.get("samplingMode") != "paced_qpc" or record.get("autoStart", False) is not False:
+        raise ValueError("Invalid manual capture schedule.")
+    count = integer(record, "observedFrames", 1, budget)
+    integer(record, "requestedFrameCount", budget, budget)
+    integer(record, "frameCount", count, count)
+    integer(record, "missingRequestedFrames", 0, 0)
+    if (record.get("stopReason") not in ("user", "limit") or
+            (record["stopReason"] == "limit" and count != budget) or type(record.get("matchedTarget")) is not bool):
+        raise ValueError("Manual capture finish metadata disagrees with the published frames.")
+    return count
+
+
+def target_draws(frame):
+    return sum(frame.get(key, 0) for key in ("coverageDraws", "screenDraws", "addDraws"))
+
+
+def require_visible_target(frames):
+    if not any(target_draws(frame) and frame["tileCount"] for frame in frames):
+        raise ValueError("所选帧内没有可见的目标特效。请扩大首尾范围，或在目标特效出现时重新录制。")
+
+
 def preview_timing(frames, frequency, fps):
     times = [frame["qpc"] - frames[0]["qpc"] for frame in frames]
     # Hold the last sample through the first output tick at or after it.
@@ -112,13 +140,39 @@ def inspect_paced_schedule(record, frames, first, arm_qpc, frequency):
     if not isinstance(ledger, list) or len(ledger) != observed:
         raise ValueError("The paced capture Present ledger is incomplete.")
 
+    auto_start = record.get("autoStart", False)
+    if type(auto_start) is not bool or (not auto_start and ("triggerPresent" in record or "requestPresent" in record)):
+        raise ValueError("Invalid automatic trigger metadata.")
+    fan_preroll = auto_start and record.get("schema") == "fan-native-operation-sequence-v2"
+    if auto_start:
+        integer(record, "requestPresent", 1, first - (1 if fan_preroll else 2))
+        trigger = first + int(fan_preroll)
+        integer(record, "triggerPresent", trigger, trigger)
+        if fan_preroll:
+            if len(frames) < 3 or frames[0]["tileCount"] or frames[1]["present"] != trigger:
+                raise ValueError("The automatic fan capture lacks its measured leading neutral frame or first draw.")
+            roles = ("coverageDraws", "screenDraws", "addDraws")
+            for role in roles:
+                integer(frames[0], role, 0, 0)
+            if not sum(integer(frames[1], role, 0, PRESENT_MAX) for role in roles):
+                raise ValueError("No supported fan draw was recorded at the trigger Present.")
+        elif not frames[0].get("towerDrawMask") or not record.get("towerGroupFrames"):
+            raise ValueError("The automatic tower capture has no confirmed ordered draw group.")
+        elif not any(frame["tileCount"] for frame in frames):
+            raise ValueError("The triggered tower produced no visible pixels during the recording.")
+
+    phase_qpc, phase_slot = arm_qpc, 0
     previous_qpc, last_slot, selected = arm_qpc, -1, 0
     for i, row in enumerate(ledger):
         present = integer(row, "present", first + i, first + i)
         qpc = integer(row, "qpc", previous_qpc + 1, min(arm_qpc + max_elapsed, QPC_MAX))
         # The capture is armed for the next draw interval, so scheduling uses
         # the previous Present's QPC. The selected frame keeps its own QPC.
-        eligible_slot = (previous_qpc - arm_qpc + tolerance) * rate // frequency
+        if fan_preroll and i == 1:
+            # The draw detector observes every Present before the first draw.
+            # Force that actual interval onto slot one, even above 60 game FPS.
+            phase_qpc, phase_slot = previous_qpc, 1
+        eligible_slot = phase_slot + (previous_qpc - phase_qpc + tolerance) * rate // frequency
         expected_slot = eligible_slot if eligible_slot > last_slot else None
         slot = row.get("scheduleSlot")
         if ("scheduleSlot" not in row or (slot is not None and type(slot) is not int)
@@ -152,9 +206,8 @@ def inspect_index(path):
     if w * h > 2560 * 1440:
         raise ValueError("Unexpected native pixel count.")
     grid_size = math.ceil(w / EDGE) * math.ceil(h / EDGE)
-    count = integer(record, "requestedFrames", 2, 360)
+    count = capture_count(record, 360)
     frames = record.get("frames")
-    integer(record, "observedFrames", count, count)
     integer(record, "faultPresent", 0, 0)
     if not isinstance(frames, list) or len(frames) != count:
         raise ValueError("Frames are missing or a native capture fault was recorded.")
@@ -164,11 +217,18 @@ def inspect_index(path):
     mode = record.get("samplingMode", "native_every_present")
     if mode not in ("native_every_present", "paced_qpc"):
         raise ValueError(f"Unsupported native sampling mode: {mode}")
+    if record.get("autoStart") and mode != "paced_qpc":
+        raise ValueError("An automatic fan capture requires its paced trigger ledger.")
     if mode == "native_every_present" and any(key in record for key in
                                              ("sampleGrid", "observedGamePresents", "observedPresents")):
         raise ValueError("An every-Present recording cannot contain a paced capture ledger.")
     for i, frame in enumerate(frames):
         tile_count = integer(frame, "tileCount", 0, grid_size)
+        if record.get("manualStopMode"):
+            for role in ("coverageDraws", "screenDraws", "addDraws"):
+                integer(frame, role, 0, PRESENT_MAX)
+            if tile_count and not target_draws(frame):
+                raise ValueError("A visible manual frame has no matching fan draws.")
         ticks = integer(frame, "qpc", previous + 1, QPC_MAX)
         present = integer(frame, "present", first, PRESENT_MAX)
         integer(frame, "index", i, i)
@@ -178,6 +238,8 @@ def inspect_index(path):
                 or frame["bytes"] != HEADER.size + tile_count * TILE.itemsize):
             raise ValueError(f"Invalid identity, geometry or payload size at source frame {i}.")
         previous = ticks
+    if record.get("manualStopMode") and record["matchedTarget"] != any(map(target_draws, frames)):
+        raise ValueError("Manual target identification disagrees with the recorded fan draws.")
     if mode == "paced_qpc":
         inspect_paced_schedule(record, frames, first, arm_qpc, frequency)
         for frame in frames:
@@ -195,7 +257,7 @@ def verify_frame_size(path, frame):
         raise ValueError(f"Missing or mismatched frame payload: {path.name}")
 
 
-def decode_frame(path, frame, w, h):
+def read_tiles(path, frame, w, h):
     verify_frame_size(path, frame)
     raw = path.read_bytes()
     expected = (b"FANOP002", w, h, EDGE, frame["tileCount"], frame["index"], frame["present"])
@@ -206,6 +268,13 @@ def decode_frame(path, frame, w, h):
     ids = records["id"]
     if np.any(ids >= tiles_x * tiles_y) or len(np.unique(ids)) != len(ids):
         raise ValueError(f"Invalid tile IDs in {path.name}")
+    return records, hashlib.sha256(raw).hexdigest()
+
+
+def decode_frame(path, frame, w, h):
+    records, digest = read_tiles(path, frame, w, h)
+    ids = records["id"]
+    tiles_x, tiles_y = math.ceil(w / EDGE), math.ceil(h / EDGE)
     # Keep the full spatial extent. Zero emission and unit transmission/gain
     # are the native neutral values for every omitted tile.
     canvas = np.empty((tiles_y * EDGE, tiles_x * EDGE, 8), np.float16)
@@ -213,7 +282,11 @@ def decode_frame(path, frame, w, h):
     canvas[..., 7] = 15
     blocks = canvas.reshape(tiles_y, EDGE, tiles_x, EDGE, 8).swapaxes(1, 2)
     blocks[ids // tiles_x, ids % tiles_x] = records["samples"]
-    pixels = canvas[:h, :w]
+    emission, gain, transmission = decode_samples(canvas[:h, :w], path)
+    return emission, gain, transmission, digest
+
+
+def decode_samples(pixels, path):
     if not np.isfinite(pixels).all():
         raise ValueError(f"Nonfinite native sample in {path.name}")
     flags = pixels[..., 7].astype(np.uint8)
@@ -226,13 +299,14 @@ def decode_frame(path, frame, w, h):
     transmission = controls[..., 0]
     if np.any(transmission < 0) or np.any(transmission > 1):
         raise ValueError(f"Invalid native coverage in {path.name}")
-    return pixels[..., :3], controls[..., 1:], transmission, hashlib.sha256(raw).hexdigest()
+    return pixels[..., :3], controls[..., 1:], transmission
 
 
-def cycle_bounds(frames):
+def cycle_bounds(frames, *, first_only=False):
     """Choose one run with measured neutral frames on both sides."""
     candidates = []
     start = None
+    roles = ("coverageDraws", "screenDraws", "addDraws")
     for i, frame in enumerate(frames):
         if frame["tileCount"] > 0:
             if start is None:
@@ -240,25 +314,40 @@ def cycle_bounds(frames):
         elif start is not None:
             if start > 0:
                 group = frames[start:i]
-                roles = ("coverageDraws", "screenDraws", "addDraws")
                 if all(any(f.get(role, 0) for f in group) for role in roles):
                     candidates.append((sum(f["tileCount"] for f in group), start - 1, i))
+            if first_only:
+                break
             start = None
+        elif first_only and i > 1 and not any(frame.get(role, 0) for role in roles):
+            # The trigger draw and its successors disappeared without any
+            # visible contribution. Do not borrow a later cast of the asset.
+            break
     if not candidates:
         raise ValueError("No whole fan cycle with neutral frames before and after all three draw roles.")
     _, first, last = max(candidates)
     return first, last
 
 
-def export(index, destination, fps, whole_cycle=False):
+def export(index, destination, fps, whole_cycle=False, *, first=None, last=None):
     index = index.resolve(strict=True)
     destination = destination.absolute()
     record, frequency, index_hash = inspect_index(index)
     if destination.exists() or not 1 <= fps <= 99:
         raise ValueError("Choose a new directory and an AE preview frame rate from 1 to 99.")
     frames = record["frames"]
-    first, last = cycle_bounds(frames) if whole_cycle else (0, len(frames) - 1)
+    if first is not None or last is not None:
+        whole_cycle = False
+    if whole_cycle:
+        first, last = cycle_bounds(frames, first_only=record.get("autoStart") is True)
+    else:
+        first = 0 if first is None else first
+        last = len(frames) - 1 if last is None else last
+        if type(first) is not int or type(last) is not int or not 0 <= first <= last < len(frames):
+            raise ValueError("所选首尾帧超出本次录制的范围。")
     frames = frames[first:last + 1]
+    if record.get("manualStopMode") or record.get("samplingMode") == "paced_qpc":
+        require_visible_target(frames)
     w, h = record["fullTargetWidth"], record["fullTargetHeight"]
     times, timing_fields = preview_metadata(record, frames, frequency, fps)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -292,6 +381,10 @@ def export(index, destination, fps, whole_cycle=False):
             report.update(sampleGrid=record["sampleGrid"], observedGamePresents=record["observedGamePresents"],
                           intentionalUnselectedPresents=record["observedGamePresents"] - record["observedFrames"],
                           observedPresents=record["observedPresents"])
+        if record.get("autoStart"):
+            report.update(autoStart=True, requestPresent=record["requestPresent"], triggerPresent=record["triggerPresent"])
+        if record.get("manualStopMode"):
+            report.update(manualStopMode=True, stopReason=record["stopReason"], requestedFrames=record["requestedFrames"])
         for name, data in preview_files(report, times, DEFAULT_IMPORTER).items():
             (stage / name).write_bytes(data)
         stage.rename(destination)
@@ -310,7 +403,7 @@ def refresh_paced_preview(index, destination, backup):
         raise ValueError("The existing export must match the original paced capture index.")
     source = record["frames"]
     first, last = report["sourceRangeInclusive"]
-    if type(first) is not int or type(last) is not int or not 0 <= first < last < len(source):
+    if type(first) is not int or type(last) is not int or not 0 <= first <= last < len(source):
         raise ValueError("Unexpected source range in the existing export.")
     frames = source[first:last + 1]
     if ((report["width"], report["height"]) != (record["fullTargetWidth"], record["fullTargetHeight"])

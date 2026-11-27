@@ -28,5 +28,7 @@ collect = COLLECT(exe, a.binaries, a.datas, name="FanExport", upx=False)
 bundle = Path(collect.name)
 (bundle / "fan-export-capabilities.json").write_text(json.dumps({
     "protocol": "fan-paced-operation-export-v2",
+    "autoStartPreroll": True,
+    "manualReviewV1": True,
     "exeSha256": hashlib.sha256((bundle / "GreenScreenFanExport.exe").read_bytes()).hexdigest(),
 }) + "\n", encoding="utf-8")

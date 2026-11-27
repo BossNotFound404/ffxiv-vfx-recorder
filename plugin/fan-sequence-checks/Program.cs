@@ -2,6 +2,34 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using RoundTableStudio;
+using VfxRecorder;
+
+if (args is ["--check-preset-draws", var firstReport, var resultFile])
+{
+    PresetDrawComparisonChecks.CheckReference(firstReport, resultFile);
+    return 0;
+}
+
+if (args is ["--check-review", var raw, var manifest, var materials])
+{
+    var take = SavedRecording.Open(raw);
+    var review = RecordingReview.Read(raw, take.Fan?.IndexSha256 ?? take.Tower!.IndexSha256, take.Tower != null, manifest);
+    using var selected = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(materials, "sequence.json")));
+    var range = selected.RootElement.GetProperty("sourceRangeInclusive");
+    review.CheckExport(materials, range[0].GetInt32(), range[1].GetInt32());
+    Console.WriteLine($"PASS {review.Seconds.Length} source frames, {review.ScrubSheets.Length} scrub sheets, {range} inclusive");
+    return 0;
+}
+if (args is ["--exercise-cut", var package, var sourcePath, var firstArg, var lastArg])
+{
+    var take = SavedRecording.Open(sourcePath);
+    var assembly = new FileInfo(Path.Combine(Path.GetFullPath(package), "VfxRecorder.dll"));
+    var review = await RecordingReview.PrepareAsync(assembly, sourcePath, take.Fan?.IndexSha256 ?? take.Tower!.IndexSha256,
+        take.Tower != null, CancellationToken.None);
+    var output = await review.ExportAsync(assembly, int.Parse(firstArg), int.Parse(lastArg), CancellationToken.None);
+    Console.WriteLine($"PASS packaged review + selected export {Path.GetFileName(output)}");
+    return 0;
+}
 
 if (args.Length != 0)
     return await RunExporterFixture(args);
@@ -10,6 +38,11 @@ var workspace = Directory.CreateTempSubdirectory("fan-sequence-check-");
 try
 {
     string folder = Directory.CreateDirectory(Path.Combine(workspace.FullName, "报告 路径")).FullName;
+    PresetLibraryChecks.Run(folder);
+    PresetDrawComparisonChecks.Run(folder);
+    await PresetFrameSamplerChecks.RunAsync(folder);
+    SavedRecordingChecks.Run(folder);
+    await CheckTowerImporter(folder);
     var session = new FanProbeSession(148815, DateTime.UtcNow.AddMinutes(-2), folder);
     string profile = Path.Combine(workspace.FullName, "GreenScreenDrawProbe.lab.ini");
     File.WriteAllText(profile, $"\uFEFF[Other]\nReportDirectory=ignored\n[Capture]\nFanCast=1\n  ReportDirectory = {folder}\n");
@@ -124,10 +157,11 @@ try
     Require(!unmarkedExporter && FanSequenceBridge.FindReady(pacedSession, unmarkedExporter) == paced with { Paced60 = false },
         "Old exporter stays on the original request even for a capable collector.");
     string capability = Path.Combine(toolFolder, "fan-export-capabilities.json");
-    void WriteCapability(string hash) => File.WriteAllText(capability, JsonSerializer.Serialize(new
+    void WriteCapability(string hash, bool auto = false) => File.WriteAllText(capability, JsonSerializer.Serialize(new
     {
         protocol = "fan-paced-operation-export-v2",
         exeSha256 = hash,
+        autoStartPreroll = auto,
     }));
     WriteCapability(new string('0', 64));
     Require(!FanSequenceExporter.SupportsPaced60(fixtureExe), "A stale marker cannot certify a different executable.");
@@ -138,6 +172,12 @@ try
     var olderSession = session with { ProcessId = 3939 };
     var older = WriteReady(olderSession, 1);
     Require(FanSequenceBridge.FindReady(olderSession, true) == older, "New exporter still accepts a legacy collector.");
+    Require(!FanSequenceExporter.SupportsAutoStart(fixtureExe), "A paced exporter alone cannot certify auto-start support.");
+    WriteCapability(exeHash, true);
+    Require(FanSequenceExporter.SupportsAutoStart(fixtureExe), "An auto-start-capable exporter must match its marker.");
+    await RejectAsync<InvalidOperationException>(() => Task.FromResult(FanSequenceBridge.FindReady(olderSession, true, true)), "立即录一段");
+    await CheckAutoStart(session);
+    await CheckManualStop(session);
 
     await Publish(paced);
     Require(File.ReadAllText(paced.ArmPath) == paced.Token + ":fan-sequence-paced60:240", "Published the paced request.");
@@ -194,7 +234,109 @@ static Task Publish(FanSequenceRequest request)
     return Task.CompletedTask;
 }
 
-static FanSequenceRequest WriteReady(FanProbeSession session, int shot, bool bindsToken = true, bool paced60 = false)
+static async Task CheckAutoStart(FanProbeSession baseSession)
+{
+    var session = baseSession with { ProcessId = 41414 };
+    var request = WriteReady(session, 1, paced60: true, auto: true);
+    await RejectAsync<InvalidOperationException>(() => Task.FromResult(FanSequenceBridge.FindReady(session, false, true)), "立即录一段");
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+    var armed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var triggered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    int cancel = 0;
+    var capture = FanSequenceBridge.RecordAsync(session, () => armed.SetResult(), deadline.Token,
+        pacedExporterAvailable: true, autoStart: true, progress: signal =>
+        {
+            if (signal == SequenceSignal.WaitingForEffect) waiting.SetResult();
+            else triggered.SetResult();
+        }, cancelRequested: () => Volatile.Read(ref cancel) != 0);
+    await armed.Task.WaitAsync(deadline.Token);
+    Require(File.ReadAllText(request.ArmPath) == request.Token + ":fan-auto60:240", "A new collector receives the fan auto request.");
+    void Signal(string name, string token, int present = 0)
+    {
+        string path = request.Report + name;
+        File.WriteAllText(path + ".part", JsonSerializer.Serialize(new { requestToken = token, triggerPresent = present }));
+        File.Move(path + ".part", path, true);
+    }
+    Signal(".waiting.json", new string('f', 32));
+    Signal(".trigger.json", new string('f', 32), 22);
+    await Task.Delay(3 * FanSequenceBridge.PollDelay, deadline.Token);
+    Require(!waiting.Task.IsCompleted && !triggered.Task.IsCompleted, "Stale notices never tell a user to cast or claim a match.");
+    Signal(".waiting.json", request.Token);
+    await waiting.Task.WaitAsync(deadline.Token);
+    Require(!triggered.Task.IsCompleted && !capture.IsCompleted, "Confirmed idle is distinct from capture.");
+    Signal(".trigger.json", request.Token, 22);
+    await triggered.Task.WaitAsync(deadline.Token);
+    Volatile.Write(ref cancel, 1);
+    while (File.ReadAllText(request.ArmPath) != request.Token + ":cancel") await Task.Delay(30, deadline.Token);
+    Require(!capture.IsCompleted, "A cancel request waits for the matching native result.");
+    WriteCompleted(request, "cancelled", 1);
+    Require((await capture).Status == "cancelled", "The native cancellation is acknowledged.");
+
+    WriteCompleted(request, "operation_trigger_timeout", 0);
+    Require(!FanSequenceBridge.ReadCompleted(request).CanExport, "A wait with no match is never exported.");
+    WriteCompleted(request with { AutoStart = false }, "complete", 240);
+    await RejectAsync<InvalidDataException>(() => Task.FromResult(FanSequenceBridge.ReadCompleted(request)), "不符");
+    WriteCompleted(request, "complete", 240);
+    Require(FanSequenceBridge.ReadCompleted(request).CanExport, "A matching complete auto-start report can proceed to the exporter.");
+
+    var tower = WriteReady(session, 2, auto: true);
+    var towerArmed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var towerCapture = TowerSequence.RecordAsync(session, 65, _ => towerArmed.SetResult(), deadline.Token, autoStart: true);
+    await towerArmed.Task.WaitAsync(deadline.Token);
+    Require(File.ReadAllText(tower.ArmPath) == tower.Token + ":tower-auto60:65", "The tower uses its own command and chosen length.");
+    File.WriteAllText(tower.Report, JsonSerializer.Serialize(new
+    {
+        schema = "tower-native-operation-sequence-v1", hostExecutable = FanProbeSession.Host, processId = session.ProcessId,
+        sessionShot = tower.Shot, requestToken = tower.Token, requestedFrames = 65, observedFrames = 0, frames = Array.Empty<int>(),
+        captureExtent = "full_target", samplingMode = "paced_qpc", status = "operation_trigger_timeout",
+        autoStart = true, requestPresent = 10, triggerPresent = 0, asset = "vfx/omen/eff/m0119_trap_01t.avfx",
+        assetSha256 = "84cac894154232a3c63c39282341160de63c130126919c25a178eb59038cbfc5",
+        assetIdentification = "isolated_selected_preview_with_ordered_draw_signatures",
+    }));
+    Require((await towerCapture).Status == "operation_trigger_timeout", "A tower with no match has an actionable terminal result.");
+    var unload = WriteReady(session, 3, paced60: true, auto: true);
+    FanSequenceBridge.PublishRequest(unload);
+    using var unloading = new CancellationTokenSource();
+    var wait = FanSequenceBridge.AwaitReportFileAsync(unload, TimeSpan.FromSeconds(10), unloading.Token);
+    unloading.Cancel();
+    await Task.Delay(50, deadline.Token);
+    Require(File.ReadAllText(unload.ArmPath) == unload.Token + ":fan-auto60:240", "Unload does not replace a start request before acknowledgement.");
+    File.WriteAllText(unload.Report + ".waiting.json", JsonSerializer.Serialize(new { requestToken = unload.Token }));
+    await RejectAsync<OperationCanceledException>(() => wait);
+    Require(File.ReadAllText(unload.ArmPath) == unload.Token + ":cancel", "Unload asks the acknowledged native wait to finish.");
+}
+
+static async Task CheckTowerImporter(string directory)
+{
+    string index = Path.Combine(directory, "tower-import-fixture.json");
+    File.WriteAllText(index, "{}");
+    var tower = new TowerRecording(index, "complete", 2, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(index))));
+    string output = Directory.CreateDirectory(TowerSequence.OutputPath(tower)).FullName;
+    var manifest = new Dictionary<string, object>
+    {
+        ["schema"] = "tower-paced-operation-export-v1", ["nativeIndex"] = Path.GetFileName(index),
+        ["nativeIndexSha256"] = tower.IndexSha256, ["recordedFrames"] = tower.FrameCount,
+    };
+    void SaveManifest() => File.WriteAllText(Path.Combine(output, "sequence.json"), JsonSerializer.Serialize(manifest));
+    SaveManifest();
+    foreach (var (folder, prefix, ext) in new[] { ("01-multiply", "multiply", "exr"), ("02-add", "add", "exr"), ("coverage", "coverage", "png") })
+    {
+        string layer = Directory.CreateDirectory(Path.Combine(output, folder)).FullName;
+        for (int i = 1; i <= 2; ++i) File.WriteAllBytes(Path.Combine(layer, $"{prefix}_{i:D6}.{ext}"), [1]);
+    }
+    bool hasImporter = true;
+    await TowerSequence.ExportAsync(null, tower, default, available => hasImporter = available);
+    Require(!hasImporter, "An intact legacy tower export is available for manual import.");
+    manifest["importer"] = TowerSequence.Importer;
+    SaveManifest();
+    await RejectAsync<InvalidDataException>(() => TowerSequence.ExportAsync(null, tower, default), "脚本");
+    File.WriteAllText(Path.Combine(output, TowerSequence.Importer), "fixture");
+    await TowerSequence.ExportAsync(null, tower, default, available => hasImporter = available);
+    Require(hasImporter, "The declared tower script must actually exist before suggesting it.");
+}
+
+static FanSequenceRequest WriteReady(FanProbeSession session, int shot, bool bindsToken = true, bool paced60 = false, bool auto = false, bool manual = false)
 {
     string token = shot.ToString("x32");
     string report = Path.Combine(session.Directory, session.Stem + (shot == 1 ? "" : $"-shot-{shot}") + ".json");
@@ -209,12 +351,19 @@ static FanSequenceRequest WriteReady(FanProbeSession session, int shot, bool bin
         fanSequenceMaxFrames = 360,
         fanSequenceRequestTokenBound = bindsToken,
         fanSequencePaced60Supported = paced60,
+        fanAutoStartSupported = auto,
+        towerAutoStartSupported = auto,
+        fanManualStopSupported = manual,
+        towerManualStopSupported = manual,
+        towerGroundPaced60Supported = true,
+        towerGroundPaced60MaxFrames = 900,
+        autoStartTimeoutMs = auto ? FanSequenceBridge.TriggerTimeoutMs : 0,
         token,
     }));
-    return new(session, shot, token, report, paced60);
+    return new(session, shot, token, report, paced60, auto, ManualStop: manual);
 }
 
-static void WriteCompleted(FanSequenceRequest request, string status, int observed)
+static void WriteCompleted(FanSequenceRequest request, string status, int observed, string? stopReason = null)
 {
     string staging = request.Report + ".fixture.part";
     File.WriteAllText(staging, JsonSerializer.Serialize(new
@@ -228,7 +377,15 @@ static void WriteCompleted(FanSequenceRequest request, string status, int observ
         processId = request.Session.ProcessId,
         sessionShot = request.Shot,
         requestToken = request.Token,
-        requestedFrames = 240,
+        autoStart = request.AutoStart,
+        requestPresent = 10,
+        triggerPresent = status == "operation_trigger_timeout" ? 0 : 22,
+        requestedFrames = request.RequestedFrames,
+        manualStopMode = request.ManualStop,
+        requestedFrameCount = request.RequestedFrames,
+        frameCount = observed,
+        missingRequestedFrames = 0,
+        stopReason,
         faultPresent = 0,
         status,
         observedFrames = observed,
@@ -242,6 +399,79 @@ static void WriteCompleted(FanSequenceRequest request, string status, int observ
         }),
     }));
     File.Move(staging, request.Report, overwrite: true);
+}
+
+static async Task CheckManualStop(FanProbeSession baseSession)
+{
+    var session = baseSession with { ProcessId = 51515 };
+    _ = WriteReady(session, 1, paced60: true);
+    await RejectAsync<InvalidOperationException>(() => Task.FromResult(FanSequenceBridge.FindReady(session, manualStop: true)), "手动录制");
+    await RejectAsync<InvalidOperationException>(() => Task.FromResult(TowerSequence.FindReady(session, 12, false, true)), "手动录制");
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var capturing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var request = WriteReady(session, 2, paced60: true, manual: true) with { RequestedFrames = 12 };
+    var take = FanSequenceBridge.RecordAsync(session, () => started.SetResult(), deadline.Token,
+        progress: _ => capturing.SetResult(), manualStop: true, stopRequested: () => true, count: 12);
+    await started.Task.WaitAsync(deadline.Token);
+    void Signal(FanSequenceRequest current, string token)
+    {
+        string path = current.Report + ".recording.json";
+        File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(new { requestToken = token, manualStopMode = true, armPresent = 8 }));
+        File.Move(path + ".tmp", path, true);
+    }
+    Signal(request, new string('f', 32));
+    await Task.Delay(FanSequenceBridge.PollDelay * 3, deadline.Token);
+    Require(!capturing.Task.IsCompleted && File.ReadAllText(request.ArmPath) == request.Token + ":fan-manual60:12",
+        "An early Stop waits for a token-bound recording marker before replacing the start request.");
+    Signal(request, request.Token);
+    await capturing.Task.WaitAsync(deadline.Token);
+    while (File.ReadAllText(request.ArmPath) != request.Token + ":stop-save") await Task.Delay(30, deadline.Token);
+    WriteCompleted(request, "complete", 3, "user");
+    var saved = await take.WaitAsync(deadline.Token);
+    Require(saved is { CanExport: true, FrameCount: 3, StopReason: "user" } && saved.Request.RequestedFrames == 12,
+        "A user-stopped fan preserves the actual frames and original cap.");
+    Require(VfxRecorder.SavedRecording.Open(request.Report).Fan is { FrameCount: 3, Request.ManualStop: true },
+        "A saved user-stopped recording reopens offline.");
+    WriteCompleted(request, "complete", 3, "limit");
+    await RejectAsync<InvalidDataException>(() => Task.FromResult(FanSequenceBridge.ReadCompleted(request)), "帧数");
+    WriteCompleted(request, "complete", 12, "limit");
+    Require(FanSequenceBridge.ReadCompleted(request) is { StopReason: "limit", FrameCount: 12 }, "The cap is a distinct stop reason.");
+    WriteCompleted(request, "complete", 3, "cancel");
+    await RejectAsync<InvalidDataException>(() => Task.FromResult(FanSequenceBridge.ReadCompleted(request)), "帧数");
+    WriteCompleted(request with { ManualStop = false }, "complete", 12);
+    await RejectAsync<InvalidDataException>(() => Task.FromResult(FanSequenceBridge.ReadCompleted(request)), "不符");
+    var tower = WriteReady(session, 3, manual: true) with { RequestedFrames = 12 };
+    var towerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var towerTake = TowerSequence.RecordAsync(session, 12, _ => towerStarted.SetResult(), deadline.Token,
+        manualStop: true, stopRequested: () => true);
+    await towerStarted.Task.WaitAsync(deadline.Token);
+    Require(File.ReadAllText(tower.ArmPath) == tower.Token + ":tower-manual60:12", "Tower publishes its own manual request.");
+    Signal(tower, tower.Token);
+    while (File.ReadAllText(tower.ArmPath) != tower.Token + ":stop-save") await Task.Delay(30, deadline.Token);
+    var files = Enumerable.Range(0, 2).Select(i => new { index = i, file = $"{Path.GetFileName(tower.Report)}.frame-{i}.fanop", bytes = 1 }).ToArray();
+    foreach (var item in files) File.WriteAllBytes(Path.Combine(session.Directory, item.file), [0]);
+    File.WriteAllText(tower.Report + ".tmp", JsonSerializer.Serialize(new
+    {
+        schema = "tower-native-operation-sequence-v1", hostExecutable = FanProbeSession.Host, processId = session.ProcessId,
+        sessionShot = tower.Shot, requestToken = tower.Token, requestedFrames = 12, requestedFrameCount = 12, observedFrames = 2,
+        frameCount = 2, missingRequestedFrames = 0, frames = files, faultPresent = 0, stopReason = "user", manualStopMode = true,
+        captureExtent = "full_target", samplingMode = "paced_qpc", status = "complete", asset = "vfx/omen/eff/m0119_trap_01t.avfx",
+        assetSha256 = "84cac894154232a3c63c39282341160de63c130126919c25a178eb59038cbfc5",
+        assetIdentification = "isolated_selected_preview_with_ordered_draw_signatures",
+    }));
+    File.Move(tower.Report + ".tmp", tower.Report);
+    Require(await towerTake is { CanExport: true, FrameCount: 2, ManualStop: true, StopReason: "user" } &&
+        VfxRecorder.SavedRecording.Open(tower.Report).Tower is { FrameCount: 2 }, "A short tower reopens with actual media files.");
+    var cancel = WriteReady(session, 4, paced60: true, manual: true);
+    var cancelStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var cancelled = FanSequenceBridge.RecordAsync(session, () => cancelStarted.SetResult(), deadline.Token,
+        manualStop: true, cancelRequested: () => true);
+    await cancelStarted.Task.WaitAsync(deadline.Token);
+    Signal(cancel, cancel.Token);
+    while (File.ReadAllText(cancel.ArmPath) != cancel.Token + ":cancel") await Task.Delay(30, deadline.Token);
+    WriteCompleted(cancel, "cancelled", 0);
+    Require(!(await cancelled).CanExport, "Cancel never claims a saved take.");
 }
 
 static async Task<int> RunExporterFixture(string[] fixtureArgs)

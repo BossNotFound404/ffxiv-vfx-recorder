@@ -21,7 +21,7 @@
             var file = File(root.fsName + "/" + cfg.paths[key]);
             if (!file.exists) throw Error("找不到素材 " + cfg.paths[key]);
             var opts = new ImportOptions(file);
-            opts.sequence = (key !== "plate");
+            opts.sequence = (key !== "plate" && count > 1);
             var item = project.importFile(opts);
             importedItems.push(item);
             item.parentFolder = group;

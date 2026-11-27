@@ -12,19 +12,25 @@ internal sealed record FanProbeSession(int ProcessId, DateTime StartedUtc, strin
     internal string Stem => FormattableString.Invariant($"draws-{ProcessId}-{StartedUtc.ToFileTimeUtc()}");
 }
 
-internal sealed record FanSequenceRequest(FanProbeSession Session, int Shot, string Token, string Report, bool Paced60 = false)
+internal sealed record FanSequenceRequest(FanProbeSession Session, int Shot, string Token, string Report,
+    bool Paced60 = false, bool AutoStart = false, int RequestedFrames = FanSequenceBridge.FrameCount, bool ManualStop = false)
 {
     internal string ArmPath => Report + ".arm";
 }
 
+internal enum SequenceSignal { WaitingForEffect, Capturing }
+
 internal sealed record FanSequenceRecording(FanSequenceRequest Request, string Status, string IndexSha256)
 {
+    internal int FrameCount { get; init; }
+    internal string? StopReason { get; init; }
     internal bool CanExport => Status == "complete" || (!Request.Paced60 && Status == "fan_draw_budget_exhausted");
 }
 
 internal static class FanSequenceBridge
 {
     internal const int FrameCount = 240;
+    internal const int MaxFrames = 360;
     private const string Addon = "FFxivGreenScreenDrawProbe.addon64";
     private const string Profile = "GreenScreenDrawProbe.lab.ini";
     private const string ReadySuffix = ".json.ready.json";
@@ -33,6 +39,7 @@ internal static class FanSequenceBridge
     internal const string PacedSamplingMode = "paced_qpc";
     internal static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(3);
     internal static readonly TimeSpan CaptureTimeout = TimeSpan.FromSeconds(90);
+    internal const int TriggerTimeoutMs = 120_000;
     internal static readonly TimeSpan PollDelay = TimeSpan.FromMilliseconds(120);
 
     internal static FanProbeSession CurrentSession()
@@ -108,14 +115,16 @@ internal static class FanSequenceBridge
     }
 
     internal static async Task<FanSequenceRecording> RecordAsync(FanProbeSession session, Action requested,
-        CancellationToken cancellation, bool pacedExporterAvailable = false, Action<string>? reportRequested = null)
+        CancellationToken cancellation, bool pacedExporterAvailable = false, Action<string>? reportRequested = null,
+        bool autoStart = false, Action<SequenceSignal>? progress = null, Func<bool>? cancelRequested = null,
+        bool manualStop = false, Func<bool>? stopRequested = null, int count = FrameCount)
     {
         var readyWait = Stopwatch.StartNew();
         FanSequenceRequest? request;
         do
         {
             cancellation.ThrowIfCancellationRequested();
-            request = FindReady(session, pacedExporterAvailable);
+            request = FindReady(session, pacedExporterAvailable, autoStart, manualStop, count);
             if (request != null) break;
             await Task.Delay(PollDelay, cancellation).ConfigureAwait(false);
         } while (readyWait.Elapsed < ReadyTimeout);
@@ -126,19 +135,36 @@ internal static class FanSequenceBridge
         PublishRequest(request);
         reportRequested?.Invoke(request.Report);
         requested();
-        return await AwaitReportAsync(request, CaptureTimeout, cancellation).ConfigureAwait(false);
+        await AwaitReportFileAsync(request, ReportTimeout(autoStart), cancellation, progress, cancelRequested, stopRequested).ConfigureAwait(false);
+        return ReadCompleted(request);
     }
 
-    internal static FanSequenceRequest? FindReady(FanProbeSession session, bool pacedExporterAvailable = false)
+    internal static FanSequenceRequest? FindReady(FanProbeSession session, bool pacedExporterAvailable = false, bool autoStart = false,
+        bool manualStop = false, int count = FrameCount)
     {
+        if (count is < 2 or > MaxFrames || (!manualStop && count != FrameCount)) throw new ArgumentOutOfRangeException(nameof(count));
         var ready = ReadReady(session);
         if (ready == null) return null;
         var (request, notice) = ready.Value;
         if (!ReadFlag(notice, "fanCastSupported") || !ReadFlag(notice, "fanSequenceSupported") ||
-            ReadInt(notice, "fanSequenceMaxFrames") < FrameCount || !ReadFlag(notice, "fanSequenceRequestTokenBound"))
+            ReadInt(notice, "fanSequenceMaxFrames") < count || !ReadFlag(notice, "fanSequenceRequestTokenBound"))
             throw new InvalidOperationException("当前采集扩展不支持这版蓝扇序列。请更新扩展并启用 FanCast。");
-        return request with { Paced60 = pacedExporterAvailable && ReadFlag(notice, "fanSequencePaced60Supported") };
+        bool paced = (manualStop || pacedExporterAvailable) && ReadFlag(notice, "fanSequencePaced60Supported");
+        if (manualStop && (autoStart || !paced || !ReadFlag(notice, "fanManualStopSupported")))
+            throw new InvalidOperationException("当前采集扩展不支持手动录制蓝扇。请更新配套扩展并重启游戏，或选择「立即录一段」。");
+        if (autoStart && (!paced || !SupportsAutoStart(notice, "fanAutoStartSupported")))
+            throw new InvalidOperationException("当前采集扩展不支持等待蓝扇出现。请更新配套扩展，或选择「立即录一段」。");
+        if (!paced && notice.TryGetProperty("fanSequenceAlphaWitnessSupported", out var witness) &&
+            witness.ValueKind == JsonValueKind.False)
+            throw new InvalidOperationException("当前配置无法整理旧格式蓝扇。请补齐配套的全画幅整理工具，或在扩展设置中启用 DrawPacket 后重启游戏。");
+        return request with { Paced60 = paced, AutoStart = autoStart, ManualStop = manualStop, RequestedFrames = count };
     }
+
+    internal static bool SupportsAutoStart(JsonElement notice, string capability) =>
+        ReadFlag(notice, capability) && ReadInt(notice, "autoStartTimeoutMs") == TriggerTimeoutMs;
+
+    internal static TimeSpan ReportTimeout(bool autoStart) =>
+        autoStart ? TimeSpan.FromMilliseconds(TriggerTimeoutMs) + CaptureTimeout : CaptureTimeout;
 
     internal static (FanSequenceRequest Request, JsonElement Notice)? ReadReady(FanProbeSession session)
     {
@@ -164,12 +190,19 @@ internal static class FanSequenceBridge
 
     internal static void PublishRequest(FanSequenceRequest request)
     {
-        if (FindReady(request.Session, request.Paced60) != request)
+        if (FindReady(request.Session, request.Paced60, request.AutoStart, request.ManualStop, request.RequestedFrames) != request)
             throw new InvalidOperationException("采集扩展已切换镜头，请重新点击录制。");
-        PublishRequestFile(request, request.Paced60 ? "fan-sequence-paced60" : "fan-sequence", FrameCount);
+        string command = request.ManualStop ? "fan-manual60" : request.AutoStart ? "fan-auto60" :
+            request.Paced60 ? "fan-sequence-paced60" : "fan-sequence";
+        PublishRequestFile(request, command, request.RequestedFrames);
     }
 
     internal static void PublishRequestFile(FanSequenceRequest request, string action, int count)
+    {
+        WriteArmFile(request, FormattableString.Invariant($"{request.Token}:{action}:{count}"), false);
+    }
+
+    internal static void WriteArmFile(FanSequenceRequest request, string command, bool replace)
     {
         string temporary = $"{request.ArmPath}.{Guid.NewGuid():N}.tmp";
         bool created = false;
@@ -178,12 +211,12 @@ internal static class FanSequenceBridge
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 created = true;
-                byte[] payload = Encoding.ASCII.GetBytes(FormattableString.Invariant($"{request.Token}:{action}:{count}"));
+                byte[] payload = Encoding.ASCII.GetBytes(command);
                 stream.Write(payload);
             }
-            File.Move(temporary, request.ArmPath);
+            File.Move(temporary, request.ArmPath, overwrite: replace);
         }
-        catch (IOException) when (File.Exists(request.ArmPath))
+        catch (IOException) when (!replace && File.Exists(request.ArmPath))
         {
             throw new InvalidOperationException("采集扩展已有采集请求，请等当前录制结束。");
         }
@@ -196,13 +229,77 @@ internal static class FanSequenceBridge
         return ReadCompleted(request);
     }
 
-    internal static async Task AwaitReportFileAsync(FanSequenceRequest request, TimeSpan timeout, CancellationToken cancellation)
+    internal static async Task AwaitReportFileAsync(FanSequenceRequest request, TimeSpan timeout, CancellationToken cancellation,
+        Action<SequenceSignal>? progress = null, Func<bool>? cancelRequested = null, Func<bool>? stopRequested = null)
+    {
+        try
+        {
+            await PollReportAsync(request, timeout, cancellation, progress, cancelRequested, stopRequested).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when ((request.AutoStart || request.ManualStop) && cancellation.IsCancellationRequested)
+        {
+            // On plugin unload, give the native reader time to accept the start command before replacing it.
+            var grace = Stopwatch.StartNew();
+            try
+            {
+                while (!File.Exists(request.Report) && grace.Elapsed < ReadyTimeout)
+                {
+                    if (request.ManualStop ? HasRecordingSignal(request) :
+                        HasSignal(request, ".waiting.json", trigger: false) || HasSignal(request, ".trigger.json", trigger: true))
+                    {
+                        if (stopRequested?.Invoke() == true && request.ManualStop)
+                            WriteArmFile(request, request.Token + ":stop-save", true);
+                        else
+                            WriteArmFile(request, request.Token + ":cancel", true);
+                        break;
+                    }
+                    await Task.Delay(PollDelay).ConfigureAwait(false);
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            {
+                // The collector still has its own bounded wait if the directory disappears during shutdown.
+            }
+            throw;
+        }
+    }
+
+    private static async Task PollReportAsync(FanSequenceRequest request, TimeSpan timeout, CancellationToken cancellation,
+        Action<SequenceSignal>? progress, Func<bool>? cancelRequested, Func<bool>? stopRequested)
     {
         var wait = Stopwatch.StartNew();
+        bool waiting = false, triggered = false, sentControl = false;
         do
         {
             cancellation.ThrowIfCancellationRequested();
             if (File.Exists(request.Report)) return;
+            if (request.AutoStart)
+            {
+                if (!triggered && HasSignal(request, ".trigger.json", trigger: true))
+                {
+                    triggered = true;
+                    progress?.Invoke(SequenceSignal.Capturing);
+                }
+                if (!triggered && !waiting && HasSignal(request, ".waiting.json", trigger: false))
+                {
+                    waiting = true;
+                    progress?.Invoke(SequenceSignal.WaitingForEffect);
+                }
+            }
+            if (request.ManualStop && !triggered && HasRecordingSignal(request))
+            {
+                triggered = true;
+                progress?.Invoke(SequenceSignal.Capturing);
+            }
+            if (!sentControl && (waiting || triggered))
+            {
+                bool cancel = cancelRequested?.Invoke() == true;
+                if (cancel || (request.ManualStop && stopRequested?.Invoke() == true))
+                {
+                    WriteArmFile(request, request.Token + (cancel ? ":cancel" : ":stop-save"), true);
+                    sentControl = true;
+                }
+            }
             if (NewestReadyFile(request.Session) is { } newer && newer.Shot > request.Shot)
             {
                 if (File.Exists(request.Report)) return;
@@ -213,6 +310,52 @@ internal static class FanSequenceBridge
         throw new TimeoutException($"等候原始序列超时，尚未收到本次录制报告。{request.Report}");
     }
 
+    private static bool HasSignal(FanSequenceRequest request, string suffix, bool trigger)
+    {
+        string path = request.Report + suffix;
+        if (!File.Exists(path)) return false;
+        using var json = JsonDocument.Parse(ReadFile(path, 4096));
+        var signal = json.RootElement;
+        return ReadString(signal, "requestToken") == request.Token &&
+            (!trigger || ReadInt(signal, "triggerPresent") > 0);
+    }
+
+    private static bool HasRecordingSignal(FanSequenceRequest request)
+    {
+        string path = request.Report + ".recording.json";
+        if (!File.Exists(path)) return false;
+        using var json = JsonDocument.Parse(ReadFile(path, 4096));
+        var signal = json.RootElement;
+        return ReadString(signal, "requestToken") == request.Token && ReadFlag(signal, "manualStopMode") &&
+            ReadInt(signal, "armPresent") >= 0;
+    }
+
+    internal static bool MatchesStart(JsonElement report, FanSequenceRequest request)
+    {
+        if (ReadFlag(report, "autoStart") != request.AutoStart || ReadFlag(report, "manualStopMode") != request.ManualStop)
+            return false;
+        if (request.ManualStop && (request.AutoStart || ReadInt(report, "requestedFrameCount") != request.RequestedFrames))
+            return false;
+        if (!request.AutoStart) return true;
+        int armed = ReadInt(report, "requestPresent");
+        int triggered = ReadInt(report, "triggerPresent");
+        return armed >= 0 && (triggered > armed || (triggered == 0 && ReadString(report, "status") != "complete"));
+    }
+
+    internal static bool CompletedFrameCountMatches(JsonElement report, FanSequenceRequest request, int observed, int files)
+    {
+        if (observed != files) return false;
+        if (!request.ManualStop) return observed == request.RequestedFrames;
+        if (ReadInt(report, "frameCount") != observed || ReadInt(report, "missingRequestedFrames") != 0)
+            return false;
+        return ReadString(report, "stopReason") switch
+        {
+            "user" => observed <= request.RequestedFrames,
+            "limit" => observed == request.RequestedFrames,
+            _ => false,
+        };
+    }
+
     internal static FanSequenceRecording ReadCompleted(FanSequenceRequest request)
     {
         byte[] bytes = ReadFile(request.Report, 512 * 1024);
@@ -220,7 +363,8 @@ internal static class FanSequenceBridge
         JsonElement report = json.RootElement;
         string schema = request.Paced60 ? OperationSchema : NativeSchema;
         if (ReadString(report, "schema") != schema || !MatchesSession(report, request.Session, request.Shot) ||
-            ReadString(report, "requestToken") != request.Token || ReadInt(report, "requestedFrames") != FrameCount)
+            ((request.AutoStart || request.ManualStop) && !request.Paced60) || !MatchesStart(report, request) || ReadString(report, "requestToken") != request.Token ||
+            ReadInt(report, "requestedFrames") != request.RequestedFrames)
             throw new InvalidDataException("收到的蓝扇报告与本次采集请求不符。");
         if (request.Paced60 && (ReadString(report, "samplingMode") != PacedSamplingMode ||
             ReadString(report, "captureExtent") != "full_target"))
@@ -228,12 +372,17 @@ internal static class FanSequenceBridge
 
         string? status = ReadString(report, "status");
         int observed = ReadInt(report, "observedFrames");
-        if (string.IsNullOrWhiteSpace(status) || status.Length > 128 || observed < 0 || observed > FrameCount ||
+        if (request.RequestedFrames is < 2 or > MaxFrames || string.IsNullOrWhiteSpace(status) || status.Length > 128 ||
+            observed < 0 || observed > request.RequestedFrames ||
             !report.TryGetProperty("frames", out var frames) || frames.ValueKind != JsonValueKind.Array ||
-            frames.GetArrayLength() > observed || (status == "complete" && (observed != FrameCount ||
-                frames.GetArrayLength() != FrameCount || (request.Paced60 && ReadInt(report, "faultPresent") != 0))))
+            frames.GetArrayLength() > observed || (status == "complete" && (!CompletedFrameCountMatches(report, request, observed, frames.GetArrayLength()) ||
+                (request.Paced60 && ReadInt(report, "faultPresent") != 0))))
             throw new InvalidDataException("收到的蓝扇报告帧数或状态无效。");
-        return new(request, status, Convert.ToHexString(SHA256.HashData(bytes)));
+        return new(request, status, Convert.ToHexString(SHA256.HashData(bytes)))
+        {
+            FrameCount = frames.GetArrayLength(),
+            StopReason = ReadString(report, "stopReason"),
+        };
     }
 
     private static (int Shot, string Ready)? NewestReadyFile(FanProbeSession session)

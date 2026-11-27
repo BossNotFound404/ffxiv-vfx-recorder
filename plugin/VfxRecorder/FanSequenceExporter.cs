@@ -29,7 +29,9 @@ internal static class FanSequenceExporter
 
     internal static bool SupportsPaced60(string exe) => HasCapability(exe, CapabilityFile, PacedCapability);
 
-    internal static bool HasCapability(string exe, string capabilityFile, string protocol)
+    internal static bool SupportsAutoStart(string exe) => HasCapability(exe, CapabilityFile, PacedCapability, "autoStartPreroll");
+
+    internal static bool HasCapability(string exe, string capabilityFile, string protocol, string? requiredFlag = null)
     {
         try
         {
@@ -37,7 +39,8 @@ internal static class FanSequenceExporter
             string marker = Path.Combine(Path.GetDirectoryName(exe)!, capabilityFile);
             if (!File.Exists(marker)) return false;
             using var json = JsonDocument.Parse(FanSequenceBridge.ReadFile(marker, 4096));
-            if (FanSequenceBridge.ReadString(json.RootElement, "protocol") != protocol) return false;
+            if (FanSequenceBridge.ReadString(json.RootElement, "protocol") != protocol ||
+                (requiredFlag != null && !FanSequenceBridge.ReadFlag(json.RootElement, requiredFlag))) return false;
             string? expected = FanSequenceBridge.ReadString(json.RootElement, "exeSha256");
             if (expected == null || expected.Length != 64 || !expected.All(char.IsAsciiHexDigit)) return false;
             using var executable = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -59,6 +62,8 @@ internal static class FanSequenceExporter
         if (Directory.Exists(output)) return ConfirmOutput(recording, output);
         if (!File.Exists(exe))
             throw new FileNotFoundException($"插件目录缺少蓝扇 AE 整理工具。{exe}");
+        if (recording.Request.AutoStart && !SupportsAutoStart(exe))
+            throw new InvalidOperationException("请使用支持等待蓝扇出现的新版整理工具，再点「重试整理」。");
         if (recording.Request.Paced60 && !SupportsPaced60(exe))
             throw new InvalidOperationException("当前蓝扇 AE 整理工具未验证支持 60 帧全画幅原始序列。");
 
@@ -142,7 +147,7 @@ internal static class FanSequenceExporter
             FanSequenceBridge.ReadString(manifest, "importer") != Importer ||
             !manifest.TryGetProperty("wholeCycle", out var cycle) || cycle.ValueKind != JsonValueKind.True ||
             !manifest.TryGetProperty("sourceFrames", out var frames) || frames.ValueKind != JsonValueKind.Array ||
-            frames.GetArrayLength() is < 3 or > FanSequenceBridge.FrameCount)
+            frames.GetArrayLength() < 3 || frames.GetArrayLength() > recording.Request.RequestedFrames)
             return false;
         byte[] bytes = FanSequenceBridge.ReadFile(recording.Request.Report, 512 * 1024);
         if (!string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), recording.IndexSha256, StringComparison.OrdinalIgnoreCase))

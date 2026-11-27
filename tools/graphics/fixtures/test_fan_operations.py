@@ -12,6 +12,8 @@ import numpy as np
 import OpenEXR
 from PIL import Image
 
+from export_fan_ae import export_paced
+from operation_review import review
 from pack_fan_operations import (cycle_bounds, decode_frame, export, inspect_index, preview_timing,
                                  refresh_paced_preview)
 from pack_terrain_fan import ASSET, ASSET_SHA256
@@ -119,6 +121,119 @@ class FanOperationTests(unittest.TestCase):
         self.assertEqual(len(index["frames"]), 60)
         self.assertEqual([frame["present"] for frame in index["frames"]], list(range(31, 150, 2)))
 
+    def make_manual(self):
+        self.make_paced()
+        self.record.update(manualStopMode=True, requestedFrames=32, requestedFrameCount=32, frameCount=4,
+                           stopReason="user", matchedTarget=True, missingRequestedFrames=0,
+                           processId=12, sessionShot=1, requestToken="fixture-review")
+        self.record["sampleGrid"]["maxObservedPresents"] = 16 * 32 + 128
+        self.write_index()
+
+    def test_review_and_single_frame_manual_trim_keep_native_data(self):
+        self.make_manual()
+        raw = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.root.iterdir()}
+        preview = self.root / "review.json"
+        plan = review(self.index, preview, inspect_index, fan=True)
+        self.assertEqual((plan["suggestedFirst"], plan["suggestedLast"], plan["brightest"]), (0, 3, 2))
+        self.assertEqual((plan["firstActive"], plan["lastActive"]), (1, 2))
+        self.assertEqual(plan["frames"][1]["bounds"], [18, 16, 19, 17])
+        self.assertEqual([row["qpc"] for row in plan["frames"]], [11000, 13000, 15000, 17000])
+        self.assertEqual(plan["durationSeconds"], 4 / 60)
+        with Image.open(self.root / plan["previewFile"]) as sheet:
+            self.assertGreater(sheet.width, 700)
+        with Image.open(self.root / plan["scrubSheets"][0]) as sheet:
+            self.assertEqual(sheet.size, (1152, 648))
+            self.assertFalse(np.array_equal(np.asarray(sheet.crop((0, 0, 192, 108))),
+                                            np.asarray(sheet.crop((192, 0, 384, 108)))))
+        self.assertEqual(plan["scrubSheets"], review(self.index, preview, inspect_index, fan=True)["scrubSheets"])
+        output = self.root / "single"
+        result = export_paced(self.index, output, 2, 2, preview)
+        self.assertEqual(result["sourceRangeInclusive"], [2, 2])
+        self.assertFalse(result["wholeCycle"])
+        self.assertEqual(result["sourceFrames"][0]["qpc"], 15000)
+        self.assertEqual(result["timelineSourceIndices"], [0])
+        self.assertEqual(result["sourceFrames"][0]["sha256"], plan["frames"][2]["sha256"])
+        expected_add, expected_gain, expected_trans, _ = self.decode(2)
+        for name, expected in [("01-multiply/multiply_000001.exr", expected_gain),
+                               ("02-add/add_000001.exr", expected_add)]:
+            with OpenEXR.File(str(output / name)) as image:
+                np.testing.assert_array_equal(image.channels()["RGB"].pixels, expected)
+        with Image.open(output / "coverage/coverage_000001.png") as mask:
+            np.testing.assert_array_equal(np.asarray(mask), np.rint((1 - expected_trans) * 65535))
+        self.assertEqual(raw, {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in raw})
+        self.write_frame(2, [(3, self.edge_tile(3))])
+        with self.assertRaisesRegex(ValueError, "预览不一致"):
+            export_paced(self.index, self.root / "changed", 1, 2, preview)
+        self.assertFalse((self.root / "changed").exists())
+
+    def test_manual_shorter_than_budget_does_not_require_a_complete_cycle(self):
+        self.make_manual()
+        self.record["frames"][3].update(screenDraws=1)
+        self.write_frame(3, [(3, self.edge_tile(3))])
+        self.write_index()
+        plan = review(self.index, self.root / "partial.json", inspect_index, fan=True)
+        self.assertEqual((plan["suggestedFirst"], plan["suggestedLast"]), (0, 3))
+        self.assertIn("部分", plan["selectionReason"])
+        self.assertEqual(export_paced(self.index, self.root / "partial-export")["sourceRangeInclusive"], [0, 3])
+        for first, last in ((-1, 1), (1, 4), (2, 1), (0, 0)):
+            with self.subTest(first=first, last=last), self.assertRaises(ValueError):
+                export_paced(self.index, self.root / "bad-range", first, last)
+        self.assertFalse((self.root / "bad-range").exists())
+
+    def test_manual_finish_guards_and_idle_takes(self):
+        self.make_manual()
+        original = deepcopy(self.record)
+        for change in (dict(stopReason="limit"), dict(frameCount=32), dict(requestedFrameCount=3),
+                       dict(manualStopMode="yes"), dict(missingRequestedFrames=28), dict(matchedTarget=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.record = {**original, **change}
+                self.write_index()
+                inspect_index(self.index)
+        self.record = original
+        self.record["matchedTarget"] = False
+        for i, frame in enumerate(self.record["frames"]):
+            frame.update(coverageDraws=0, screenDraws=0, addDraws=0)
+            self.write_frame(i, [])
+        self.write_index()
+        self.assertFalse(inspect_index(self.index)[0]["matchedTarget"])
+        with self.assertRaisesRegex(ValueError, "没有可见"):
+            review(self.index, self.root / "empty.json", inspect_index, fan=True)
+        self.assertFalse((self.root / "empty.json").exists())
+        with self.assertRaisesRegex(ValueError, "没有可见"):
+            export_paced(self.index, self.root / "empty-export", 0, 3)
+
+    def test_incomplete_auto_trigger_can_be_reviewed_without_borrowing_a_later_cycle(self):
+        self.make_paced(ticks=tuple(range(1000, 10001, 1000)), slots=(0, 1, None, 2, None, 3, None, 4, None, 5))
+        self.record.update(autoStart=True, requestPresent=12, triggerPresent=32, processId=12, sessionShot=1,
+                           requestToken="fixture-incomplete-auto")
+        for i, frame in enumerate(self.record["frames"]):
+            active = i in (1, 3, 4)
+            frame.update(coverageDraws=int(active), addDraws=int(active and i != 1), screenDraws=int(active))
+            self.write_frame(i, [(3, self.edge_tile(i))] if active else [])
+        self.write_index()
+        with self.assertRaisesRegex(ValueError, "No whole fan cycle"):
+            export_paced(self.index, self.root / "automatic")
+        preview = self.root / "review.json"
+        plan = review(self.index, preview, inspect_index, fan=True)
+        self.assertIn("未录到完整", plan["selectionReason"])
+        self.assertEqual((plan["suggestedFirst"], plan["suggestedLast"]), (0, 2))
+        result = export_paced(self.index, self.root / "explicit", 3, 4, preview)
+        self.assertEqual(result["sourceRangeInclusive"], [3, 4])
+        self.assertFalse(result["wholeCycle"])
+
+    def test_review_atlas_page_boundary_uses_raw_source_indices(self):
+        self.make_paced(ticks=tuple(2000 * i for i in range(1, 39)), slots=tuple(range(38)))
+        self.record["frames"][36].update(screenDraws=1)
+        self.write_frame(36, [(3, self.edge_tile(10))])
+        self.write_index()
+        plan = review(self.index, self.root / "pages.json", inspect_index, fan=True)
+        self.assertEqual((len(plan["scrubSheets"]), plan["brightest"]), (2, 36))
+        with (Image.open(self.root / plan["scrubSheets"][0]) as sheet1,
+              Image.open(self.root / plan["scrubSheets"][1]) as sheet2):
+            blank = sheet1.crop((0, 0, 192, 108))
+            self.assertFalse(np.array_equal(np.asarray(blank), np.asarray(sheet2.crop((0, 0, 192, 108)))))
+            np.testing.assert_equal(np.asarray(blank), np.asarray(sheet2.crop((192, 0, 384, 108))))
+
     def test_paced_60_from_120_hz_keeps_each_selected_present_and_whole_cycle(self):
         self.make_paced()
         output = self.root / "paced"
@@ -135,6 +250,40 @@ class FanOperationTests(unittest.TestCase):
         self.assertEqual([f["qpc"] for f in report["sourceFrames"]], [11000, 13000, 15000, 17000])
         self.assertEqual([f["selectionQpc"] for f in report["sourceFrames"]], [10000, 12000, 14000, 16000])
         self.assertEqual(len(list((output / "02-add").glob("*.exr"))), 4)
+
+    def test_auto_120hz_keeps_measured_preroll_and_immediate_first_draw(self):
+        self.make_paced(ticks=(1000, 2000, 3000, 4000, 5000, 6000), slots=(0, 1, None, 2, None, 3))
+        self.record.update(autoStart=True, requestPresent=12, triggerPresent=32)
+        self.write_index()
+        result = export(self.index, self.root / "triggered", 60, whole_cycle=True)
+        self.assertEqual([f["present"] for f in result["sourceFrames"]], [31, 32, 34, 36])
+        self.assertEqual(result["triggerPresent"], 32)
+        self.assertEqual(result["timelineSourceIndices"], [0, 1, 2, 3])
+
+        baseline = deepcopy(self.record)
+        for change in (lambda r: r.update(triggerPresent=33), lambda r: r.update(requestPresent=31),
+                       lambda r: r["frames"][0].update(coverageDraws=1),
+                       lambda r: r["frames"][0].update(tileCount=1),
+                       lambda r: r["frames"][1].update(coverageDraws=0, screenDraws=0, addDraws=0),
+                       lambda r: r.update(autoStart=False), lambda r: r.update(autoStart="true")):
+            self.record = deepcopy(baseline)
+            change(self.record)
+            self.write_index()
+            with self.assertRaises(ValueError):
+                inspect_index(self.index)
+
+    def test_auto_fan_does_not_substitute_a_larger_later_cast(self):
+        def frame(tiles, add=True):
+            return dict(tileCount=tiles, coverageDraws=int(bool(tiles)), screenDraws=int(bool(tiles)), addDraws=int(add and bool(tiles)))
+        frames = [frame(n) for n in (0, 1, 0, 12, 13, 0)]
+        self.assertEqual(cycle_bounds(frames, first_only=True), (0, 2))
+        self.assertEqual(cycle_bounds(frames), (2, 5))
+        frames[1] = frame(1, False)
+        with self.assertRaises(ValueError):
+            cycle_bounds(frames, first_only=True)
+        frames[1] = dict(tileCount=0, coverageDraws=1, screenDraws=1, addDraws=1)
+        with self.assertRaises(ValueError):
+            cycle_bounds(frames, first_only=True)
 
     def test_paced_accepts_proven_missing_grid_slot_without_synthetic_assets(self):
         self.make_paced(ticks=(1000, 5000, 6100, 7100, 8100, 9100), slots=(0, None, 2, 3, None, 4), missed=1)

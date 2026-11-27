@@ -7,7 +7,8 @@ import sys
 from PyInstaller.utils.hooks import copy_metadata
 
 here = Path(SPECPATH)
-data = [(str(Path(sys.base_prefix) / "LICENSE.txt"), "licenses/python")]
+data = [(str(here / "tower_sequence_import.jsx"), "."),
+        (str(Path(sys.base_prefix) / "LICENSE.txt"), "licenses/python")]
 for name in ("numpy", "OpenEXR", "Pillow"):
     data += copy_metadata(name)
 pyinstaller = distribution("pyinstaller")
@@ -28,5 +29,6 @@ exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="VfxTowerExport", cons
 collect = COLLECT(exe, a.binaries, a.datas, name="TowerExport", upx=False)
 bundle = Path(collect.name)
 capabilities = {"protocol": "tower-paced-operation-export-v1",
+                "manualReviewV1": True,
                 "exeSha256": hashlib.sha256((bundle / "VfxTowerExport.exe").read_bytes()).hexdigest()}
 (bundle / "tower-export-capabilities.json").write_text(json.dumps(capabilities) + "\n", encoding="utf-8")

@@ -4,7 +4,7 @@
 
 ## 卫月插件
 
-安装 .NET 10 SDK，准备同一发行版的 Dalamud API 15 程序集目录，其中应含 `Dalamud.dll` 和 `Dalamud.Bindings.ImGui.dll`。插件项目默认读取 `%APPDATA%\XIVLauncher\addon\Hooks\dev`，其他位置通过 `DalamudLibPath` 指定。参考构建使用 API 15.0.4.1。[Dalamud 插件开发指南](https://dalamud.dev/plugin-development/getting-started)
+安装 .NET 10 SDK，准备同一发行版的 Dalamud API 15 程序集目录，其中应含 `Dalamud.dll`、`Dalamud.Bindings.ImGui.dll` 和读取本地 AVFX 所需的 `Lumina.dll`。插件项目默认读取 `%APPDATA%\XIVLauncher\addon\Hooks\dev`，其他位置通过 `DalamudLibPath` 指定。参考构建使用 API 15.0.4.1。[Dalamud 插件开发指南](https://dalamud.dev/plugin-development/getting-started)
 
 ```powershell
 $api = 'D:\SDK\Dalamud-API15'
@@ -55,6 +55,14 @@ Copy-Item artifacts/replay/replay_draw_packet.exe dist/FanExport/
 对于旧版中央取样蓝扇记录，把第一条命令的 `--paced-operations` 改成 `--replay-exe artifacts/replay/replay_draw_packet.exe`，保留同一次录制的绘制包及前后像素。
 
 ## 提交改动
+
+### 复查陌生 AVFX 的绘制诊断
+
+在 x64 Native Tools Command Prompt 中运行 `tools\graphics\fixtures\check_draw_identity.cmd artifacts\identity-check`，可在 Windows 的 D3D11 软件设备上核对着色器和视图编号、共享深度资源与绑定数量上限。运行前面的托管回归可核对旧版、缺项、混用扩展会话和外形相同的两个候选组。
+
+对于已能通过原始绘制逐字节回放的单笔样本，用回放器的 `--rgb-controls` 输出原混合黑、白、灰、绿及彩色图案。运行 `python tools/graphics/check_rgb_affine.py CONTROL_DIRECTORY` 检验逐通道的“底图 × 增益 + 相加层”。给出 `--original-before` 和 `--original-after` 可以额外对照同帧的原始像素。该工具按底图 Alpha 分开报告，输出固定 Alpha 的单笔 RGB 结果。完整动画、后处理与目标归属需要另外验证。
+
+### 报告问题与变更协议
 
 在 Issue 里写明工具版本、特效、分辨率、采样方式、错误文本，标明问题出现在会话识别、采集、整理还是 AE 导入。请用合成样例重现，提交前移除本机路径、会话令牌、游戏文件和第三方安装包。
 
