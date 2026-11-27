@@ -1,0 +1,14 @@
+**/bin/
+**/obj/
+__pycache__/
+.venv/
+build/
+dist/
+artifacts/
+*.addon64
+*.exe
+*.dll
+*.pdb
+*.rdc
+*.fanop
+*.exr

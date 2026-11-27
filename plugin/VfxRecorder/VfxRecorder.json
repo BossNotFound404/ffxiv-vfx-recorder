@@ -1,0 +1,12 @@
+{
+  "Author": "BossNotFound404",
+  "Name": "VFX Recorder / 特效录制",
+  "InternalName": "VfxRecorder",
+  "AssemblyVersion": "0.1.0.0",
+  "DalamudApiLevel": 15,
+  "CanUnloadAsync": false,
+  "ApplicableVersion": "any",
+  "Punchline": "录制蓝扇与 m0119 分摊塔特效，保存原始序列并整理 AE 素材。",
+  "Description": "输入 /vfxrec 打开录制面板。角色载入、机位就绪后可在当前场地录制蓝扇，或录制已支持的 m0119 分摊塔地面预览。使用相应版本的 ReShade 采集扩展。",
+  "Tags": ["VFX", "capture", "After Effects"]
+}

@@ -1,0 +1,39 @@
+Windows x64 binary distribution
+
+The tagged source for VfxRecorder.dll, both Python exporter entry points, the
+AE importer, the D3D11 packet replayer, and the optional native add-on is:
+https://github.com/BossNotFound404/ffxiv-vfx-recorder/tree/v0.1.0-preview.1
+
+FanExport and TowerExport carry independent copies of the following runtimes.
+The full notices are in this directory and each exporter's _internal directory.
+
+* python311.dll, base_library.zip, standard library extensions, and embedded
+  Python bytecode: CPython 3.11.3, PSF license and upstream third-party terms.
+  _internal/licenses/python/LICENSE.txt includes Windows build terms and the
+  bzip2, OpenSSL/SSLeay, libffi and other upstream notices. See Expat.txt,
+  decimal-source.txt, XZ.txt and zlib.txt here for supplementary attribution.
+* GreenScreenFanExport.exe and VfxTowerExport.exe include CPython modules and
+  the unmodified PyInstaller 6.16.0 bootloader with its license exception.
+  The full terms are in _internal/licenses/pyinstaller/COPYING.txt.
+* OpenEXR.cp311-win_amd64.pyd and the Python Imath compatibility module are
+  from the OpenEXR 3.5.5 binary wheel. Its BSD license and supplementary
+  Imath, libdeflate, OpenJPH, pybind11 and Zstandard notices are included.
+* NumPy 2.4.6 modules and extensions, libscipy_openblas64_*.dll and its
+  packaged dependencies are from the NumPy wheel. See its BSD-3-Clause,
+  OpenBLAS, LAPACK and GCC Runtime Library Exception notices in
+  _internal/numpy-2.4.6.dist-info/licenses/.
+* Pillow 13.0.0 modules and PIL/*.pyd are from the Pillow wheel. See the
+  MIT-CMU and third-party notices in _internal/pillow-13.0.0.dist-info/licenses/
+  and the upstream software bill of materials in its sboms/ directory.
+  Portions of this software are copyright The FreeType Project (www.freetype.org).
+  This software is based in part on the work of the Independent JPEG Group.
+* VCRUNTIME140.dll and VCRUNTIME140_1.dll are Microsoft redistributables from
+  the CPython Windows distribution. msvcp140-*.dll is Microsoft's Visual C++
+  runtime supplied by the NumPy wheel. Copyright Microsoft Corporation.
+  Microsoft's terms for this code apply to recipients and redistributors.
+  See the additional conditions for this Windows binary build in CPython's
+  LICENSE.txt and https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
+
+See README.txt in this directory for upstream source and distribution links
+and the OpenSSL / SSLeay acknowledgements. Windows 10/11 supplies the Universal
+C Runtime, Direct3D and Windows API libraries used by these tools.
