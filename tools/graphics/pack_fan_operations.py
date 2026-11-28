@@ -1,0 +1,469 @@
+"""Decode an entire native full-viewport blue-fan burst after recording has finished."""
+
+import argparse
+from bisect import bisect_right
+import hashlib
+import json
+import math
+from pathlib import Path
+import os
+import struct
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from PIL import Image
+
+from pack_rt0_exr import write_rgb
+from pack_terrain_fan import ASSET, ASSET_SHA256
+
+
+HEADER = struct.Struct("<8s6I")
+EDGE = 16
+TILE = np.dtype([("id", "<u4"), ("samples", "<f2", (EDGE, EDGE, 8))])
+QPC_MAX = 2**63 - 1
+PRESENT_MAX = 2**32 - 1
+DEFAULT_IMPORTER = "导入全屏蓝扇.jsx"
+
+
+def integer(row, key, lower, upper):
+    if not isinstance(row, dict):
+        raise ValueError(f"Expected a native metadata object containing {key}.")
+    value = row.get(key)
+    if type(value) is not int or not lower <= value <= upper:
+        raise ValueError(f"Invalid {key}: {value}")
+    return value
+
+
+def capture_count(record, limit):
+    budget = integer(record, "requestedFrames", 2, limit)
+    manual = record.get("manualStopMode", False)
+    if type(manual) is not bool:
+        raise ValueError("Invalid manual recording mode.")
+    if not manual:
+        return integer(record, "observedFrames", budget, budget)
+    if record.get("samplingMode") != "paced_qpc" or record.get("autoStart", False) is not False:
+        raise ValueError("Invalid manual capture schedule.")
+    count = integer(record, "observedFrames", 1, budget)
+    integer(record, "requestedFrameCount", budget, budget)
+    integer(record, "frameCount", count, count)
+    integer(record, "missingRequestedFrames", 0, 0)
+    if (record.get("stopReason") not in ("user", "limit") or
+            (record["stopReason"] == "limit" and count != budget) or type(record.get("matchedTarget")) is not bool):
+        raise ValueError("Manual capture finish metadata disagrees with the published frames.")
+    return count
+
+
+def target_draws(frame):
+    return sum(frame.get(key, 0) for key in ("coverageDraws", "screenDraws", "addDraws"))
+
+
+def require_visible_target(frames):
+    if not any(target_draws(frame) and frame["tileCount"] for frame in frames):
+        raise ValueError("所选帧内没有可见的目标特效。请扩大首尾范围，或在目标特效出现时重新录制。")
+
+
+def preview_timing(frames, frequency, fps):
+    times = [frame["qpc"] - frames[0]["qpc"] for frame in frames]
+    # Hold the last sample through the first output tick at or after it.
+    last_output = (times[-1] * fps + frequency - 1) // frequency
+    if last_output > fps * 120:
+        raise ValueError("Unexpected capture duration; inspect native timing before exporting.")
+    ticks_scaled = [tick * fps for tick in times]
+    mapping = [bisect_right(ticks_scaled, i * frequency) - 1 for i in range(last_output + 1)]
+    return [tick / frequency for tick in times], mapping
+
+
+def preview_metadata(record, frames, frequency, fps):
+    if record.get("samplingMode") != "paced_qpc":
+        times, mapping = preview_timing(frames, frequency, fps)
+        return times, {
+            "previewTiming": "observed_present_qpc",
+            "timelineSourceIndices": mapping,
+            "lastFramePolicy": "Hold the last observed sample through the first output tick at or after it.",
+        }
+    rate = record["sampleGrid"]["rate"]
+    first, last = frames[0]["scheduleSlot"], frames[-1]["scheduleSlot"]
+    offsets = [frame["scheduleSlot"] - first for frame in frames]
+    if last - first >= rate * 120:
+        raise ValueError("Unexpected capture duration; inspect the native sample schedule before exporting.")
+    preview_count = ((last - first + 1) * fps + rate - 1) // rate
+    mapping = [bisect_right(offsets, tick * rate // fps) - 1 for tick in range(preview_count)]
+    missing = sorted(set(range(first, last + 1)) - {frame["scheduleSlot"] for frame in frames})
+    first_present, last_present = frames[0]["present"], frames[-1]["present"]
+    unselected = sum(row["scheduleSlot"] is None and first_present < row["present"] < last_present
+                     for row in record["observedPresents"])
+    return [offset / rate for offset in offsets], {
+        "previewTiming": "native_schedule_slots",
+        "timelineSourceIndices": mapping,
+        "previewGrid": {"rate": rate, "firstScheduleSlot": first, "lastScheduleSlot": last,
+                        "missingScheduleSlots": missing},
+        "intentionalUnselectedPresentsInSourceRange": unselected,
+        "lastFramePolicy": "End after the last scheduled source slot. Hold the prior sample at a missing slot.",
+    }
+
+
+def preview_files(report, times, importer):
+    w, h, fps = report["width"], report["height"], report["outputFps"]
+    mapping = report["timelineSourceIndices"]
+    config = {"width": w, "height": h, "previewFps": fps, "previewFrames": len(mapping),
+              "duration": len(mapping) / fps, "times": times,
+              "paths": {"multiply": "01-multiply/multiply_000001.exr", "add": "02-add/add_000001.exr"}}
+    if report["previewTiming"] == "native_schedule_slots":
+        config.update(sourceFps=report["previewGrid"]["rate"], timelineSourceIndices=mapping)
+        timing = f"实速预览使用 {fps} fps。原采样时点缺帧时保持上一张。"
+    else:
+        timing = f"实速预览按游戏计时在 {fps} fps 时间线上播放。"
+    template = Path(__file__).with_name("fan_sequence_import.jsx").read_text(encoding="utf-8-sig")
+    guide = (f"采样范围 {w}×{h}。在 AE 中运行「{importer}」。"
+             f"逐帧合成保留全部 {len(report['sourceFrames'])} 张原帧。{timing}"
+             "可在逐帧合成底部加入自己的背景。时间线自上而下放 Add（相加）、Multiply（相乘）和你的底图。"
+             "Multiply 已包含逐帧暗底，coverage 目录用于单独查看遮挡。"
+             "素材记录游戏后处理前的线性光，游戏画面中的辉光和色调映射会影响最终外观。\n")
+    return {
+        "sequence.json": json.dumps(report, indent=2, allow_nan=False).encode("utf-8") + b"\n",
+        importer: template.replace("/*__CAPTURE_CONFIG__*/ null", json.dumps(config)).encode("utf-8-sig"),
+        "导入说明.txt": guide.encode("utf-8-sig"),
+    }
+
+
+def inspect_paced_schedule(record, frames, first, arm_qpc, frequency):
+    grid = record.get("sampleGrid")
+    if not isinstance(grid, dict):
+        raise ValueError("Missing paced capture sample grid.")
+    integer(grid, "originQpc", arm_qpc, arm_qpc)
+    rate = integer(grid, "rate", 60, 60)
+    tolerance = integer(grid, "earlyToleranceQpcTicks", frequency // 1000, frequency // 1000)
+    max_observed = integer(grid, "maxObservedPresents", len(frames), PRESENT_MAX - first + 1)
+    max_elapsed = integer(grid, "maxElapsedQpcTicks", 1, QPC_MAX)
+    observed = integer(record, "observedGamePresents", len(frames), max_observed)
+    ledger = record.get("observedPresents")
+    if not isinstance(ledger, list) or len(ledger) != observed:
+        raise ValueError("The paced capture Present ledger is incomplete.")
+
+    auto_start = record.get("autoStart", False)
+    if type(auto_start) is not bool or (not auto_start and ("triggerPresent" in record or "requestPresent" in record)):
+        raise ValueError("Invalid automatic trigger metadata.")
+    fan_preroll = auto_start and record.get("schema") == "fan-native-operation-sequence-v2"
+    if auto_start:
+        integer(record, "requestPresent", 1, first - (1 if fan_preroll else 2))
+        trigger = first + int(fan_preroll)
+        integer(record, "triggerPresent", trigger, trigger)
+        if fan_preroll:
+            if len(frames) < 3 or frames[0]["tileCount"] or frames[1]["present"] != trigger:
+                raise ValueError("The automatic fan capture lacks its measured leading neutral frame or first draw.")
+            roles = ("coverageDraws", "screenDraws", "addDraws")
+            for role in roles:
+                integer(frames[0], role, 0, 0)
+            if not sum(integer(frames[1], role, 0, PRESENT_MAX) for role in roles):
+                raise ValueError("No supported fan draw was recorded at the trigger Present.")
+        elif not frames[0].get("towerDrawMask") or not record.get("towerGroupFrames"):
+            raise ValueError("The automatic tower capture has no confirmed ordered draw group.")
+        elif not any(frame["tileCount"] for frame in frames):
+            raise ValueError("The triggered tower produced no visible pixels during the recording.")
+
+    phase_qpc, phase_slot = arm_qpc, 0
+    previous_qpc, last_slot, selected = arm_qpc, -1, 0
+    for i, row in enumerate(ledger):
+        present = integer(row, "present", first + i, first + i)
+        qpc = integer(row, "qpc", previous_qpc + 1, min(arm_qpc + max_elapsed, QPC_MAX))
+        # The capture is armed for the next draw interval, so scheduling uses
+        # the previous Present's QPC. The selected frame keeps its own QPC.
+        if fan_preroll and i == 1:
+            # The draw detector observes every Present before the first draw.
+            # Force that actual interval onto slot one, even above 60 game FPS.
+            phase_qpc, phase_slot = previous_qpc, 1
+        eligible_slot = phase_slot + (previous_qpc - phase_qpc + tolerance) * rate // frequency
+        expected_slot = eligible_slot if eligible_slot > last_slot else None
+        slot = row.get("scheduleSlot")
+        if ("scheduleSlot" not in row or (slot is not None and type(slot) is not int)
+                or slot != expected_slot):
+            raise ValueError(f"Paced selection disagrees with the QPC schedule at Present {present}.")
+        if slot is not None:
+            if selected == len(frames):
+                raise ValueError("A scheduled Present has no published native frame.")
+            frame = frames[selected]
+            integer(frame, "scheduleSlot", slot, slot)
+            integer(frame, "selectionQpc", previous_qpc, previous_qpc)
+            if frame["qpc"] != qpc or frame["present"] != present:
+                raise ValueError(f"Paced frame {selected} disagrees with its selected Present or timing.")
+            last_slot = slot
+            selected += 1
+        previous_qpc = qpc
+    if selected != len(frames) or ledger[-1]["scheduleSlot"] is None:
+        raise ValueError("The paced ledger must end on the final saved Present.")
+    integer(grid, "missedSlots", last_slot + 1 - selected, last_slot + 1 - selected)
+
+
+def inspect_index(path):
+    raw = path.read_bytes()
+    record = json.loads(raw)
+    if (record.get("schema") != "fan-native-operation-sequence-v2"
+            or record.get("captureExtent") != "full_target" or record.get("status") != "complete"
+            or (record.get("asset"), record.get("assetSha256")) != (ASSET, ASSET_SHA256)):
+        raise ValueError("Expected a complete full-viewport native blue-fan operation recording.")
+    w = integer(record, "fullTargetWidth", 1, 2560)
+    h = integer(record, "fullTargetHeight", 1, 2560)
+    if w * h > 2560 * 1440:
+        raise ValueError("Unexpected native pixel count.")
+    grid_size = math.ceil(w / EDGE) * math.ceil(h / EDGE)
+    count = capture_count(record, 360)
+    frames = record.get("frames")
+    integer(record, "faultPresent", 0, 0)
+    if not isinstance(frames, list) or len(frames) != count:
+        raise ValueError("Frames are missing or a native capture fault was recorded.")
+    frequency = integer(record, "qpcFrequency", 1, QPC_MAX)
+    arm_qpc = previous = integer(record, "armQpc", 1, QPC_MAX)
+    first = integer(record, "armPresent", 0, PRESENT_MAX - count) + 1
+    mode = record.get("samplingMode", "native_every_present")
+    if mode not in ("native_every_present", "paced_qpc"):
+        raise ValueError(f"Unsupported native sampling mode: {mode}")
+    if record.get("autoStart") and mode != "paced_qpc":
+        raise ValueError("An automatic fan capture requires its paced trigger ledger.")
+    if mode == "native_every_present" and any(key in record for key in
+                                             ("sampleGrid", "observedGamePresents", "observedPresents")):
+        raise ValueError("An every-Present recording cannot contain a paced capture ledger.")
+    for i, frame in enumerate(frames):
+        tile_count = integer(frame, "tileCount", 0, grid_size)
+        if record.get("manualStopMode"):
+            for role in ("coverageDraws", "screenDraws", "addDraws"):
+                integer(frame, role, 0, PRESENT_MAX)
+            if tile_count and not target_draws(frame):
+                raise ValueError("A visible manual frame has no matching fan draws.")
+        ticks = integer(frame, "qpc", previous + 1, QPC_MAX)
+        present = integer(frame, "present", first, PRESENT_MAX)
+        integer(frame, "index", i, i)
+        if ((mode == "native_every_present" and (present != first + i
+                    or "scheduleSlot" in frame or "selectionQpc" in frame))
+                or frame["file"] != f"{path.name}.frame-{i}.fanop"
+                or frame["bytes"] != HEADER.size + tile_count * TILE.itemsize):
+            raise ValueError(f"Invalid identity, geometry or payload size at source frame {i}.")
+        previous = ticks
+    if record.get("manualStopMode") and record["matchedTarget"] != any(map(target_draws, frames)):
+        raise ValueError("Manual target identification disagrees with the recorded fan draws.")
+    if mode == "paced_qpc":
+        inspect_paced_schedule(record, frames, first, arm_qpc, frequency)
+        for frame in frames:
+            frame_path = path.parent / frame["file"]
+            verify_frame_size(frame_path, frame)
+    return record, frequency, hashlib.sha256(raw).hexdigest()
+
+
+def verify_frame_size(path, frame):
+    try:
+        valid = path.resolve(strict=True).parent == path.parent.resolve() and path.stat().st_size == frame["bytes"]
+    except FileNotFoundError:
+        valid = False
+    if not valid:
+        raise ValueError(f"Missing or mismatched frame payload: {path.name}")
+
+
+def read_tiles(path, frame, w, h):
+    verify_frame_size(path, frame)
+    raw = path.read_bytes()
+    expected = (b"FANOP002", w, h, EDGE, frame["tileCount"], frame["index"], frame["present"])
+    if len(raw) != frame["bytes"] or HEADER.unpack_from(raw) != expected:
+        raise ValueError(f"Frame header disagrees with the index: {path.name}")
+    records = np.frombuffer(raw, TILE, offset=HEADER.size)
+    tiles_x, tiles_y = math.ceil(w / EDGE), math.ceil(h / EDGE)
+    ids = records["id"]
+    if np.any(ids >= tiles_x * tiles_y) or len(np.unique(ids)) != len(ids):
+        raise ValueError(f"Invalid tile IDs in {path.name}")
+    return records, hashlib.sha256(raw).hexdigest()
+
+
+def decode_frame(path, frame, w, h):
+    records, digest = read_tiles(path, frame, w, h)
+    ids = records["id"]
+    tiles_x, tiles_y = math.ceil(w / EDGE), math.ceil(h / EDGE)
+    # Keep the full spatial extent. Zero emission and unit transmission/gain
+    # are the native neutral values for every omitted tile.
+    canvas = np.empty((tiles_y * EDGE, tiles_x * EDGE, 8), np.float16)
+    canvas[..., :7] = 0
+    canvas[..., 7] = 15
+    blocks = canvas.reshape(tiles_y, EDGE, tiles_x, EDGE, 8).swapaxes(1, 2)
+    blocks[ids // tiles_x, ids % tiles_x] = records["samples"]
+    emission, gain, transmission = decode_samples(canvas[:h, :w], path)
+    return emission, gain, transmission, digest
+
+
+def decode_samples(pixels, path):
+    if not np.isfinite(pixels).all():
+        raise ValueError(f"Nonfinite native sample in {path.name}")
+    flags = pixels[..., 7].astype(np.uint8)
+    if not np.array_equal(flags, pixels[..., 7]) or np.any(flags > 15):
+        raise ValueError(f"Invalid complementary encoding in {path.name}")
+    controls = pixels[..., 3:7].astype(np.float32)
+    for channel in range(4):
+        data = controls[..., channel]
+        np.subtract(1.0, data, out=data, where=(flags & (1 << channel)) != 0)
+    transmission = controls[..., 0]
+    if np.any(transmission < 0) or np.any(transmission > 1):
+        raise ValueError(f"Invalid native coverage in {path.name}")
+    return pixels[..., :3], controls[..., 1:], transmission
+
+
+def cycle_bounds(frames, *, first_only=False):
+    """Choose one run with measured neutral frames on both sides."""
+    candidates = []
+    start = None
+    roles = ("coverageDraws", "screenDraws", "addDraws")
+    for i, frame in enumerate(frames):
+        if frame["tileCount"] > 0:
+            if start is None:
+                start = i
+        elif start is not None:
+            if start > 0:
+                group = frames[start:i]
+                if all(any(f.get(role, 0) for f in group) for role in roles):
+                    candidates.append((sum(f["tileCount"] for f in group), start - 1, i))
+            if first_only:
+                break
+            start = None
+        elif first_only and i > 1 and not any(frame.get(role, 0) for role in roles):
+            # The trigger draw and its successors disappeared without any
+            # visible contribution. Do not borrow a later cast of the asset.
+            break
+    if not candidates:
+        raise ValueError("No whole fan cycle with neutral frames before and after all three draw roles.")
+    _, first, last = max(candidates)
+    return first, last
+
+
+def export(index, destination, fps, whole_cycle=False, *, first=None, last=None):
+    index = index.resolve(strict=True)
+    destination = destination.absolute()
+    record, frequency, index_hash = inspect_index(index)
+    if destination.exists() or not 1 <= fps <= 99:
+        raise ValueError("Choose a new directory and an AE preview frame rate from 1 to 99.")
+    frames = record["frames"]
+    if first is not None or last is not None:
+        whole_cycle = False
+    if whole_cycle:
+        first, last = cycle_bounds(frames, first_only=record.get("autoStart") is True)
+    else:
+        first = 0 if first is None else first
+        last = len(frames) - 1 if last is None else last
+        if type(first) is not int or type(last) is not int or not 0 <= first <= last < len(frames):
+            raise ValueError("所选首尾帧超出本次录制的范围。")
+    frames = frames[first:last + 1]
+    if record.get("manualStopMode") or record.get("samplingMode") == "paced_qpc":
+        require_visible_target(frames)
+    w, h = record["fullTargetWidth"], record["fullTargetHeight"]
+    times, timing_fields = preview_metadata(record, frames, frequency, fps)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".fanop-", dir=destination.parent) as work:
+        stage = Path(work) / "sequence"
+        for folder in ("01-multiply", "02-add", "coverage"):
+            (stage / folder).mkdir(parents=True)
+        source_evidence = []
+        for i, frame in enumerate(frames):
+            emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
+            sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
+            if record.get("samplingMode") == "paced_qpc":
+                sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
+            source_evidence.append(sample)
+            tag = f"{i+1:06}"
+            write_rgb(stage / "01-multiply" / f"multiply_{tag}.exr", gain)
+            write_rgb(stage / "02-add" / f"add_{tag}.exr", emission)
+            alpha = np.rint((1 - trans) * 65535).astype(np.uint16)
+            Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
+        if hashlib.sha256(index.read_bytes()).hexdigest() != index_hash:
+            raise ValueError("The source index changed during export.")
+        report = {"format": "full-native-fan-ae-v2", "width": w, "height": h, "outputFps": fps,
+                  "host": record["hostExecutable"], "nativeIndex": index.name, "nativeIndexSha256": index_hash,
+                  "recordedFrames": record["observedFrames"], "sourceRangeInclusive": [first, last],
+                  "wholeCycle": whole_cycle,
+                  "samplingMode": record.get("samplingMode", "native_every_present"),
+                  "qpcFrequency": frequency, "sourceFrames": source_evidence, **timing_fields,
+                  "formula": "linear RGBA16F scene RGB (before game post) approximated by background * Multiply + Add. "
+                             "Coverage PNG is a separate measurement; the Multiply pass already includes dark backing."}
+        if report["samplingMode"] == "paced_qpc":
+            report.update(sampleGrid=record["sampleGrid"], observedGamePresents=record["observedGamePresents"],
+                          intentionalUnselectedPresents=record["observedGamePresents"] - record["observedFrames"],
+                          observedPresents=record["observedPresents"])
+        if record.get("autoStart"):
+            report.update(autoStart=True, requestPresent=record["requestPresent"], triggerPresent=record["triggerPresent"])
+        if record.get("manualStopMode"):
+            report.update(manualStopMode=True, stopReason=record["stopReason"], requestedFrames=record["requestedFrames"])
+        for name, data in preview_files(report, times, DEFAULT_IMPORTER).items():
+            (stage / name).write_bytes(data)
+        stage.rename(destination)
+    return report
+
+
+def refresh_paced_preview(index, destination, backup):
+    """Refresh an existing matching export in place without touching image sequences."""
+    index, destination = index.resolve(strict=True), destination.resolve(strict=True)
+    record, frequency, index_hash = inspect_index(index)
+    existing = (destination / "sequence.json").read_bytes()
+    report = json.loads(existing)
+    if (record.get("samplingMode") != "paced_qpc" or report.get("samplingMode") != "paced_qpc"
+            or report.get("format") != "full-native-fan-ae-v2" or report.get("nativeIndex") != index.name
+            or report.get("nativeIndexSha256") != index_hash):
+        raise ValueError("The existing export must match the original paced capture index.")
+    source = record["frames"]
+    first, last = report["sourceRangeInclusive"]
+    if type(first) is not int or type(last) is not int or not 0 <= first <= last < len(source):
+        raise ValueError("Unexpected source range in the existing export.")
+    frames = source[first:last + 1]
+    if ((report["width"], report["height"]) != (record["fullTargetWidth"], record["fullTargetHeight"])
+            or report["qpcFrequency"] != frequency or len(report["sourceFrames"]) != len(frames)):
+        raise ValueError("The existing export dimensions, clock or source frame count differ.")
+    for source_frame, saved in zip(frames, report["sourceFrames"]):
+        keys = ("index", "present", "qpc", "scheduleSlot", "selectionQpc")
+        if (any(saved.get(key) != source_frame[key] for key in keys)
+                or sha256_file(index.parent / source_frame["file"]) != saved.get("sha256")):
+            raise ValueError("An existing export frame disagrees with its native capture.")
+    for folder, prefix, ext in (("01-multiply", "multiply", "exr"), ("02-add", "add", "exr"),
+                                ("coverage", "coverage", "png")):
+        expected = {f"{prefix}_{i + 1:06}.{ext}" for i in range(len(frames))}
+        actual = {p.name for p in (destination / folder).glob(f"*.{ext}") if p.is_file() and p.stat().st_size > 0}
+        if actual != expected:
+            raise ValueError(f"Existing image sequence is missing or has unexpected files: {folder}")
+    importer = report.get("importer", DEFAULT_IMPORTER)
+    if importer not in (DEFAULT_IMPORTER, "导入蓝扇序列.jsx"):
+        raise ValueError("Unexpected importer filename in the existing export.")
+    fps = integer(report, "outputFps", 1, 99)
+    times, timing_fields = preview_metadata(record, frames, frequency, fps)
+    report.update(timing_fields)
+    updated = preview_files(report, times, importer)
+    originals = {name: (destination / name).read_bytes() for name in updated}
+    if originals["sequence.json"] != existing or sha256_file(index) != index_hash:
+        raise ValueError("The export metadata or native index changed during verification.")
+    backup.mkdir(parents=True, exist_ok=False)
+    for name, payload in originals.items():
+        (backup / name).write_bytes(payload)
+    with TemporaryDirectory(prefix=".fanop-timing-", dir=destination) as staging:
+        staging = Path(staging)
+        for name, payload in updated.items():
+            (staging / name).write_bytes(payload)
+        replaced = []
+        try:
+            for name in updated:
+                if (destination / name).read_bytes() != originals[name]:
+                    raise ValueError(f"The existing preview changed during refresh: {name}")
+                os.replace(staging / name, destination / name)
+                replaced.append(name)
+        except (OSError, ValueError):
+            for name in reversed(replaced):
+                (staging / name).write_bytes(originals[name])
+                os.replace(staging / name, destination / name)
+            raise
+    return report
+
+
+def sha256_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("index", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--fps", type=int, default=60)
+    parser.add_argument("--whole-cycle", action="store_true", help="Export one complete effect between measured neutral frames.")
+    args = parser.parse_args()
+    result = export(args.index, args.output, args.fps, args.whole_cycle)
+    print(f"{result['width']} x {result['height']}, {len(result['sourceFrames'])} frames saved in each pass, "
+          f"{len(result['timelineSourceIndices'])} preview ticks at {args.fps} fps")

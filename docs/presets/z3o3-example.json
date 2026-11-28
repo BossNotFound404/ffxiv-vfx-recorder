@@ -1,0 +1,13 @@
+{
+  "schema": "vfx-recorder-preset-pack",
+  "version": 1,
+  "groups": ["待实测"],
+  "presets": [
+    {
+      "name": "z3o3_b0_g08t0n",
+      "path": "vfx/monster/gimmick2/eff/z3o3_b0_g08t0n.avfx",
+      "note": "国际服本地文件含 11 个纹理槽、16 个粒子定义（Blend × 7、Add × 9）。实际录制仍待验证。",
+      "group": "待实测"
+    }
+  ]
+}

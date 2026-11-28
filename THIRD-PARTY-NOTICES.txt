@@ -1,0 +1,69 @@
+VFX Recorder — notices for the managed plugin and native capture add-on
+
+RenderDoc in-application API
+https://github.com/baldurk/renderdoc/blob/v1.47/renderdoc/api/app/renderdoc_app.h
+
+The managed adapter uses the application's v1.0.0 function table based on this
+header. RenderDoc itself is an optional, separately installed application.
+The MIT License (MIT)
+
+Copyright (c) 2015-2026 Baldur Karlsson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+ReShade 6.8.0 add-on API (API version 20)
+https://github.com/crosire/reshade/tree/v6.8.0/include
+
+ReShade's header-only add-on API is marked BSD-3-Clause OR MIT. For code
+compiled into this project's native add-on the MIT option is used.
+The MIT License (MIT)
+
+Copyright (C) 2021 Patrick Mours
+Copyright (C) 2014-2026 Omar Cornut (reshade_overlay.hpp)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+The managed plugin references the user's Dalamud API 15 assemblies.
+https://github.com/goatcorp/Dalamud
+
+The optional Python-based Windows exporters have their own notices, including
+the licenses shipped with the runtime and binary wheels. See each exporter's
+_internal/licenses and *.dist-info/licenses, and the supplementary notices
+under docs/windows-export-notices in the source or third-party in the ZIP.
+Windows 10/11 supplies the Universal CRT.
+
+FINAL FANTASY XIV and associated game content belong to their respective
+owners. The identifiers and fingerprints used by the capture rules identify
+resources loaded by the user's own game client.

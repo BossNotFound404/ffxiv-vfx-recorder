@@ -1,0 +1,886 @@
+#pragma once
+
+#include "fan_operation_gpu.hpp"
+
+constexpr uint64_t operation_gib = 1024ull * 1024 * 1024;
+constexpr uint64_t operation_spool_ceiling = 6 * operation_gib;
+
+struct fan_operation_memory {
+    uint64_t physical = 0, commit = 0;
+    uint64_t physical_reserve = 0, commit_reserve = 0;
+};
+
+constexpr uint64_t operation_spool_headroom(const fan_operation_memory &memory) {
+    const auto physical = memory.physical > memory.physical_reserve ? memory.physical - memory.physical_reserve : 0;
+    const auto commit = memory.commit > memory.commit_reserve ? memory.commit - memory.commit_reserve : 0;
+    return std::min(physical, commit);
+}
+
+MEMORYSTATUSEX operation_memory_status() {
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (!GlobalMemoryStatusEx(&memory)) return {};
+    return memory;
+}
+
+struct fan_operation_observation {
+    unsigned present;
+    int64_t qpc, slot;
+};
+
+struct fan_operation_pacing {
+    static constexpr int64_t rate = 60;
+    int64_t origin = 0, phase_qpc = 0, phase_slot = 0, frequency = 0, tolerance = 0, max_elapsed = 0;
+    int64_t last_slot = -1, next_slot = 0, selection_qpc = 0;
+    unsigned max_presents = 0, missed_slots = 0;
+    std::vector<fan_operation_observation> observations;
+
+    bool start(int64_t qpc, int64_t ticks, unsigned samples) {
+        // The largest subsequent product is (elapsed + tolerance) * rate.
+        if (qpc <= 0 || ticks <= 0 || ticks > INT64_MAX / (rate * 32)) return false;
+        origin = phase_qpc = selection_qpc = qpc;
+        frequency = ticks;
+        tolerance = ticks / 1000;
+        max_elapsed = ticks * (15 + (samples + rate - 1) / rate);
+        max_presents = 16 * samples + 128;
+        observations.reserve(max_presents);
+        return true;
+    }
+
+    const char *observe(unsigned arm_present, unsigned present, int64_t qpc, bool final_sample) {
+        if (observations.size() >= max_presents) return "operation_paced_present_budget_exhausted";
+        const auto expected = uint64_t(arm_present) + observations.size() + 1;
+        const auto previous = observations.empty() ? origin : observations.back().qpc;
+        observations.push_back({present, qpc, next_slot});
+        if (next_slot >= 0) {
+            missed_slots += static_cast<unsigned>(next_slot - last_slot - 1);
+            last_slot = next_slot;
+        }
+        if (present != expected || qpc <= previous) return "operation_paced_present_discontinuity";
+        if (qpc - origin > max_elapsed) return "operation_paced_duration_limit";
+        if (observations.size() == max_presents && !final_sample) return "operation_paced_present_budget_exhausted";
+        return nullptr;
+    }
+
+    bool choose_next(int64_t qpc) {
+        // Called before the next game interval. Any grid slots older than
+        // the newest eligible one stay missed, including after a long frame.
+        const auto newest = phase_slot + ((qpc - phase_qpc + tolerance) * rate) / frequency;
+        next_slot = newest > last_slot ? newest : -1;
+        selection_qpc = qpc;
+        return next_slot >= 0;
+    }
+};
+
+struct fan_operation_frame {
+    unsigned index = 0, present = 0, tiles = 0, slot = fan_operation_ring_size;
+    unsigned tower_mask = 0;
+    int64_t qpc = 0;
+    int64_t schedule_slot = -1, selection_qpc = 0;
+    uint64_t readback_us = 0;
+    std::array<unsigned, 3> roles{};
+    bool payload_staged = false;
+    size_t byte_count = 0;
+    std::unique_ptr<char[]> bytes;
+};
+
+struct fan_operation_writer {
+    const std::wstring path;
+    const std::string host, token;
+    const unsigned shot, target, width, height;
+    unsigned arm_present, request_present = 0, trigger_present = 0;
+    int64_t arm_qpc;
+    const int64_t frequency;
+    const idle_present_qpc_window idle;
+    std::mutex mutex;
+    bool running = false, sealed = false;
+    std::atomic<bool> finished = false;
+    std::atomic<const char *> fault = nullptr;
+    unsigned fault_present = 0, observed = 0, peak_queue = 0;
+    int64_t first_capture_qpc = 0;
+    std::vector<fan_operation_frame> pending;
+    std::vector<std::string> published;
+    size_t writer_bytes = 0, peak_writer_bytes = 0;
+    size_t writer_frames = 0, peak_writer_frames = 0, write_cursor = 0;
+    const size_t max_writer_bytes;
+    const fan_operation_memory startup_memory;
+    const bool paced, tower, manual_stop;
+    bool matched_target = false;
+    const char *stop_reason = nullptr;
+    fan_operation_pacing pacing;
+    unsigned tower_group_frames = 0, tower_partial_frames = 0, tower_fault_mask = 0;
+    size_t tower_fault_draw = 0;
+    unsigned writer_pressure_presents = 0, writer_contention_presents = 0, spill_present = 0;
+    const char *spill_reason = nullptr;
+    int64_t first_file_write_qpc = 0, last_capture_qpc = 0;
+
+    fan_operation_writer(std::wstring file, std::string executable, std::string request, unsigned session,
+                         unsigned frame_count, unsigned arm, int64_t qpc, int64_t ticks, unsigned w, unsigned h,
+                         size_t byte_limit, const fan_operation_memory &memory, const idle_present_qpc_window &baseline,
+                         bool paced_capture = false, bool tower_capture = false, bool manual_stop_capture = false)
+        : path(std::move(file)), host(std::move(executable)), token(std::move(request)), shot(session),
+          target(frame_count), width(w), height(h), arm_present(arm), arm_qpc(qpc), frequency(ticks),
+          idle(baseline), max_writer_bytes(byte_limit), startup_memory(memory), paced(paced_capture), tower(tower_capture),
+          manual_stop(manual_stop_capture) {
+        pending.reserve(target);
+        published.reserve(target);
+    }
+
+    struct work {
+        std::shared_ptr<fan_operation_writer> writer;
+        HMODULE module = nullptr;
+    };
+
+    // The Present producer has exclusive access under mutex and has already
+    // checked the byte budget before allocating this frame.
+    void enqueue(fan_operation_frame &frame) {
+        writer_bytes += frame.byte_count;
+        peak_writer_bytes = std::max(peak_writer_bytes, writer_bytes);
+        peak_writer_frames = std::max(peak_writer_frames, ++writer_frames);
+        pending.emplace_back(std::move(frame));
+    }
+
+    static bool wake(const std::shared_ptr<fan_operation_writer> &writer) {
+        if (writer->running) return true;
+        std::unique_ptr<work> task(new (std::nothrow) work);
+        if (!task) return false;
+        task->writer = writer;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                reinterpret_cast<LPCWSTR>(&run), &task->module)) return false;
+        // Transfer the context before scheduling. A callback may start immediately.
+        auto *context = task.release();
+        writer->running = true;
+        if (TrySubmitThreadpoolCallback(&run, context, nullptr)) return true;
+        writer->running = false;
+        FreeLibrary(context->module);
+        delete context;
+        return false;
+    }
+
+    static void CALLBACK run(PTP_CALLBACK_INSTANCE instance, void *parameter) {
+        const std::unique_ptr<work> task(static_cast<work *>(parameter));
+        auto &self = *task->writer;
+        FreeLibraryWhenCallbackReturns(instance, task->module);
+        std::unique_lock lock(self.mutex);
+        while (self.write_cursor < self.pending.size()) {
+            auto frame = std::move(self.pending[self.write_cursor++]);
+            const size_t reserved = frame.byte_count;
+            const bool can_write = !self.fault || frame.present < self.fault_present;
+            lock.unlock();
+            const char *error = nullptr;
+            std::string entry;
+            if (can_write) {
+                try {
+                    const auto frame_path = self.path + L".frame-" + std::to_wstring(frame.index) + L".fanop";
+                    const auto filename = std::filesystem::path(frame_path).filename().u8string();
+                    ULARGE_INTEGER available{};
+                    if (!GetDiskFreeSpaceExW(std::filesystem::path(self.path).parent_path().c_str(), &available, nullptr, nullptr))
+                        error = "operation_disk_query_failed";
+                    else if (available.QuadPart < sequence_free_reserve + frame.byte_count)
+                        error = "operation_disk_reserve_reached";
+                    else {
+                        if (!self.first_file_write_qpc) {
+                            LARGE_INTEGER write_qpc{};
+                            QueryPerformanceCounter(&write_qpc);
+                            self.first_file_write_qpc = write_qpc.QuadPart;
+                        }
+                        if (publish_generated(frame_path, [&](HANDLE file) {
+                            return write_file_bytes(file, {frame.bytes.get(), frame.byte_count});
+                        }) != file_publication::complete) {
+                            error = "operation_frame_publish_failed";
+                        } else {
+                            std::ostringstream out;
+                            out << "{\"index\":" << frame.index << ",\"present\":" << frame.present << ",\"qpc\":" << frame.qpc
+                                << ",\"file\":" << std::quoted(filename) << ",\"bytes\":" << frame.byte_count
+                                << ",\"tileCount\":" << frame.tiles << ",\"coverageDraws\":" << frame.roles[0]
+                                << ",\"screenDraws\":" << frame.roles[1] << ",\"addDraws\":" << frame.roles[2]
+                                << ",\"readbackUs\":" << frame.readback_us;
+                            if (self.paced)
+                                out << ",\"scheduleSlot\":" << frame.schedule_slot << ",\"selectionQpc\":" << frame.selection_qpc;
+                            if (self.tower)
+                                out << ",\"towerDrawMask\":" << frame.tower_mask
+                                    << ",\"towerMissingMask\":" << (frame.tower_mask ? tower_ground::complete_mask ^ frame.tower_mask : 0);
+                            out << '}';
+                            entry = out.str();
+                        }
+                    }
+                } catch (const std::exception &) { error = "operation_frame_write_failed"; }
+            }
+            frame.bytes.reset();
+            lock.lock();
+            self.writer_bytes -= reserved;
+            --self.writer_frames;
+            if (error && (!self.fault || frame.present < self.fault_present)) {
+                self.fault_present = frame.present;
+                self.fault = error;
+            }
+            if (!entry.empty()) {
+                self.matched_target |= frame.roles[0] || frame.roles[1] || frame.roles[2];
+                self.published.emplace_back(std::move(entry));
+            }
+        }
+        if (self.sealed) {
+            lock.unlock();
+            try {
+                if (!self.publish_index()) log::message(log::level::error, "Draw probe could not publish the operation sequence index.");
+            } catch (const std::exception &) {
+                log::message(log::level::error, "Draw probe could not serialize the operation sequence index.");
+            }
+            lock.lock();
+            self.finished = true;
+        }
+        self.running = false;
+    }
+
+    bool publish_index() const {
+        const auto *status = fault.load();
+        const unsigned expected = manual_stop && stop_reason ? observed : target;
+        if (!status && (published.empty() || published.size() != expected || (manual_stop && !stop_reason)))
+            status = "operation_incomplete";
+        std::ostringstream out;
+        out << "{\"schema\":" << std::quoted(tower ? "tower-native-operation-sequence-v1" : "fan-native-operation-sequence-v2")
+            << ",\"captureExtent\":\"full_target\",\"status\":"
+            << std::quoted(status ? status : "complete") << ",\"requestToken\":" << std::quoted(token)
+            << ",\"hostExecutable\":" << std::quoted(host) << ",\"processId\":" << GetCurrentProcessId()
+            << ",\"sessionShot\":" << shot
+            << ",\"asset\":" << std::quoted(tower ? tower_ground::asset : "vfx/monster/gimmick3/eff/n4gb_b_g02c0a1.avfx")
+            << ",\"assetSha256\":" << std::quoted(tower ? tower_ground::asset_sha256 : fan_inventory::avfx_sha256)
+            << ",\"fullTargetWidth\":" << width << ",\"fullTargetHeight\":" << height
+            << ",\"armPresent\":" << arm_present << ",\"armQpc\":" << arm_qpc << ",\"qpcFrequency\":" << frequency
+            << ",\"armToFirstCaptureQpcTicks\":" << (first_capture_qpc ? first_capture_qpc - arm_qpc : 0)
+            << ",\"requestedFrames\":" << target << ",\"observedFrames\":" << observed
+            << ",\"samplingMode\":" << std::quoted(paced ? "paced_qpc" : "native_every_present")
+            << ",\"tileLimit\":" << ((uint64_t(width) + 15) / 16) * ((uint64_t(height) + 15) / 16)
+            << ",\"maxWriterPayloadBytes\":" << max_writer_bytes << ",\"peakWriterPayloadBytes\":" << peak_writer_bytes
+            << ",\"maxWriterFrames\":" << target << ",\"peakWriterFrames\":" << peak_writer_frames
+            << ",\"writerMode\":" << std::quoted(spill_present ? "burst_with_memory_pressure_spill" : "deferred_burst")
+            << ",\"spillStartedPresent\":" << spill_present << ",\"spillReason\":" << std::quoted(spill_reason ? spill_reason : "")
+            << ",\"writerPressurePresents\":" << writer_pressure_presents
+            << ",\"writerLockContentionPresents\":" << writer_contention_presents
+            << ",\"lastCapturedQpc\":" << last_capture_qpc << ",\"firstFileWriteQpc\":" << first_file_write_qpc
+            << ",\"initialAvailablePhysicalBytes\":" << startup_memory.physical
+            << ",\"initialAvailableCommitBytes\":" << startup_memory.commit
+            << ",\"physicalMemoryReserveBytes\":" << startup_memory.physical_reserve
+            << ",\"commitMemoryReserveBytes\":" << startup_memory.commit_reserve
+            << ",\"missingRequestedFrames\":" << expected - published.size()
+            << ",\"unpublishedAcceptedFrames\":" << observed - published.size()
+            << ",\"maxQueuedFrames\":" << fan_operation_ring_size
+            << ",\"peakQueuedFrames\":" << peak_queue << ",\"pressureWaitMs\":0,\"faultPresent\":" << fault_present
+            << ",\"idleBaseline\":{\"presentCount\":" << idle.count
+            << ",\"firstPresent\":" << (idle.count ? idle.last_present - idle.count + 1 : 0)
+            << ",\"lastPresent\":" << (idle.count ? idle.last_present : 0) << ",\"qpc\":[";
+        for (unsigned i = 0; i < idle.count; ++i) {
+            if (i) out << ',';
+            out << idle.ticks[(idle.next + idle.ticks.size() - idle.count + i) % idle.ticks.size()];
+        }
+        out << "]}";
+        if (manual_stop) {
+            out << ",\"manualStopMode\":true,\"requestedFrameCount\":" << target
+                << ",\"frameCount\":" << published.size() << ",\"matchedTarget\":" << (matched_target ? "true" : "false");
+            if (stop_reason) out << ",\"stopReason\":" << std::quoted(stop_reason);
+        }
+        if (request_present)
+            out << ",\"autoStart\":true,\"requestPresent\":" << request_present
+                << ",\"triggerPresent\":" << trigger_present;
+        if (tower) {
+            const auto *qualification = tower_group_frames
+                ? (tower_partial_frames ? "complete_and_provisional_partial_groups" : "complete_groups_only")
+                : (tower_partial_frames ? "provisional_partial_groups_only" : "no_matched_groups");
+            out << ",\"assetIdentification\":\"isolated_selected_preview_with_ordered_draw_signatures\""
+                << ",\"towerGroupFrames\":" << tower_group_frames << ",\"towerPartialGroupFrames\":" << tower_partial_frames
+                << ",\"towerGroupQualification\":" << std::quoted(qualification)
+                << ",\"towerFaultMatchedMask\":" << tower_fault_mask
+                << ",\"towerFaultMissingMask\":" << (status ? tower_ground::complete_mask ^ tower_fault_mask : 0)
+                << ",\"towerFaultDrawOrdinal\":" << tower_fault_draw;
+        }
+        if (paced) {
+            out << ",\"sampleGrid\":{\"originQpc\":" << pacing.origin << ",\"rate\":" << pacing.rate
+                << ",\"earlyToleranceQpcTicks\":" << pacing.tolerance << ",\"missedSlots\":" << pacing.missed_slots
+                << ",\"maxObservedPresents\":" << pacing.max_presents << ",\"maxElapsedQpcTicks\":" << pacing.max_elapsed
+                << "},\"observedGamePresents\":" << pacing.observations.size() << ",\"observedPresents\":[";
+            bool first = true;
+            for (const auto &entry : pacing.observations) {
+                if (!first) out << ',';
+                first = false;
+                out << "{\"present\":" << entry.present << ",\"qpc\":" << entry.qpc << ",\"scheduleSlot\":";
+                if (entry.slot < 0) out << "null";
+                else out << entry.slot;
+                out << '}';
+            }
+            out << ']';
+        }
+        out << ",\"frames\":[";
+        for (size_t i = 0; i < published.size(); ++i) {
+            if (i) out << ',';
+            out << published[i];
+        }
+        out << "]}\n";
+        return publish_new(path, out.str());
+    }
+};
+
+struct fan_operation_session {
+    bool active = false, busy = false, retired = false, sealed = false, accepting = false, paced = false, tower = false;
+    bool stop_requested = false;
+    const char *stop_reason = nullptr;
+    unsigned observed = 0, peak_queue = 0, fault_present = 0;
+    uint64_t drain_started = 0;
+    uint64_t next_cancel_poll = 0, next_memory_poll = 0, remaining_memory = 0;
+    unsigned writer_pressure_presents = 0, writer_contention_presents = 0;
+    int64_t last_qpc = 0;
+    int64_t first_capture_qpc = 0;
+    const char *fault = nullptr;
+    tower_ground::group tower_group;
+    unsigned tower_group_frames = 0, tower_partial_frames = 0, tower_fault_mask = 0;
+    size_t tower_fault_draw = 0;
+    fan_operation_gpu gpu;
+    operation_trigger trigger;
+    fan_operation_pacing pacing;
+    std::array<unsigned, 3> roles{};
+    std::deque<fan_operation_frame> queued;
+    std::shared_ptr<fan_operation_writer> writer;
+};
+fan_operation_session operation_capture;
+
+bool waiting_for_operation_trigger() { return operation_capture.trigger.waiting(); }
+
+void stop_operation(const char *fault, unsigned present, unsigned tower_mask = 0, size_t tower_draw = 0) {
+    auto &s = operation_capture;
+    if (!s.fault || present < s.fault_present) {
+        s.fault = fault;
+        s.fault_present = present;
+        s.tower_fault_mask = tower_mask;
+        s.tower_fault_draw = tower_draw;
+    }
+    s.accepting = false;
+    recording = false;
+    if (!s.drain_started) s.drain_started = GetTickCount64();
+}
+
+void seal_operation(bool swapchain_destroyed);
+void finish_operation(std::unique_lock<std::mutex> &lock);
+
+void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapchain, int64_t qpc, bool paced, bool tower,
+                     bool auto_start, bool manual_stop) {
+    auto &s = operation_capture;
+    s = {};
+    s.active = s.busy = true;
+    s.paced = paced;
+    s.tower = tower;
+    const auto desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());
+    const bool valid_geometry = desc.type == api::resource_type::texture_2d &&
+        (tower ? tower_ground::valid_target(desc.texture.width, desc.texture.height) :
+                 dp::valid_full_target(desc.texture.width, desc.texture.height));
+    const auto width = valid_geometry ? desc.texture.width : 0;
+    const auto height = valid_geometry ? desc.texture.height : 0;
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    s.last_qpc = qpc;
+    const auto memory = operation_memory_status();
+    const uint64_t max_frame_bytes = 32 + ((uint64_t(width) + 15) / 16) *
+        ((uint64_t(height) + 15) / 16) * fan_operation_tile_bytes;
+    // Account for the staging buffers plus the driver's private GPU
+    // allocations before those resources have been created.
+    const auto gpu_allowance = 2 * fan_operation_ring_size * max_frame_bytes;
+    const fan_operation_memory budget{memory.ullAvailPhys, memory.ullAvailPageFile,
+        std::max(2 * operation_gib, memory.ullTotalPhys / 8) + gpu_allowance,
+        std::max(2 * operation_gib, memory.ullTotalPhys / 16) + gpu_allowance};
+    s.remaining_memory = operation_spool_headroom(budget);
+    const auto byte_limit = static_cast<size_t>(std::min(operation_spool_ceiling, s.remaining_memory));
+    const auto baseline = idle_present_qpc.last_present + 1 == presents ? idle_present_qpc : idle_present_qpc_window{};
+    idle_present_qpc = {};
+    s.writer = std::make_shared<fan_operation_writer>(report_path, host_name(), request_token, session_shot,
+        requested_sequence_frames, presents, qpc, frequency.QuadPart, width, height, byte_limit, budget, baseline,
+        paced, tower, manual_stop);
+    if (auto_start) {
+        s.trigger.arm(presents, qpc, GetTickCount64());
+        s.writer->request_present = presents;
+    }
+    auto *context = immediate ? reinterpret_cast<ID3D11DeviceContext *>(immediate->get_native()) : nullptr;
+    lock.unlock();
+    const char *fault = nullptr;
+    if (!valid_geometry)
+        fault = "operation_unsupported_swapchain_size";
+    else if (!context || qpc <= 0 || frequency.QuadPart <= 0)
+        fault = "operation_context_or_clock_unavailable";
+    else if (paced && !s.pacing.start(qpc, frequency.QuadPart, requested_sequence_frames))
+        fault = "operation_paced_clock_unsupported";
+    else if (!memory.dwLength)
+        fault = "operation_system_memory_query_failed";
+    else if (byte_limit < 2 * max_frame_bytes)
+        fault = "operation_insufficient_memory_reserve";
+    else
+        fault = s.gpu.prepare(context, width, height);
+    lock.lock();
+    if (fault) stop_operation(fault, presents);
+    if (manual_stop && !s.fault && !publish_new(s.writer->path + L".recording.json", "{\"requestToken\":\"" +
+            s.writer->token + "\",\"manualStopMode\":true,\"armPresent\":" + std::to_string(s.writer->arm_present) + "}\n"))
+        stop_operation("operation_recording_marker_failed", presents);
+    s.accepting = recording = !s.fault;
+    s.busy = false;
+    if (s.retired) {
+        seal_operation(true);
+        finish_operation(lock);
+    }
+}
+
+// Invoked while the original draw is still pending and under the same native
+// context scope used by the existing pixel probe. Return lets ReShade execute
+// the original draw once after the private state is restored.
+void record_operation(std::unique_lock<std::mutex> &lock, api::command_list *list, ID3D11DeviceContext *context,
+                      ID3D11RenderTargetView *target, const native_draw_scope &scope, const draw_arguments &args,
+                      const draw &row, DXGI_FORMAT format, bool coverage, bool lightning, bool add,
+                      bool expected_blend, unsigned interval) {
+    auto &s = operation_capture;
+    if (!s.active || s.fault || !recording) return;
+    if (s.busy) {
+        stop_operation("operation_draw_during_present", interval + 1);
+        return;
+    }
+    const auto &blend = row.blend;
+    if (!row.reflected || !target || !expected_blend || format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        stop_operation("operation_unsupported_fan_draw", interval + 1);
+        return;
+    }
+    if (!scope.known_threading() || active_graphics_queries(list)) {
+        stop_operation("operation_unsafe_graphics_query_or_context", interval + 1);
+        return;
+    }
+    if (coverage && (blend.SrcBlend != D3D11_BLEND_SRC_ALPHA || blend.SrcBlendAlpha != D3D11_BLEND_ZERO ||
+        blend.DestBlendAlpha != D3D11_BLEND_INV_SRC_ALPHA || blend.BlendOpAlpha != D3D11_BLEND_OP_ADD ||
+        blend.RenderTargetWriteMask != D3D11_COLOR_WRITE_ENABLE_ALL)) {
+        stop_operation("operation_unsupported_coverage_alpha_equation", interval + 1);
+        return;
+    }
+    const auto role = coverage ? fan_operation_role::coverage : (lightning ? fan_operation_role::screen : fan_operation_role::add);
+    const auto index = static_cast<unsigned>(role);
+    const bool clear = !s.gpu.source_id;
+    lock.unlock();
+    const auto *fault = s.gpu.replay(context, target, args, role, add && blend.SrcBlend == D3D11_BLEND_SRC_ALPHA, clear);
+    lock.lock();
+    if (fault) stop_operation(fault, interval + 1);
+    else ++s.roles[index];
+}
+
+void record_tower_operation(std::unique_lock<std::mutex> &lock, api::command_list *list, ID3D11DeviceContext *context,
+                            ID3D11RenderTargetView *target, const native_draw_scope &scope, const draw &row,
+                            DXGI_FORMAT format, unsigned interval) {
+    auto &s = operation_capture;
+    if (!s.active || !s.tower || s.fault || !recording) return;
+    const int member = tower_ground::classify(row);
+    // Other effects can use individual textures from the tower inventory.
+    // Only a classified combination may start an isolated preview take.
+    if (s.trigger.waiting() && member < 0 && !s.tower_group.mask) {
+        if (!row.reflected) s.trigger.unobserved = true;
+        return;
+    }
+    const auto *fault = s.tower_group.error_for(member);
+    if (!fault && (s.busy || !scope.known_threading() || active_graphics_queries(list)))
+        fault = "operation_tower_unsafe_graphics_query_or_context";
+    if (!fault && (!target || format != DXGI_FORMAT_R16G16B16A16_FLOAT))
+        fault = "operation_tower_unsupported_color_target";
+    if (!fault) {
+        // Tower Alpha Over stores the source alpha in the game target. The
+        // private control instead measures only its destination factor.
+        const auto role = static_cast<fan_operation_role>(tower_ground::draws[member].blend);
+        const bool clear = !s.gpu.source_id;
+        lock.unlock();
+        fault = s.gpu.replay(context, target, row.args, role, role == fan_operation_role::add, clear);
+        lock.lock();
+        if (!fault) {
+            s.tower_group.accept(member);
+            ++s.roles[static_cast<unsigned>(role)];
+        }
+    }
+    if (fault) stop_operation(fault, interval + 1, s.tower_group.mask, row.draw_ordinal);
+}
+
+// Only the 8-byte counter crosses from GPU to CPU first. A later Present
+// schedules one exactly sized staging copy from the still-owned GPU slot.
+const char *stage_operation_payload(ID3D11DeviceContext *context, fan_operation_frame &frame, fan_operation_gpu &gpu) {
+    if (frame.slot >= gpu.ring.size() || frame.payload_staged) return nullptr;
+    auto &slot = gpu.ring[frame.slot];
+    D3D11_MAPPED_SUBRESOURCE map{};
+    const auto result = context->Map(slot.status.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING) return "busy";
+    if (FAILED(result)) return "operation_count_read_failed";
+    std::array<uint32_t, 2> status;
+    std::memcpy(status.data(), map.pData, sizeof(status));
+    context->Unmap(slot.status.Get(), 0);
+    if (status[0] > gpu.tile_capacity || status[1]) return "operation_unrepresentable_native_value";
+    frame.tiles = status[0];
+    if (frame.tiles) {
+        const D3D11_BOX payload{fan_operation_status_bytes, 0, 0,
+            fan_operation_status_bytes + frame.tiles * fan_operation_tile_bytes, 1, 1};
+        context->CopySubresourceRegion(slot.staging.Get(), 0, 0, 0, 0, slot.packed.Get(), 0, &payload);
+    } else {
+        slot.busy = false;
+        frame.slot = fan_operation_ring_size;
+    }
+    frame.payload_staged = true;
+    return nullptr;
+}
+
+const char *collect_operation(ID3D11DeviceContext *context, fan_operation_frame &frame, fan_operation_gpu &gpu) {
+    const auto started = std::chrono::steady_clock::now();
+    const auto payload_size = size_t(frame.tiles) * fan_operation_tile_bytes;
+    ID3D11Buffer *staging = nullptr;
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (frame.slot < gpu.ring.size()) {
+        if (!frame.payload_staged) return "busy";
+        staging = gpu.ring[frame.slot].staging.Get();
+        const auto result = context->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+        if (result == DXGI_ERROR_WAS_STILL_DRAWING) return "busy";
+        if (FAILED(result)) return "operation_staging_read_failed";
+    }
+    frame.byte_count = 32 + payload_size;
+    frame.bytes.reset(new (std::nothrow) char[frame.byte_count]);
+    if (!frame.bytes) {
+        if (staging) context->Unmap(staging, 0);
+        return "operation_cpu_copy_failed";
+    }
+    if (staging) {
+        std::memcpy(frame.bytes.get() + 32, map.pData, payload_size);
+        context->Unmap(staging, 0);
+        gpu.ring[frame.slot].busy = false;
+        frame.slot = fan_operation_ring_size;
+    }
+    const uint32_t fields[] = {gpu.width, gpu.height, fan_operation_tile_edge, frame.tiles, frame.index, frame.present};
+    std::memcpy(frame.bytes.get(), "FANOP002", 8);
+    for (size_t i = 0; i < std::size(fields); ++i)
+        fan_rt0_tiles::store_u32(frame.bytes.get() + 8 + 4 * i, fields[i]);
+    frame.readback_us = sequence_microseconds(std::chrono::steady_clock::now() - started);
+    return nullptr;
+}
+
+void seal_operation(bool swapchain_destroyed) {
+    auto &s = operation_capture;
+    if (s.sealed) return;
+    // Present never waits on the writer. Destruction may have no future
+    // Present from which to retry taking this short, in-memory lock.
+    std::unique_lock lock(s.writer->mutex, std::defer_lock);
+    if (swapchain_destroyed) lock.lock();
+    else if (!lock.try_lock()) return;
+    if (s.fault && (!s.writer->fault || s.fault_present < s.writer->fault_present)) {
+        s.writer->fault = s.fault;
+        s.writer->fault_present = s.fault_present;
+    }
+    s.writer->observed = s.observed;
+    s.writer->stop_reason = s.stop_reason;
+    s.writer->peak_queue = s.peak_queue;
+    s.writer->first_capture_qpc = s.first_capture_qpc;
+    s.writer->last_capture_qpc = s.observed ? s.last_qpc : 0;
+    s.writer->writer_pressure_presents = s.writer_pressure_presents;
+    s.writer->writer_contention_presents = s.writer_contention_presents;
+    s.writer->pacing = std::move(s.pacing);
+    s.writer->tower_group_frames = s.tower_group_frames;
+    s.writer->tower_partial_frames = s.tower_partial_frames;
+    s.writer->tower_fault_mask = s.tower_fault_mask;
+    s.writer->tower_fault_draw = s.tower_fault_draw;
+    s.writer->sealed = true;
+    s.sealed = fan_operation_writer::wake(s.writer);
+    if (!s.sealed) {
+        log::message(log::level::error, "Draw probe could not start the operation writer.");
+        s.writer->finished = true;
+    }
+}
+
+void finish_operation(std::unique_lock<std::mutex> &lock) {
+    auto &s = operation_capture;
+    auto retired_gpu = std::move(s.gpu);
+    s.writer.reset();
+    s.active = s.busy = false;
+    retire_operation_after_draw = false;
+    operation_mode = false;
+    tower_operation_mode = false;
+    fan_active = false;
+    immediate = nullptr;
+    stop_request_watch();
+    if (rearm_sidecar) advance_profile_shot();
+    else done = true;
+    lock.unlock();
+}
+
+void finish_retired_operation_after_draw() {
+    // Swapchain destruction can happen while a direct draw is unwinding.
+    // There might never be another Present to retire the GPU state.
+    std::unique_lock lock(gate);
+    auto &s = operation_capture;
+    if (!s.active || !s.retired || s.busy || active_fan_callbacks.load()) return;
+    s.queued.clear();
+    seal_operation(true);
+    finish_operation(lock);
+}
+
+void observe_operation_trigger(api::command_queue *queue, unsigned present, int64_t qpc, uint64_t now) {
+    auto &s = operation_capture;
+    auto &trigger = s.trigger;
+    trigger.unobserved |= deferred != 0 || active_graphics_queries(immediate);
+    if (queue->get_immediate_command_list() != immediate) {
+        stop_operation("operation_present_context_changed", present);
+        return;
+    }
+    const bool matched = s.gpu.source_id != 0;
+    if (const auto *fault = trigger.observe(present, qpc, now, matched, s.tower)) {
+        stop_operation(fault, present);
+        return;
+    }
+    if (!matched) {
+        if (!trigger.waiting_announced && trigger.neutral_start_qpc) {
+            if (!publish_new(s.writer->path + L".waiting.json", "{\"requestToken\":\"" + s.writer->token + "\"}\n"))
+                stop_operation("operation_waiting_marker_failed", present);
+            else trigger.waiting_announced = true;
+        }
+        return;
+    }
+
+    // No payload or writer work has been scheduled before this point. The
+    // supported draws have already been replayed during their original interval.
+    auto &writer = *s.writer;
+    writer.trigger_present = present;
+    writer.arm_present = trigger.previous_present;
+    writer.arm_qpc = trigger.previous_qpc;
+    if (!s.tower) {
+        // One *observed* draw-free interval precedes the first effect draw.
+        // Its zero-tile payload represents the neutral private transfer exactly.
+        --writer.arm_present;
+        writer.arm_qpc = trigger.neutral_start_qpc;
+    }
+    auto &pace = s.pacing;
+    pace.origin = pace.phase_qpc = pace.selection_qpc = writer.arm_qpc;
+    if (!s.tower) {
+        fan_operation_frame neutral;
+        neutral.present = trigger.previous_present;
+        neutral.qpc = trigger.previous_qpc;
+        neutral.schedule_slot = 0;
+        neutral.selection_qpc = writer.arm_qpc;
+        if (const auto *fault = pace.observe(writer.arm_present, neutral.present, neutral.qpc, false)) {
+            stop_operation(fault, present);
+            return;
+        }
+        s.queued.emplace_back(std::move(neutral));
+        s.observed = s.peak_queue = 1;
+        s.first_capture_qpc = trigger.previous_qpc;
+        // Always select the trigger interval, including at 120/144 Hz. From
+        // this real selection timestamp the usual 60 Hz scheduling resumes.
+        pace.phase_qpc = pace.selection_qpc = trigger.previous_qpc;
+        pace.phase_slot = pace.next_slot = 1;
+    }
+    if (!publish_new(writer.path + L".trigger.json", "{\"requestToken\":\"" + writer.token +
+                     "\",\"triggerPresent\":" + std::to_string(present) + "}\n"))
+        stop_operation("operation_trigger_marker_failed", present);
+}
+
+void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *queue, api::swapchain *swapchain, int64_t qpc) {
+    auto &s = operation_capture;
+    if (s.busy || active_fan_callbacks.load()) {
+        if (!s.sealed) stop_operation("operation_overlapping_draw_or_present", presents);
+        return;
+    }
+    if (s.writer->finished.load()) {
+        finish_operation(lock);
+        return;
+    }
+    if (s.sealed) return;
+    s.busy = true;
+    const unsigned current_present = presents;
+    const bool selected = s.accepting && recording.load();
+    if (!s.fault && s.writer->fault) stop_operation(s.writer->fault, current_present);
+    const auto now = GetTickCount64();
+    if (!s.fault && (s.writer->manual_stop ? s.accepting : now >= s.next_cancel_poll)) {
+        s.next_cancel_poll = now + 100;
+        const auto request = read_request();
+        if (request == arm_request::cancel_fan) stop_operation("cancelled", current_present);
+        else if (s.writer->manual_stop && request == arm_request::stop_save) s.stop_requested = true;
+    }
+    if (s.accepting && s.trigger.waiting()) {
+        observe_operation_trigger(queue, current_present, qpc, now);
+        if (s.accepting && s.trigger.waiting()) {
+            // No capture, readback, or frame files while observing an idle scene.
+            draw_count = indexed_count = deferred = 0;
+            s.busy = false;
+            return;
+        }
+    }
+    if (!s.trigger.waiting() && s.paced && (s.accepting || (s.fault && current_present == s.fault_present))) {
+        const auto *fault = s.pacing.observe(s.writer->arm_present, current_present, qpc,
+                                            selected && (s.stop_requested || s.observed + 1 == s.writer->target));
+        if (fault && s.accepting) stop_operation(fault, current_present);
+    }
+    if (s.paced && s.accepting && !selected) {
+        // No selected draws in this interval. Leave GPU work and bulk CPU
+        // readback to selected Presents, and decide before the next draws.
+        recording = s.pacing.choose_next(qpc);
+        s.busy = false;
+        return;
+    }
+    if (!s.paced && recording && (presents != uint64_t(s.writer->arm_present) + s.observed + 1 || qpc <= s.last_qpc))
+        stop_operation("operation_present_discontinuity", current_present);
+    if (recording && deferred) stop_operation("operation_deferred_draws_observed", current_present);
+    if (recording && active_graphics_queries(immediate)) stop_operation("operation_graphics_query_active", current_present);
+    if (recording && s.tower && s.writer->trigger_present && !s.tower_group_frames && !s.tower_group.mask)
+        stop_operation("operation_tower_unconfirmed_group", current_present);
+    if (recording) {
+        const auto desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());
+        if (desc.type != api::resource_type::texture_2d || desc.texture.width != s.gpu.width ||
+            desc.texture.height != s.gpu.height)
+            stop_operation("operation_swapchain_geometry_changed", current_present);
+    }
+    auto *list = queue->get_immediate_command_list();
+    auto *context = list ? reinterpret_cast<ID3D11DeviceContext *>(list->get_native()) : nullptr;
+    const bool need_gpu = recording || !s.queued.empty();
+    if (need_gpu && (!context || list != immediate)) stop_operation("operation_present_context_changed", current_present);
+    bool writer_full = false, memory_reserve_reached = false, writer_busy = false;
+    lock.unlock();
+    if (need_gpu && context && list == immediate) {
+        native_draw_scope scope(context, true);
+        if (scope.protected_context()) {
+            if (now >= s.next_memory_poll) {
+                s.next_memory_poll = now + 250;
+                const auto memory = operation_memory_status();
+                s.remaining_memory = operation_spool_headroom({memory.ullAvailPhys, memory.ullAvailPageFile,
+                    s.writer->startup_memory.physical_reserve, s.writer->startup_memory.commit_reserve});
+            }
+            for (auto next = s.queued.begin(); next != s.queued.end(); ++next) {
+                const auto *fault = stage_operation_payload(context, *next, s.gpu);
+                if (!fault) continue;
+                if (std::strcmp(fault, "busy") == 0) break;
+                lock.lock();
+                stop_operation(fault, next->present, next->tower_mask);
+                lock.unlock();
+                s.queued.erase(next, s.queued.end());
+                break;
+            }
+            const unsigned retire_limit = recording ? 1 : 2;
+            for (unsigned n = 0; n < retire_limit && !s.queued.empty(); ++n) {
+                auto &head = s.queued.front();
+                if (head.slot < s.gpu.ring.size() && !head.payload_staged) break;
+                const auto bytes = 32 + size_t(head.tiles) * fan_operation_tile_bytes;
+                std::unique_lock writer_lock(s.writer->mutex, std::try_to_lock);
+                if (!writer_lock.owns_lock()) {
+                    writer_busy = true;
+                    break;
+                }
+                if (s.writer->fault) {
+                    s.queued.clear();
+                    break;
+                }
+                const auto free_spool = s.writer->max_writer_bytes - s.writer->writer_bytes;
+                const auto refill_threshold = bytes + 2ull * (32 + size_t(s.gpu.tile_capacity) * fan_operation_tile_bytes);
+                if (recording && s.writer->writer_frames && !s.writer->spill_present &&
+                    (free_spool < refill_threshold || s.remaining_memory < refill_threshold)) {
+                    // Normally hold the burst until the final captured Present.
+                    // Start disk work early only to protect an actual memory bound.
+                    if (fan_operation_writer::wake(s.writer)) {
+                        s.writer->spill_present = current_present;
+                        s.writer->spill_reason = free_spool < refill_threshold ?
+                            "spool_byte_limit" : "system_memory_reserve";
+                    }
+                }
+                if (bytes > free_spool || (!head.bytes && bytes > s.remaining_memory)) {
+                    writer_full = true;
+                    memory_reserve_reached = !head.bytes && bytes > s.remaining_memory;
+                    if (!recording && s.writer->writer_frames) fan_operation_writer::wake(s.writer);
+                    break;
+                }
+                writer_lock.unlock();
+                if (!head.bytes) {
+                    const auto *fault = collect_operation(context, head, s.gpu);
+                    if (fault && std::strcmp(fault, "busy") == 0) break;
+                    if (fault) {
+                        lock.lock();
+                        stop_operation(fault, head.present, head.tower_mask);
+                        lock.unlock();
+                        s.queued.clear();
+                        break;
+                    }
+                    s.remaining_memory -= bytes;
+                }
+                if (!writer_lock.try_lock()) {
+                    writer_busy = true;
+                    break;
+                }
+                if (s.writer->fault) {
+                    s.queued.clear();
+                    break;
+                }
+                s.writer->enqueue(head);
+                s.queued.pop_front();
+                if (!recording || s.writer->spill_present) fan_operation_writer::wake(s.writer);
+            }
+        } else {
+            lock.lock();
+            stop_operation("operation_unprotected_present_context", current_present);
+            lock.unlock();
+        }
+        lock.lock();
+        if (recording && writer_full) ++s.writer_pressure_presents;
+        if (recording && writer_busy) ++s.writer_contention_presents;
+        if (recording && s.queued.size() >= fan_operation_ring_size) {
+            const char *exhausted = writer_busy ? "operation_writer_queue_contended" : "operation_staging_queue_exhausted";
+            if (writer_full) exhausted = memory_reserve_reached ? "operation_system_memory_reserve_reached" :
+                                                                  "operation_writer_byte_capacity_exhausted";
+            stop_operation(exhausted, current_present);
+        }
+        if (recording) {
+            fan_operation_frame frame;
+            frame.index = s.observed;
+            frame.present = current_present;
+            frame.qpc = qpc;
+            frame.roles = s.roles;
+            frame.tower_mask = s.tower_group.mask;
+            if (s.paced) {
+                frame.schedule_slot = s.pacing.next_slot;
+                frame.selection_qpc = s.pacing.selection_qpc;
+            }
+            if (s.gpu.source_id) {
+                const auto slot = std::find_if(s.gpu.ring.begin(), s.gpu.ring.end(), [](const auto &candidate) { return !candidate.busy; });
+                if (slot == s.gpu.ring.end()) {
+                    stop_operation("operation_staging_slot_exhausted", current_present);
+                } else {
+                    frame.slot = static_cast<unsigned>(slot - s.gpu.ring.begin());
+                    slot->busy = true;
+                    lock.unlock();
+                    context->ExecuteCommandList(slot->compact.Get(), TRUE);
+                    lock.lock();
+                }
+            }
+            if (!s.fault) {
+                if (frame.tower_mask == tower_ground::complete_mask) ++s.tower_group_frames;
+                else if (frame.tower_mask) ++s.tower_partial_frames;
+                s.queued.emplace_back(std::move(frame));
+                if (!s.observed) s.first_capture_qpc = qpc;
+                ++s.observed;
+                s.last_qpc = qpc;
+                s.peak_queue = std::max(s.peak_queue, static_cast<unsigned>(s.queued.size()));
+                if (s.stop_requested || s.observed == s.writer->target) {
+                    if (s.tower && s.writer->trigger_present && !s.tower_group_frames)
+                        stop_operation("operation_tower_unconfirmed_group", current_present + 1);
+                    else if (s.tower && !s.writer->manual_stop && !s.tower_group_frames && !s.tower_partial_frames)
+                        stop_operation("operation_tower_no_matched_draws", current_present + 1);
+                    if (s.writer->manual_stop) s.stop_reason = s.stop_requested ? "user" : "limit";
+                    s.accepting = false;
+                    recording = false;
+                    s.drain_started = GetTickCount64();
+                }
+            }
+        }
+    } else {
+        lock.lock();
+    }
+    s.roles = {};
+    s.tower_group = {};
+    s.gpu.source_id = 0;
+    draw_count = indexed_count = deferred = 0;
+    if (!s.accepting && !s.queued.empty() && (s.retired || GetTickCount64() - s.drain_started >= 10000)) {
+        const char *exhausted = "operation_readback_timed_out";
+        if (writer_full) exhausted = memory_reserve_reached ? "operation_system_memory_reserve_reached" :
+                                                              "operation_writer_byte_capacity_exhausted";
+        stop_operation(exhausted, s.queued.front().present, s.queued.front().tower_mask);
+        s.queued.clear();
+    }
+    if (!s.accepting && s.queued.empty()) seal_operation(s.retired);
+    if (s.paced && s.accepting) recording = s.pacing.choose_next(qpc);
+    s.busy = false;
+    if (s.retired && s.sealed) finish_operation(lock);
+}
