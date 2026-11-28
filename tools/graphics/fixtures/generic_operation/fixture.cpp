@@ -1,0 +1,252 @@
+// Generic affine operation hardware fixture (0.5.0-dev).
+// Renders an earth-fan-like frame every Present into an FP16 target:
+//   1 ground (opaque)  2 crack (alpha over, writes stencil)  3 spark (additive,
+//   not a target)  4 smoke (alpha over, stencil-tested, 3 or 6 vertices by
+//   frame parity). Mode 1 draws the crack with a MIN blend instead.
+// At startup it renders the held-out ground with only the target draws and
+// saves those planes for the runner's independent comparison.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+using Microsoft::WRL::ComPtr;
+constexpr UINT width = 320, height = 180;
+constexpr auto fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+void check(HRESULT hr, const char *operation) {
+    if (FAILED(hr)) {
+        std::cerr << operation << " HRESULT " << std::hex << static_cast<unsigned>(hr) << '\n';
+        throw std::runtime_error(operation);
+    }
+}
+
+ComPtr<ID3DBlob> compile(const char *entry, const char *profile) {
+    ComPtr<ID3DBlob> code, errors;
+    HRESULT hr = D3DCompileFromFile(L"fixture.hlsl", nullptr, nullptr, entry, profile,
+                                    D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
+    if (FAILED(hr) && errors) std::cerr << static_cast<const char *>(errors->GetBufferPointer()) << '\n';
+    check(hr, entry);
+    return code;
+}
+
+ComPtr<ID3D11Texture2D> plane(ID3D11Device *device, UINT bind, bool staging = false) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width; desc.Height = height; desc.Format = fp16;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.BindFlags = bind;
+    desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
+    desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
+    ComPtr<ID3D11Texture2D> result;
+    check(device->CreateTexture2D(&desc, nullptr, &result), "create FP16 plane");
+    return result;
+}
+
+void readback(ID3D11DeviceContext *context, ID3D11Texture2D *src, ID3D11Texture2D *stage, const std::string &file) {
+    context->CopyResource(stage, src);
+    D3D11_MAPPED_SUBRESOURCE map{};
+    check(context->Map(stage, 0, D3D11_MAP_READ, 0, &map), "map FP16 plane");
+    std::ofstream out(file, std::ios::binary);
+    const auto *base = static_cast<const char *>(map.pData);
+    for (UINT y = 0; y < height; ++y) out.write(base + y * map.RowPitch, width * 8);
+    context->Unmap(stage, 0);
+    if (!out) throw std::runtime_error("save FP16 plane");
+}
+
+ComPtr<ID3D11BlendState> blend(ID3D11Device *device, bool enable, D3D11_BLEND src, D3D11_BLEND dst,
+                               D3D11_BLEND_OP op = D3D11_BLEND_OP_ADD) {
+    D3D11_BLEND_DESC desc{};
+    auto &rt = desc.RenderTarget[0];
+    rt.BlendEnable = enable;
+    rt.SrcBlend = src; rt.DestBlend = dst; rt.BlendOp = op;
+    rt.SrcBlendAlpha = D3D11_BLEND_ONE; rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA; rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ComPtr<ID3D11BlendState> state;
+    check(device->CreateBlendState(&desc, &state), "create blend state");
+    return state;
+}
+
+ComPtr<ID3D11DepthStencilState> stencil(ID3D11Device *device, D3D11_COMPARISON_FUNC func, D3D11_STENCIL_OP pass,
+                                        UINT8 write) {
+    D3D11_DEPTH_STENCIL_DESC desc{};
+    desc.DepthEnable = FALSE;
+    desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    desc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    desc.StencilEnable = func != D3D11_COMPARISON_NEVER;
+    desc.StencilReadMask = 0xff;
+    desc.StencilWriteMask = write;
+    desc.FrontFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, pass, func == D3D11_COMPARISON_NEVER ? D3D11_COMPARISON_ALWAYS : func};
+    desc.BackFace = desc.FrontFace;
+    ComPtr<ID3D11DepthStencilState> state;
+    check(device->CreateDepthStencilState(&desc, &state), "create depth stencil state");
+    return state;
+}
+
+int main() {
+    try {
+        WNDCLASSW wc{};
+        wc.hInstance = GetModuleHandleW(nullptr); wc.lpfnWndProc = DefWindowProcW;
+        wc.lpszClassName = L"GenericOperationFixture";
+        if (!RegisterClassW(&wc)) throw std::runtime_error("register fixture window");
+        HWND window = CreateWindowW(wc.lpszClassName, L"Generic operation fixture", WS_OVERLAPPEDWINDOW,
+                                    0, 0, width, height, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!window) throw std::runtime_error("create fixture window");
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> context;
+        constexpr D3D_FEATURE_LEVEL requested[] = {D3D_FEATURE_LEVEL_11_1};
+        D3D_FEATURE_LEVEL feature{};
+        check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, requested, 1,
+                                D3D11_SDK_VERSION, &device, &feature, &context), "hardware D3D11");
+        ComPtr<IDXGIDevice> dxgiDevice;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory> factory;
+        check(device.As(&dxgiDevice), "get DXGI device");
+        check(dxgiDevice->GetAdapter(&adapter), "get hardware adapter");
+        DXGI_ADAPTER_DESC info{};
+        check(adapter->GetDesc(&info), "get adapter description");
+        std::wcout << L"Hardware fixture adapter: " << info.Description << std::endl;
+        check(adapter->GetParent(IID_PPV_ARGS(&factory)), "get factory");
+        DXGI_SWAP_CHAIN_DESC chain{};
+        chain.BufferDesc.Width = width; chain.BufferDesc.Height = height;
+        chain.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; chain.SampleDesc.Count = 1;
+        chain.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; chain.BufferCount = 1;
+        chain.OutputWindow = window; chain.Windowed = TRUE; chain.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        ComPtr<IDXGISwapChain> swapchain;
+        check(factory->CreateSwapChain(device.Get(), &chain, &swapchain), "create swapchain");
+        ComPtr<ID3D11Texture2D> back;
+        ComPtr<ID3D11RenderTargetView> backRtv;
+        check(swapchain->GetBuffer(0, IID_PPV_ARGS(&back)), "get swapchain buffer");
+        check(device->CreateRenderTargetView(back.Get(), nullptr, &backRtv), "create swapchain view");
+
+        auto target = plane(device.Get(), D3D11_BIND_RENDER_TARGET);
+        auto stage = plane(device.Get(), 0, true);
+        ComPtr<ID3D11RenderTargetView> targetRtv;
+        check(device->CreateRenderTargetView(target.Get(), nullptr, &targetRtv), "create FP16 target view");
+
+        D3D11_TEXTURE2D_DESC ds{};
+        ds.Width = width; ds.Height = height; ds.MipLevels = ds.ArraySize = ds.SampleDesc.Count = 1;
+        ds.Format = DXGI_FORMAT_R24G8_TYPELESS; ds.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        ComPtr<ID3D11Texture2D> depth;
+        check(device->CreateTexture2D(&ds, nullptr, &depth), "create depth stencil");
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        check(device->CreateDepthStencilView(depth.Get(), &dsvDesc, &dsv), "create DSV");
+
+        D3D11_TEXTURE2D_DESC ink{};
+        ink.Width = ink.Height = ink.MipLevels = ink.ArraySize = ink.SampleDesc.Count = 1;
+        ink.Format = DXGI_FORMAT_R8G8B8A8_UNORM; ink.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        ink.Usage = D3D11_USAGE_IMMUTABLE;
+        const unsigned char tint[] = {225, 134, 67, 255};
+        D3D11_SUBRESOURCE_DATA initialInk{tint, 4, 0};
+        ComPtr<ID3D11Texture2D> inkTexture;
+        ComPtr<ID3D11ShaderResourceView> inkView;
+        check(device->CreateTexture2D(&ink, &initialInk, &inkTexture), "create immutable ink");
+        check(device->CreateShaderResourceView(inkTexture.Get(), nullptr, &inkView), "create ink SRV");
+
+        const auto vertexShader = [&](const char *entry) {
+            auto code = compile(entry, "vs_5_0");
+            ComPtr<ID3D11VertexShader> vs;
+            check(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs), "create VS");
+            return vs;
+        };
+        const auto pixel = [&](const char *entry) {
+            auto code = compile(entry, "ps_5_0");
+            ComPtr<ID3D11PixelShader> ps;
+            check(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps), "create PS");
+            return ps;
+        };
+        auto fullVs = vertexShader("vertex"), smokeVs = vertexShader("smokeVertex");
+        auto groundA = pixel("groundReference"), groundB = pixel("groundHoldout");
+        auto crackPs = pixel("crackForeground"), sparkPs = pixel("sparkForeground"), smokePs = pixel("smokeForeground");
+        auto opaque = blend(device.Get(), FALSE, D3D11_BLEND_ONE, D3D11_BLEND_ZERO);
+        auto over = blend(device.Get(), TRUE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA);
+        auto minimum = blend(device.Get(), TRUE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_MIN);
+        auto additive = blend(device.Get(), TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ONE);
+        auto noStencil = stencil(device.Get(), D3D11_COMPARISON_NEVER, D3D11_STENCIL_OP_KEEP, 0);
+        auto markCrack = stencil(device.Get(), D3D11_COMPARISON_ALWAYS, D3D11_STENCIL_OP_REPLACE, 0xff);
+        auto outsideCrack = stencil(device.Get(), D3D11_COMPARISON_NOT_EQUAL, D3D11_STENCIL_OP_KEEP, 0);
+
+        const D3D11_VIEWPORT viewport{0, 0, width, height, 0, 1};
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->RSSetViewports(1, &viewport);
+        auto *ink0 = inkView.Get();
+        context->PSSetShaderResources(3, 1, &ink0);
+
+        // mode 0: crack alpha-over; mode 1: crack with a MIN blend.
+        const auto frame = [&](ID3D11PixelShader *ground, int mode, UINT smokeVertices, bool spark) {
+            context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
+            auto *rtv = targetRtv.Get();
+            context->OMSetRenderTargets(1, &rtv, dsv.Get());
+            context->VSSetShader(fullVs.Get(), nullptr, 0);
+            context->OMSetDepthStencilState(noStencil.Get(), 0);
+            context->OMSetBlendState(opaque.Get(), nullptr, UINT_MAX);
+            context->PSSetShader(ground, nullptr, 0);
+            context->Draw(3, 0);                                  // ordinal 1
+            context->OMSetDepthStencilState(markCrack.Get(), 1);
+            context->OMSetBlendState(mode == 1 ? minimum.Get() : over.Get(), nullptr, UINT_MAX);
+            context->PSSetShader(crackPs.Get(), nullptr, 0);
+            context->Draw(3, 0);                                  // ordinal 2
+            if (spark) {
+                context->OMSetDepthStencilState(noStencil.Get(), 0);
+                context->OMSetBlendState(additive.Get(), nullptr, UINT_MAX);
+                context->PSSetShader(sparkPs.Get(), nullptr, 0);
+                context->Draw(3, 0);                              // ordinal 3
+            }
+            context->VSSetShader(smokeVs.Get(), nullptr, 0);
+            context->OMSetDepthStencilState(outsideCrack.Get(), 1);
+            context->OMSetBlendState(over.Get(), nullptr, UINT_MAX);
+            context->PSSetShader(smokePs.Get(), nullptr, 0);
+            context->Draw(smokeVertices, 0);                      // ordinal 4
+        };
+
+        // Independent held-out references: other ground, target draws only.
+        constexpr float clearBlack[] = {0, 0, 0, 1};
+        auto *rtv0 = targetRtv.Get();
+        context->OMSetRenderTargets(1, &rtv0, nullptr);
+        context->ClearRenderTargetView(targetRtv.Get(), clearBlack);
+        context->VSSetShader(fullVs.Get(), nullptr, 0);
+        context->OMSetBlendState(opaque.Get(), nullptr, UINT_MAX);
+        context->OMSetDepthStencilState(noStencil.Get(), 0);
+        context->PSSetShader(groundB.Get(), nullptr, 0);
+        context->Draw(3, 0);
+        readback(context.Get(), target.Get(), stage.Get(), "holdout-ground.rgba16f");
+        for (UINT vertices : {3u, 6u}) {
+            frame(groundB.Get(), 0, vertices, false);
+            readback(context.Get(), target.Get(), stage.Get(), "holdout-" + std::to_string(vertices) + ".rgba16f");
+        }
+
+        int last = -1;
+        unsigned long long counter = 0;
+        const auto deadline = GetTickCount64() + 180000;
+        while (GetFileAttributesW(L"stop.flag") == INVALID_FILE_ATTRIBUTES && GetTickCount64() < deadline) {
+            int mode = 0;
+            std::ifstream("mode.txt") >> mode;
+            if (mode < 0 || mode > 1) throw std::runtime_error("unknown mode");
+            ++counter;
+            frame(groundA.Get(), mode, (counter & 1) ? 3u : 6u, true);
+            auto *back0 = backRtv.Get();
+            context->OMSetRenderTargets(1, &back0, nullptr);
+            context->ClearRenderTargetView(backRtv.Get(), clearBlack);
+            check(swapchain->Present(1, 0), "present");
+            if (last != mode) {
+                std::ofstream("mode.ack.tmp") << mode;
+                if (!MoveFileExW(L"mode.ack.tmp", L"mode.ack", MOVEFILE_REPLACE_EXISTING))
+                    throw std::runtime_error("publish mode acknowledgement");
+                last = mode;
+            }
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

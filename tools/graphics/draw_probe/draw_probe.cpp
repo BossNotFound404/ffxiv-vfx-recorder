@@ -86,6 +86,7 @@ struct draw {
     size_t draw_ordinal = 0;
     uint64_t key = 0;
     uint64_t multi_key = 0;
+    uint64_t generic_key = 0;
 };
 
 // Draw keys accelerate lookup only. The full identity row remains authoritative.
@@ -125,6 +126,37 @@ uint64_t observed_draw_key(const draw &r, const draw_identity::row &id) {
     word(d.target.view_id); word(d.target.resource_id); word(d.bound); word(d.default_state);
     word(d.depth_test_enabled); word(d.stencil_test_enabled); word(d.depth_write_mask); word(d.stencil_write_mask);
     word(d.depth_may_write); word(d.stencil_may_write);
+    return h == 0 ? 1 : h;
+}
+
+// Generic operation selection key. Unlike observed_draw_key it ignores the
+// element and instance counts, so a particle emitter whose vertex count changes
+// every frame keeps one key, and it accepts any blend state; the replay itself
+// rejects non-affine destination responses. Object-lifetime IDs only.
+uint64_t generic_draw_key(const draw &r, const draw_identity::row &id) {
+    const auto &b = r.blend;
+    if (id.incomplete_reason || id.predicated || !id.vs_id || !id.ps_id || !r.args.count || !r.args.instances ||
+        id.render_targets.empty() || id.render_targets.front().slot != 0) return 0;
+    static constexpr uint64_t prime = 1099511628211ull;
+    static const auto epoch = [] {
+        uint64_t h = 1469598103934665603ull ^ 0x67656e6572696331ull;
+        for (char c : draw_identity::session_ids().session) h = (h ^ uint8_t(c)) * prime;
+        return h;
+    }();
+    uint64_t h = epoch;
+    const auto word = [&](uint32_t w) {
+        for (unsigned i = 0; i < 4; ++i) { h = (h ^ uint8_t(w)) * prime; w >>= 8; }
+    };
+    word(r.args.indexed); word(id.vs_id); word(id.ps_id);
+    word(b.BlendEnable); word(b.SrcBlend); word(b.DestBlend); word(b.BlendOp);
+    word(b.SrcBlendAlpha); word(b.DestBlendAlpha); word(b.BlendOpAlpha); word(b.RenderTargetWriteMask);
+    word(static_cast<uint32_t>(id.ps_srvs.size()));
+    for (const auto &v : id.ps_srvs) { word(v.slot); word(v.resource_id); }
+    word(static_cast<uint32_t>(id.render_targets.size()));
+    for (const auto &v : id.render_targets) { word(v.slot); word(v.resource_id); }
+    const auto &d = id.depth;
+    word(d.target.resource_id); word(d.bound); word(d.depth_test_enabled); word(d.stencil_test_enabled);
+    word(d.depth_write_mask); word(d.stencil_write_mask);
     return h == 0 ? 1 : h;
 }
 
@@ -253,6 +285,18 @@ bool whole_tower = false;
 bool fan_enabled = false, fan_active = false;
 bool operation_mode = false;
 bool tower_operation_mode = false;
+// Generic affine operation sessions select draws by session-scoped generic
+// keys that a preceding identity report published.
+constexpr unsigned max_generic_keys = 16;
+bool generic_operation_mode = false;
+std::array<uint64_t, max_generic_keys> generic_selectors{};
+unsigned generic_selector_count = 0;
+std::string requested_generic_keys;
+std::shared_ptr<draw_identity::frame_cache> generic_identity_cache;
+bool generic_selected(uint64_t key) {
+    return key && std::find(generic_selectors.begin(), generic_selectors.begin() + generic_selector_count, key) !=
+                  generic_selectors.begin() + generic_selector_count;
+}
 bool fan_packet_enabled = false, fan_packet_requested = false, sequence_witness_armed = false;
 bool fan_light_packets_requested = false;
 std::array<size_t, 2> fan_light_packet_sequences{}; // Screen, Add
@@ -374,6 +418,8 @@ bool end_graphics_query(api::command_list *list, api::query_heap heap, api::quer
 void record_operation(std::unique_lock<std::mutex> &, api::command_list *, ID3D11DeviceContext *,
                       ID3D11RenderTargetView *, const native_draw_scope &, const draw_arguments &, const draw &,
                       DXGI_FORMAT, bool, bool, bool, bool, unsigned);
+void record_generic_operation(std::unique_lock<std::mutex> &, api::command_list *, ID3D11DeviceContext *,
+                              ID3D11RenderTargetView *, const native_draw_scope &, const draw_arguments &, unsigned);
 void record_tower_operation(std::unique_lock<std::mutex> &, api::command_list *, ID3D11DeviceContext *,
                             ID3D11RenderTargetView *, const native_draw_scope &, const draw &, DXGI_FORMAT, unsigned);
 
@@ -1352,6 +1398,36 @@ struct counted_fan_callback {
     }
 };
 
+// Generic affine session: identify every draw of the recorded interval and
+// replay those whose generic key the plugin selected. Rows are not retained.
+bool record_generic(api::command_list *list, ID3D11DeviceContext *context, const native_draw_scope &native_scope,
+                    const draw_arguments &args, ID3D11PixelShader *shader, unsigned interval) {
+    std::shared_ptr<draw_identity::frame_cache> cache;
+    {
+        std::lock_guard lock(gate);
+        if (!recording || immediate != list || presents != interval || !generic_operation_mode) return false;
+        cache = generic_identity_cache;
+    }
+    if (!cache) return false;
+    draw_identity::row id;
+    draw row{args, true, 0, GetCurrentThreadId(), read_blend(context, &id), {}};
+    ID3D11ShaderResourceView *views[slots]{};
+    context->PSGetShaderResources(0, static_cast<UINT>(slots), views);
+    try {
+        draw_identity::capture(context, shader, views, *cache, id);
+    } catch (const std::bad_alloc &) {
+        draw_identity::set_incomplete(id, "identity_metadata_allocation_failed");
+    }
+    for (auto *view : views) if (view) view->Release();
+    if (!generic_selected(generic_draw_key(row, id))) return false;
+    ComPtr<ID3D11RenderTargetView> target;
+    context->OMGetRenderTargets(1, &target, nullptr);
+    std::unique_lock lock(gate);
+    if (!recording || immediate != list || presents != interval || !generic_operation_mode) return false;
+    record_generic_operation(lock, list, context, target.Get(), native_scope, args, interval);
+    return false;
+}
+
 bool record(api::command_list *list, const draw_arguments &args) {
     counted_fan_callback callback;
     if (!recording.load()) {
@@ -1360,7 +1436,7 @@ bool record(api::command_list *list, const draw_arguments &args) {
     }
     unsigned interval;
     size_t ordinal;
-    bool fan, tower;
+    bool fan, tower, generic;
     unsigned pair_ordinal;
     std::shared_ptr<draw_identity::frame_cache> identity_frame;
     {
@@ -1371,12 +1447,13 @@ bool record(api::command_list *list, const draw_arguments &args) {
         if (rows.size() >= max_rows) return false;
         fan = fan_active;
         tower = tower_operation_mode;
+        generic = generic_operation_mode;
         pair_ordinal = requested_pair_ordinal;
         if (identity_cache) identity_frame = identity_cache;
         if (fan && fan_textures.empty()) return false;
         if (tower && textures.empty()) return false;
         if (tower && waiting_for_operation_trigger() && !tower_ground::could_match(args)) return false;
-        if (fan || tower) { ++active_fan_callbacks; callback.active = true; }
+        if (fan || tower || generic) { ++active_fan_callbacks; callback.active = true; }
         ordinal = size_t(draw_count) + indexed_count;
         interval = presents;
     }
@@ -1398,6 +1475,7 @@ bool record(api::command_list *list, const draw_arguments &args) {
             if (operation_mode && shader) used_slots.set();
         }
     }
+    if (generic) return record_generic(list, context, native_scope, args, shader.Get(), interval);
     if (fan || tower) return record_fan_or_tower(list, context, native_scope, args, used_slots, interval, ordinal, reflected, tower);
     std::optional<draw_identity::row> identity_row;
     if (identity_frame) identity_row.emplace();
@@ -1438,6 +1516,7 @@ bool record(api::command_list *list, const draw_arguments &args) {
     }
     if (identity_row) {
         row.multi_key = observed_draw_key(row, *identity_row);
+        row.generic_key = generic_draw_key(row, *identity_row);
         if (row.blend.SrcBlend == D3D11_BLEND_SRC_ALPHA) row.key = row.multi_key;
         identity_rows.push_back(std::move(*identity_row));
     }
@@ -1906,6 +1985,9 @@ bool announce_ready() {
         notice << ",\"drawMultiBurstSupported\":true,\"drawMultiBurstFrames\":4,\"drawMultiBurstMaxKeys\":3"
                   ",\"drawMultiBurstMaxPairs\":4,\"drawMultiBurstPacketBytesPerFrame\":8388608"
                   ",\"drawMultiBurstPayloadBytes\":83886080,\"drawMultiBurstReadbacksPerPresent\":1";
+    if (pixel_capture_enabled && (fan_enabled || whole_tower))
+        notice << ",\"genericOperationSupported\":true,\"genericOperationMaxKeys\":" << max_generic_keys
+               << ",\"genericOperationMaxFrames\":" << fan_sequence_max_frames;
     if (pixel_capture_enabled) notice << ",\"drawMultiKeySupported\":true,\"drawMultiKeyMaxKeys\":" << max_multi_keys
         << ",\"drawMultiKeyMaxPairs\":" << max_multi_pairs;
     if (draw_packet_enabled) notice << ",\"requestedPacketLayer\":" << std::quoted(packet_layer());
@@ -1946,7 +2028,7 @@ void advance_profile_shot() {
 
 enum class arm_request { none, tower, draw_identity, draw_pair, draw_pair_packet, draw_key, draw_key_packet, conditional_key, conditional_ordinal, stencil_key, stencil_ordinal, draw_burst, fan, fan_coverage_packet, fan_light_packets, fan_sequence, fan_sequence_full,
                          fan_sequence_fast, fan_sequence_paced60, tower_ground_paced60, fan_auto60, tower_auto60,
-                         fan_manual60, tower_manual60, stop_save, cancel_fan };
+                         fan_manual60, tower_manual60, generic_manual60, stop_save, cancel_fan };
 
 arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = nullptr, multi_request *multi = nullptr) {
     if (changes != INVALID_HANDLE_VALUE) {
@@ -1957,7 +2039,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
     HANDLE file = CreateFileW(request_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return arm_request::none;
-    char buffer[128]{};
+    char buffer[512]{};
     DWORD n = 0;
     bool read = ReadFile(file, buffer, sizeof(buffer), &n, nullptr);
     CloseHandle(file);
@@ -2025,6 +2107,45 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
             return stencil_pair ? arm_request::stencil_ordinal : conditional_pair ? arm_request::conditional_ordinal : wants_packet ? arm_request::draw_pair_packet : arm_request::draw_pair;
         }
         return arm_request::none;
+    }
+    // TOKEN:generic-manual60:FRAMES:KEY[,KEY...] with 1..16 distinct keys.
+    constexpr std::string_view generic_prefix = ":generic-manual60:";
+    if (pixel_capture_enabled && (fan_enabled || whole_tower) && suffix.substr(0, generic_prefix.size()) == generic_prefix) {
+        auto tail = suffix.substr(generic_prefix.size());
+        const auto colon = tail.find(':');
+        if (colon == tail.npos) return arm_request::none;
+        unsigned frames = 0;
+        const auto number = tail.substr(0, colon);
+        const auto counted = std::from_chars(number.data(), number.data() + number.size(), frames);
+        if (counted.ec != std::errc{} || counted.ptr != number.data() + number.size() ||
+            frames < 2 || frames > fan_sequence_max_frames) return arm_request::none;
+        tail.remove_prefix(colon + 1);
+        std::array<uint64_t, max_generic_keys> keys{};
+        unsigned count = 0;
+        std::string json = "[";
+        for (;;) {
+            const auto comma = tail.find(',');
+            const auto word = tail.substr(0, comma);
+            if (count == max_generic_keys || word.size() != 16 || word.find_first_not_of("0123456789abcdef") != word.npos)
+                return arm_request::none;
+            uint64_t key = 0;
+            const auto parsed = std::from_chars(word.data(), word.data() + word.size(), key, 16);
+            if (parsed.ec != std::errc{} || !key ||
+                std::find(keys.begin(), keys.begin() + count, key) != keys.begin() + count) return arm_request::none;
+            if (count) json += ',';
+            json += '"';
+            json.append(word);
+            json += '"';
+            keys[count++] = key;
+            if (comma == tail.npos) break;
+            tail.remove_prefix(comma + 1);
+        }
+        json += ']';
+        requested_sequence_frames = frames;
+        generic_selectors = keys;
+        generic_selector_count = count;
+        requested_generic_keys = std::move(json);
+        return arm_request::generic_manual60;
     }
     if (fan_enabled && suffix == ":fan") return arm_request::fan;
     if (fan_packet_enabled && suffix == ":fan-coverage-packet") return arm_request::fan_coverage_packet;
@@ -2222,6 +2343,7 @@ void write_events(std::ostringstream &out, const std::vector<draw> &records,
             out << ",\"drawOrdinal\":" << r.draw_ordinal;
             if (r.key) out << ",\"drawKey\":" << std::quoted(draw_key_text(r.key));
             if (r.multi_key) out << ",\"multiDrawKey\":" << std::quoted(draw_key_text(r.multi_key));
+            if (r.generic_key) out << ",\"genericDrawKey\":" << std::quoted(draw_key_text(r.generic_key));
             draw_identity::write_row(out, (*identities)[n]);
         }
         if (fan_mode) {
@@ -2835,8 +2957,9 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
         }
         return;
     }
+    const bool generic = request == arm_request::generic_manual60;
     const bool auto_start = request == arm_request::fan_auto60 || request == arm_request::tower_auto60;
-    const bool manual_stop = request == arm_request::fan_manual60 || request == arm_request::tower_manual60;
+    const bool manual_stop = request == arm_request::fan_manual60 || request == arm_request::tower_manual60 || generic;
     const bool tower_sequence = request == arm_request::tower_ground_paced60 || request == arm_request::tower_auto60 ||
                                 request == arm_request::tower_manual60;
     const bool paced_operation = request == arm_request::fan_sequence_paced60 || tower_sequence || auto_start || manual_stop;
@@ -2850,13 +2973,16 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
         request == arm_request::fan_sequence || request == arm_request::fan_sequence_full ||
         operation) {
         if (request == arm_request::tower || identity_request) stop_request_watch();
-        else if (!tower_sequence) begin_fan_arm(request);
+        else if (!tower_sequence && !generic) begin_fan_arm(request);
         immediate = queue->get_immediate_command_list();
         arm_present_thread = GetCurrentThreadId();
         if (operation) {
             operation_mode = true;
             tower_operation_mode = tower_sequence;
-            begin_operation(lock, swapchain, present_time.QuadPart, paced_operation, tower_sequence, auto_start, manual_stop);
+            generic_operation_mode = generic;
+            if (generic) generic_identity_cache = std::make_shared<draw_identity::frame_cache>();
+            begin_operation(lock, swapchain, present_time.QuadPart, paced_operation, tower_sequence, auto_start, manual_stop,
+                            generic ? &requested_generic_keys : nullptr);
         } else {
             if (identity_request) {
                 requested_pair_packet = request == arm_request::draw_pair_packet || request == arm_request::draw_key_packet;

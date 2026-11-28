@@ -80,6 +80,7 @@ struct fan_operation_frame {
     uint64_t readback_us = 0;
     std::array<unsigned, 3> roles{};
     bool payload_staged = false;
+    bool affine_mismatch = false;
     size_t byte_count = 0;
     std::unique_ptr<char[]> bytes;
 };
@@ -105,6 +106,9 @@ struct fan_operation_writer {
     const size_t max_writer_bytes;
     const fan_operation_memory startup_memory;
     const bool paced, tower, manual_stop;
+    // Set once before the first frame by generic sessions only: a JSON array
+    // of the selected session-scoped generic draw keys.
+    std::string generic_keys;
     bool matched_target = false;
     const char *stop_reason = nullptr;
     fan_operation_pacing pacing;
@@ -195,6 +199,9 @@ struct fan_operation_writer {
                                 << ",\"tileCount\":" << frame.tiles << ",\"coverageDraws\":" << frame.roles[0]
                                 << ",\"screenDraws\":" << frame.roles[1] << ",\"addDraws\":" << frame.roles[2]
                                 << ",\"readbackUs\":" << frame.readback_us;
+                            if (!self.generic_keys.empty())
+                                out << ",\"genericDraws\":" << frame.roles[2]
+                                    << ",\"affineMismatch\":" << (frame.affine_mismatch ? "true" : "false");
                             if (self.paced)
                                 out << ",\"scheduleSlot\":" << frame.schedule_slot << ",\"selectionQpc\":" << frame.selection_qpc;
                             if (self.tower)
@@ -238,13 +245,15 @@ struct fan_operation_writer {
         if (!status && (published.empty() || published.size() != expected || (manual_stop && !stop_reason)))
             status = "operation_incomplete";
         std::ostringstream out;
-        out << "{\"schema\":" << std::quoted(tower ? "tower-native-operation-sequence-v1" : "fan-native-operation-sequence-v2")
+        const bool generic = !generic_keys.empty();
+        out << "{\"schema\":" << std::quoted(generic ? "generic-native-operation-sequence-v1" :
+                                             tower ? "tower-native-operation-sequence-v1" : "fan-native-operation-sequence-v2")
             << ",\"captureExtent\":\"full_target\",\"status\":"
             << std::quoted(status ? status : "complete") << ",\"requestToken\":" << std::quoted(token)
             << ",\"hostExecutable\":" << std::quoted(host) << ",\"processId\":" << GetCurrentProcessId()
             << ",\"sessionShot\":" << shot
-            << ",\"asset\":" << std::quoted(tower ? tower_ground::asset : "vfx/monster/gimmick3/eff/n4gb_b_g02c0a1.avfx")
-            << ",\"assetSha256\":" << std::quoted(tower ? tower_ground::asset_sha256 : fan_inventory::avfx_sha256)
+            << ",\"asset\":" << std::quoted(generic ? "" : tower ? tower_ground::asset : "vfx/monster/gimmick3/eff/n4gb_b_g02c0a1.avfx")
+            << ",\"assetSha256\":" << std::quoted(generic ? "" : tower ? tower_ground::asset_sha256 : fan_inventory::avfx_sha256)
             << ",\"fullTargetWidth\":" << width << ",\"fullTargetHeight\":" << height
             << ",\"armPresent\":" << arm_present << ",\"armQpc\":" << arm_qpc << ",\"qpcFrequency\":" << frequency
             << ",\"armToFirstCaptureQpcTicks\":" << (first_capture_qpc ? first_capture_qpc - arm_qpc : 0)
@@ -274,6 +283,9 @@ struct fan_operation_writer {
             out << idle.ticks[(idle.next + idle.ticks.size() - idle.count + i) % idle.ticks.size()];
         }
         out << "]}";
+        if (generic)
+            out << ",\"genericKeys\":" << generic_keys << ",\"layerModel\":\"affine_rgb_black_white_plates_gray_check\""
+                << ",\"assetIdentification\":\"session_generic_draw_keys_from_preset_comparison\"";
         if (manual_stop) {
             out << ",\"manualStopMode\":true,\"requestedFrameCount\":" << target
                 << ",\"frameCount\":" << published.size() << ",\"matchedTarget\":" << (matched_target ? "true" : "false");
@@ -321,6 +333,7 @@ struct fan_operation_writer {
 
 struct fan_operation_session {
     bool active = false, busy = false, retired = false, sealed = false, accepting = false, paced = false, tower = false;
+    bool generic = false;
     bool stop_requested = false;
     const char *stop_reason = nullptr;
     unsigned observed = 0, peak_queue = 0, fault_present = 0;
@@ -361,12 +374,13 @@ void seal_operation(bool swapchain_destroyed);
 void finish_operation(std::unique_lock<std::mutex> &lock);
 
 void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapchain, int64_t qpc, bool paced, bool tower,
-                     bool auto_start, bool manual_stop) {
+                     bool auto_start, bool manual_stop, const std::string *generic_keys = nullptr) {
     auto &s = operation_capture;
     s = {};
     s.active = s.busy = true;
     s.paced = paced;
     s.tower = tower;
+    s.generic = generic_keys != nullptr;
     const auto desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());
     const bool valid_geometry = desc.type == api::resource_type::texture_2d &&
         (tower ? tower_ground::valid_target(desc.texture.width, desc.texture.height) :
@@ -392,6 +406,7 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
     s.writer = std::make_shared<fan_operation_writer>(report_path, host_name(), request_token, session_shot,
         requested_sequence_frames, presents, qpc, frequency.QuadPart, width, height, byte_limit, budget, baseline,
         paced, tower, manual_stop);
+    if (generic_keys) s.writer->generic_keys = *generic_keys;
     if (auto_start) {
         s.trigger.arm(presents, qpc, GetTickCount64());
         s.writer->request_present = presents;
@@ -410,7 +425,7 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
     else if (byte_limit < 2 * max_frame_bytes)
         fault = "operation_insufficient_memory_reserve";
     else
-        fault = s.gpu.prepare(context, width, height);
+        fault = s.gpu.prepare(context, width, height, s.generic);
     lock.lock();
     if (fault) stop_operation(fault, presents);
     if (manual_stop && !s.fault && !publish_new(s.writer->path + L".recording.json", "{\"requestToken\":\"" +
@@ -495,6 +510,28 @@ void record_tower_operation(std::unique_lock<std::mutex> &lock, api::command_lis
     if (fault) stop_operation(fault, interval + 1, s.tower_group.mask, row.draw_ordinal);
 }
 
+// Generic sessions: one selected draw whose session-scoped generic key the
+// plugin requested. Invoked before the original draw, like record_operation.
+void record_generic_operation(std::unique_lock<std::mutex> &lock, api::command_list *list, ID3D11DeviceContext *context,
+                              ID3D11RenderTargetView *target, const native_draw_scope &scope, const draw_arguments &args,
+                              unsigned interval) {
+    auto &s = operation_capture;
+    if (!s.active || !s.generic || s.fault || !recording) return;
+    const char *fault = nullptr;
+    if (s.busy || !scope.known_threading() || active_graphics_queries(list))
+        fault = "operation_unsafe_graphics_query_or_context";
+    else if (!target)
+        fault = "generic_missing_color_target";
+    if (!fault) {
+        const bool clear = !s.gpu.source_id;
+        lock.unlock();
+        fault = s.gpu.replay_generic(context, target, args, clear);
+        lock.lock();
+    }
+    if (fault) stop_operation(fault, interval + 1);
+    else ++s.roles[2];
+}
+
 // Only the 8-byte counter crosses from GPU to CPU first. A later Present
 // schedules one exactly sized staging copy from the still-owned GPU slot.
 const char *stage_operation_payload(ID3D11DeviceContext *context, fan_operation_frame &frame, fan_operation_gpu &gpu) {
@@ -507,7 +544,10 @@ const char *stage_operation_payload(ID3D11DeviceContext *context, fan_operation_
     std::array<uint32_t, 2> status;
     std::memcpy(status.data(), map.pData, sizeof(status));
     context->Unmap(slot.status.Get(), 0);
-    if (status[0] > gpu.tile_capacity || status[1]) return "operation_unrepresentable_native_value";
+    // Bit 1: non-finite or out-of-range value. Bit 2 (generic only): the gray
+    // plate disagreed with the black/white affine model somewhere.
+    if (status[0] > gpu.tile_capacity || (status[1] & ~2u)) return "operation_unrepresentable_native_value";
+    frame.affine_mismatch = (status[1] & 2u) != 0;
     frame.tiles = status[0];
     if (frame.tiles) {
         const D3D11_BOX payload{fan_operation_status_bytes, 0, 0,
@@ -593,6 +633,8 @@ void finish_operation(std::unique_lock<std::mutex> &lock) {
     retire_operation_after_draw = false;
     operation_mode = false;
     tower_operation_mode = false;
+    generic_operation_mode = false;
+    generic_identity_cache.reset();
     fan_active = false;
     immediate = nullptr;
     stop_request_watch();
@@ -871,6 +913,8 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     s.roles = {};
     s.tower_group = {};
     s.gpu.source_id = 0;
+    // Identity bindings are cached per interval only.
+    if (s.generic) generic_identity_cache = std::make_shared<draw_identity::frame_cache>();
     draw_count = indexed_count = deferred = 0;
     if (!s.accepting && !s.queued.empty() && (s.retired || GetTickCount64() - s.drain_started >= 10000)) {
         const char *exhausted = "operation_readback_timed_out";
