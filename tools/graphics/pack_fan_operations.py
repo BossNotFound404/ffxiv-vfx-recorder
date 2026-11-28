@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import os
+import re
 import struct
 from tempfile import TemporaryDirectory
 
@@ -23,6 +24,9 @@ TILE = np.dtype([("id", "<u4"), ("samples", "<f2", (EDGE, EDGE, 8))])
 QPC_MAX = 2**63 - 1
 PRESENT_MAX = 2**32 - 1
 DEFAULT_IMPORTER = "导入全屏蓝扇.jsx"
+GENERIC_IMPORTER = "导入通用特效序列.jsx"
+GENERIC_SCHEMA = "generic-native-operation-sequence-v1"
+GENERIC_KEY = re.compile(r"[0-9a-f]{16}")
 
 
 def integer(row, key, lower, upper):
@@ -197,7 +201,16 @@ def inspect_paced_schedule(record, frames, first, arm_qpc, frequency):
 def inspect_index(path):
     raw = path.read_bytes()
     record = json.loads(raw)
-    if (record.get("schema") != "fan-native-operation-sequence-v2"
+    generic = record.get("schema") == GENERIC_SCHEMA
+    if generic:
+        keys = record.get("genericKeys")
+        if (record.get("captureExtent") != "full_target" or record.get("status") != "complete"
+                or not isinstance(keys, list) or not 1 <= len(keys) <= 16 or len(set(keys)) != len(keys)
+                or not all(isinstance(k, str) and GENERIC_KEY.fullmatch(k) for k in keys)
+                or record.get("layerModel") != "affine_rgb_black_white_plates_gray_check"
+                or not record.get("manualStopMode")):
+            raise ValueError("Expected a complete full-viewport native generic operation recording.")
+    elif (record.get("schema") != "fan-native-operation-sequence-v2"
             or record.get("captureExtent") != "full_target" or record.get("status") != "complete"
             or (record.get("asset"), record.get("assetSha256")) != (ASSET, ASSET_SHA256)):
         raise ValueError("Expected a complete full-viewport native blue-fan operation recording.")
@@ -227,6 +240,9 @@ def inspect_index(path):
         if record.get("manualStopMode"):
             for role in ("coverageDraws", "screenDraws", "addDraws"):
                 integer(frame, role, 0, PRESENT_MAX)
+            if generic and (integer(frame, "genericDraws", 0, PRESENT_MAX) != frame["addDraws"]
+                            or type(frame.get("affineMismatch")) is not bool):
+                raise ValueError(f"Invalid generic draw ledger at source frame {i}.")
             if tile_count and not target_draws(frame):
                 raise ValueError("A visible manual frame has no matching fan draws.")
         ticks = integer(frame, "qpc", previous + 1, QPC_MAX)
@@ -365,11 +381,13 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None)
             tag = f"{i+1:06}"
             write_rgb(stage / "01-multiply" / f"multiply_{tag}.exr", gain)
             write_rgb(stage / "02-add" / f"add_{tag}.exr", emission)
-            alpha = np.rint((1 - trans) * 65535).astype(np.uint16)
+            alpha = np.rint(np.clip(1 - trans, 0, 1) * 65535).astype(np.uint16)
             Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
         if hashlib.sha256(index.read_bytes()).hexdigest() != index_hash:
             raise ValueError("The source index changed during export.")
-        report = {"format": "full-native-fan-ae-v2", "width": w, "height": h, "outputFps": fps,
+        generic = record["schema"] == GENERIC_SCHEMA
+        report = {"format": "full-native-generic-ae-v1" if generic else "full-native-fan-ae-v2",
+                  "width": w, "height": h, "outputFps": fps,
                   "host": record["hostExecutable"], "nativeIndex": index.name, "nativeIndexSha256": index_hash,
                   "recordedFrames": record["observedFrames"], "sourceRangeInclusive": [first, last],
                   "wholeCycle": whole_cycle,
@@ -385,7 +403,15 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None)
             report.update(autoStart=True, requestPresent=record["requestPresent"], triggerPresent=record["triggerPresent"])
         if record.get("manualStopMode"):
             report.update(manualStopMode=True, stopReason=record["stopReason"], requestedFrames=record["requestedFrames"])
-        for name, data in preview_files(report, times, DEFAULT_IMPORTER).items():
+        if generic:
+            # The gray plate is an independent per-frame check of the affine
+            # model; flagged frames stay in the sequence and are listed.
+            report.update(genericKeys=record["genericKeys"], layerModel=record["layerModel"],
+                          affineMismatchSourceFrames=[f["index"] for f in frames if f["affineMismatch"]],
+                          formula="linear scene RGB (before game post) = background * Multiply + Add, measured by "
+                                  "replaying the selected draws with the game's own blend state onto black and white "
+                                  "plates; coverage PNG is an approximate preview (1 - mean Multiply).")
+        for name, data in preview_files(report, times, GENERIC_IMPORTER if generic else DEFAULT_IMPORTER).items():
             (stage / name).write_bytes(data)
         stage.rename(destination)
     return report

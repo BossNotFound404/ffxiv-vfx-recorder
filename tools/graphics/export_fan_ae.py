@@ -12,6 +12,7 @@ from pack_fan_sequence import pack, read_index
 
 
 PACED_EXPORT_SCHEMA = "fan-paced-operation-export-v2"
+GENERIC_EXPORT_SCHEMA = "generic-paced-operation-export-v1"
 PLUGIN_IMPORTER = "导入蓝扇序列.jsx"
 
 
@@ -78,13 +79,20 @@ def export_paced(index, output, first=None, last=None, approved_review=None):
         if result["nativeIndexSha256"] != hashlib.sha256(source).hexdigest():
             raise ValueError("采集记录在导出期间发生变化。")
         verify_review(approved_review, result["nativeIndexSha256"], result["sourceFrames"])
+        generic = result["format"] == "full-native-generic-ae-v1"
         importer = "导入全屏蓝扇.jsx"
-        (staged / importer).rename(staged / PLUGIN_IMPORTER)
-        guide = staged / "导入说明.txt"
-        guide.write_text(guide.read_text(encoding="utf-8-sig").replace(importer, PLUGIN_IMPORTER), encoding="utf-8-sig")
-        result.update(schema=PACED_EXPORT_SCHEMA, hostExecutable=capture["hostExecutable"],
+        if generic:
+            # The generic exporter already names its own importer.
+            plugin_importer = "导入通用特效序列.jsx"
+        else:
+            plugin_importer = PLUGIN_IMPORTER
+            (staged / importer).rename(staged / PLUGIN_IMPORTER)
+            guide = staged / "导入说明.txt"
+            guide.write_text(guide.read_text(encoding="utf-8-sig").replace(importer, PLUGIN_IMPORTER), encoding="utf-8-sig")
+        result.update(schema=GENERIC_EXPORT_SCHEMA if generic else PACED_EXPORT_SCHEMA,
+                      hostExecutable=capture["hostExecutable"],
                       processId=capture["processId"], sessionShot=capture["sessionShot"],
-                      requestToken=capture["requestToken"], nativeIndexFile=index.name, importer=PLUGIN_IMPORTER)
+                      requestToken=capture["requestToken"], nativeIndexFile=index.name, importer=plugin_importer)
         (staged / "sequence.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         os.rename(staged, output)
     return result

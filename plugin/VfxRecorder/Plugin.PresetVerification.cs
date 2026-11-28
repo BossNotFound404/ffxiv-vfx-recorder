@@ -57,15 +57,17 @@ public sealed partial class Plugin
     private string? verificationStartPath;
     private int verificationRefresh;
     private bool VerificationBusy => verificationRun != null || Volatile.Read(ref verificationStartPath) != null ||
-        burstTrial != null || Volatile.Read(ref burstRequested) != null;
+        burstTrial != null || Volatile.Read(ref burstRequested) != null || genericTrial != null;
     private bool VerificationUsingScene => verificationRun is { Phase: not VerifyPhase.Analyze } ||
-        Volatile.Read(ref verificationStartPath) != null || burstTrial is { Exporting: false } || Volatile.Read(ref burstRequested) != null;
+        Volatile.Read(ref verificationStartPath) != null || burstTrial is { Exporting: false } || Volatile.Read(ref burstRequested) != null ||
+        genericTrial is { Exporting: false };
 
     private void DrawPresetVerification(EffectPreset selected)
     {
         ImGui.Separator();
         ImGui.TextUnformatted("游戏内验证");
         if (DrawBurstTrial()) return;
+        if (DrawGenericTrial()) return;
         if (verificationRun is { } run)
         {
             var phase = run.Phase;
@@ -105,6 +107,7 @@ public sealed partial class Plugin
             if (last.StencilReport is { } stencil && ImGui.SmallButton("复制模板诊断原报告路径"))
                 ImGui.SetClipboardText(stencil);
             DrawBurstOffer(current, last);
+            DrawGenericOffer(current, last);
         }
         if (ready && current!.CacheNotice.Length > 0) WrappedPresetText(current.CacheNotice);
         if (verificationLookupPath == selected.Path && verificationNotice.Length > 0) WrappedPresetText(verificationNotice);
@@ -123,6 +126,7 @@ public sealed partial class Plugin
     {
         if (!framework.IsInFrameworkUpdateThread) return;
         if (UpdateBurstTrial()) return;
+        if (UpdateGenericTrial()) return;
         if (verificationRun is { } active)
         {
             if (Interlocked.Exchange(ref verificationCancel, 0) != 0)

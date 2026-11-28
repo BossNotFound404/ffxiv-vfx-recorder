@@ -84,6 +84,7 @@ try
 {
     string folder = Directory.CreateDirectory(Path.Combine(workspace.FullName, "报告 路径")).FullName;
     PresetLibraryChecks.Run(folder);
+    GenericSequenceChecks.Run(folder);
     PresetDrawComparisonChecks.Run(folder);
     await PresetFrameSamplerChecks.RunAsync(folder);
     await PresetPixelWitnessFlowChecks.RunAsync(folder);

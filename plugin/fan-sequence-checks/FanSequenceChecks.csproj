@@ -21,5 +21,6 @@
     <Compile Include="../VfxRecorder/PresetDrawComparison.cs" Link="PresetDrawComparison.cs" />
     <Compile Include="../VfxRecorder/PresetDrawIdentity.cs" Link="PresetDrawIdentity.cs" />
     <Compile Include="../VfxRecorder/RecordingReview.cs" Link="RecordingReview.cs" />
+    <Compile Include="../VfxRecorder/GenericSequence.cs" Link="GenericSequence.cs" />
   </ItemGroup>
 </Project>
