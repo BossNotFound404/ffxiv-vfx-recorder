@@ -80,8 +80,8 @@ internal static class GenericSequence
             int mask = ReadInt(row, "writeMask");
             string counts = string.Join('/', pair.Value.Counts.Take(5)) + (pair.Value.Counts.Count > 5 ? "…" : "");
             string label = FormattableString.Invariant(
-                $"{pair.Key[..8]} · {counts} 索引 · {(blended ? "混合" : "不混合")} · 掩码 {mask} · {pair.Value.Shots}/{changedShots.Length} 张播放样本" +
-                (pair.Value.Shots == 1 ? "（仅 1 张：可能是短暂部分，也可能是无关特效）" : ""));
+                $"{pair.Key[..8]} · {counts} 索引 · {(blended ? "混合" : "不混合")} · 掩码 {mask} · {pair.Value.Shots}/{changedShots.Length} 张播放样本") +
+                (pair.Value.Shots == 1 ? "（仅 1 张：可能是短暂部分，也可能是无关特效）" : "");
             return new KeyInfo(pair.Key, label, pair.Value.Shots, blended, mask, blended && mask == 15);
         }).OrderByDescending(k => k.Default).ThenByDescending(k => k.Blended).ThenByDescending(k => k.Shots)
           .ThenBy(k => k.Key, StringComparer.Ordinal).Take(32).ToArray();
