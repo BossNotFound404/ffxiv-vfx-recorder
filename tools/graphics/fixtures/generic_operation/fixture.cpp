@@ -12,6 +12,7 @@
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <wrl/client.h>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -150,6 +151,20 @@ int main() {
         check(device->CreateTexture2D(&ink, &initialInk, &inkTexture), "create immutable ink");
         check(device->CreateShaderResourceView(inkTexture.Get(), nullptr, &inkView), "create ink SRV");
 
+        // Two single-level 1x1 float parameters bound alternately every
+        // Present, like a game's ping-ponged per-frame exposure value.
+        D3D11_TEXTURE2D_DESC param{};
+        param.Width = param.Height = param.MipLevels = param.ArraySize = param.SampleDesc.Count = 1;
+        param.Format = DXGI_FORMAT_R32_FLOAT; param.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const float one = 1.0f;
+        D3D11_SUBRESOURCE_DATA paramData{&one, 4, 0};
+        std::array<ComPtr<ID3D11Texture2D>, 2> paramTextures;
+        std::array<ComPtr<ID3D11ShaderResourceView>, 2> paramViews;
+        for (int i = 0; i < 2; ++i) {
+            check(device->CreateTexture2D(&param, &paramData, &paramTextures[i]), "create frame parameter");
+            check(device->CreateShaderResourceView(paramTextures[i].Get(), nullptr, &paramViews[i]), "create parameter SRV");
+        }
+
         const auto vertexShader = [&](const char *entry) {
             auto code = compile(entry, "vs_5_0");
             ComPtr<ID3D11VertexShader> vs;
@@ -230,6 +245,8 @@ int main() {
             std::ifstream("mode.txt") >> mode;
             if (mode < 0 || mode > 1) throw std::runtime_error("unknown mode");
             ++counter;
+            auto *parameter = paramViews[counter & 1].Get();
+            context->PSSetShaderResources(4, 1, &parameter);
             frame(groundA.Get(), mode, (counter & 1) ? 3u : 6u, true);
             auto *back0 = backRtv.Get();
             context->OMSetRenderTargets(1, &back0, nullptr);

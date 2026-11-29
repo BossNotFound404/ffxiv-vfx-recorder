@@ -130,7 +130,7 @@ uint64_t observed_draw_key(const draw &r, const draw_identity::row &id) {
     return h == 0 ? 1 : h;
 }
 
-// Generic operation selection key. Unlike observed_draw_key it ignores the
+// Generic operation selection key (v2). Unlike observed_draw_key it ignores the
 // element and instance counts, so a particle emitter whose vertex count changes
 // every frame keeps one key, and it accepts any blend state; the replay itself
 // rejects non-affine destination responses. Object-lifetime IDs only.
@@ -151,12 +151,28 @@ uint64_t generic_draw_key(const draw &r, const draw_identity::row &id) {
     word(r.args.indexed); word(id.vs_id); word(id.ps_id);
     word(b.BlendEnable); word(b.SrcBlend); word(b.DestBlend); word(b.BlendOp);
     word(b.SrcBlendAlpha); word(b.DestBlendAlpha); word(b.BlendOpAlpha); word(b.RenderTargetWriteMask);
-    word(static_cast<uint32_t>(id.ps_srvs.size()));
-    for (const auto &v : id.ps_srvs) { word(v.slot); word(v.resource_id); }
+    // Only authored material textures identify the draw: block-compressed or
+    // mipmapped 2D/3D textures. Games rotate single-level dynamic inputs
+    // (per-frame 1x1 parameters, scene and depth copies) between Presents;
+    // their resource IDs would give one draw a different key every frame.
+    unsigned materials = 0;
+    for (const auto &v : id.ps_srvs) {
+        const bool texture = v.resource_dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
+                             v.resource_dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D;
+        const auto f = v.resource_format;
+        const bool compressed = (f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC5_SNORM) ||
+                                (f >= DXGI_FORMAT_BC6H_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB);
+        if (!texture || (!compressed && v.mip_levels <= 1)) continue;
+        word(v.slot); word(v.resource_id);
+        ++materials;
+    }
+    word(materials);
+    // Targets by shape and format only: swap chains and post chains may
+    // rotate the backing resources.
     word(static_cast<uint32_t>(id.render_targets.size()));
-    for (const auto &v : id.render_targets) { word(v.slot); word(v.resource_id); }
+    for (const auto &v : id.render_targets) { word(v.slot); word(v.view_format); word(v.width); word(v.height); }
     const auto &d = id.depth;
-    word(d.target.resource_id); word(d.bound); word(d.depth_test_enabled); word(d.stencil_test_enabled);
+    word(d.target.view_format); word(d.bound); word(d.depth_test_enabled); word(d.stencil_test_enabled);
     word(d.depth_write_mask); word(d.stencil_write_mask);
     return h == 0 ? 1 : h;
 }
