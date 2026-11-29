@@ -25,7 +25,7 @@ public sealed partial class Plugin
     private volatile GenericOutput? genericOutput;
     private (Guid RunId, GenericSequence.Plan Plan)? genericPlan;
     private string genericNotice = "";
-    private bool genericIncludeOpaque;
+    private HashSet<string> genericChecked = [];
     private float genericSeconds = GenericSequence.DefaultFrames / 60f;
     private int genericStart, genericCancel;
 
@@ -60,6 +60,7 @@ public sealed partial class Plugin
             try
             {
                 genericPlan = (receipt.RunId, GenericSequence.Collect(target.Report(receipt.RunId), target.Session));
+                genericChecked = genericPlan.Value.Plan.Defaults().ToHashSet();
                 genericNotice = "";
             }
             catch (Exception e)
@@ -71,13 +72,27 @@ public sealed partial class Plugin
             }
             plan = genericPlan.Value;
         }
-        var families = plan.Plan.Families;
-        WrappedPresetText($"本次验证找到 {families.Length} 组带标识的候选，其中 {families.Count(f => f.Blended)} 组为混合绘制。" +
-            "默认只录混合绘制；不混合的多半是场景本身随播放变化的部分。");
-        ImGui.Checkbox("同时录制不混合的候选", ref genericIncludeOpaque);
+        var candidates = plan.Plan.Keys;
+        WrappedPresetText($"播放时出现、空场里没有的绘制共 {candidates.Length} 个标识。默认勾选在至少两张变化样本中出现的完整混合绘制；" +
+            "不混合或只写部分颜色通道的多半是特效灯光重新照亮的场景，勾上会把原地面带进图层。最多 16 个。");
+        if (ImGui.TreeNode($"候选标识（已选 {genericChecked.Count}）###genericKeys"))
+        {
+            foreach (var key in candidates)
+            {
+                bool on = genericChecked.Contains(key.Key);
+                ImGui.BeginDisabled(!on && genericChecked.Count >= GenericSequence.MaxKeys);
+                if (ImGui.Checkbox(key.Label + "###" + key.Key, ref on))
+                {
+                    if (on) genericChecked.Add(key.Key); else genericChecked.Remove(key.Key);
+                }
+                ImGui.EndDisabled();
+            }
+            if (ImGui.SmallButton("恢复默认勾选")) genericChecked = plan.Plan.Defaults().ToHashSet();
+            ImGui.TreePop();
+        }
         ImGui.SetNextItemWidth(160);
         ImGui.SliderFloat("最长秒数", ref genericSeconds, 1f, GenericSequence.MaxFrames / 60f, "%.1f");
-        string[] keys = plan.Plan.Keys(genericIncludeOpaque);
+        string[] keys = candidates.Where(k => genericChecked.Contains(k.Key)).Select(k => k.Key).ToArray();
         if (genericNotice.Length > 0) WrappedPresetText(genericNotice);
         ImGui.BeginDisabled(keys.Length == 0 || !CanBegin());
         if (ImGui.Button($"通用试录（{keys.Length} 组标识）")) Interlocked.Exchange(ref genericStart, 1);
@@ -113,7 +128,9 @@ public sealed partial class Plugin
                 throw new InvalidOperationException("验证结果已变化，请重新打开预设。");
             if (FanSequenceBridge.CurrentSession() != target.Session)
                 throw new InvalidOperationException("当前游戏进程或采集目录已改变，请在本次登录中重新验证。");
-            string[] keys = plan.Plan.Keys(genericIncludeOpaque);
+            string[] keys = plan.Plan.Keys.Where(k => genericChecked.Contains(k.Key)).Select(k => k.Key)
+                .Take(GenericSequence.MaxKeys).ToArray();
+            if (keys.Length == 0) throw new InvalidOperationException("请至少勾选一个候选标识。");
             int frames = Math.Clamp((int)MathF.Round(genericSeconds * 60), 2, GenericSequence.MaxFrames);
             var next = new GenericTrial(receipt.RunId, target.Session, keys, frames, lifetime.Token);
             var assembly = pi.AssemblyLocation;

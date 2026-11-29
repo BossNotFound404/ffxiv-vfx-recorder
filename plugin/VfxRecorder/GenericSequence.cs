@@ -17,11 +17,13 @@ internal static class GenericSequence
     internal const string Importer = "导入通用特效序列.jsx";
     private const int IndexLimit = 8 * 1024 * 1024;
 
-    internal sealed record Family(string State, int Shots, bool Blended, string[] Keys);
-    internal sealed record Plan(string ComparisonPath, string ComparisonSha256, Family[] Families)
+    // One session-scoped generic key seen in changed playing samples and in
+    // none of the empty samples. Default selection: blended full-RGB draws seen
+    // in at least two changed samples.
+    internal sealed record KeyInfo(string Key, string Label, int Shots, bool Blended, int WriteMask, bool Default);
+    internal sealed record Plan(string ComparisonPath, string ComparisonSha256, KeyInfo[] Keys)
     {
-        internal string[] Keys(bool includeOpaque) => Families.Where(f => includeOpaque || f.Blended)
-            .SelectMany(f => f.Keys).Distinct().Take(MaxKeys).ToArray();
+        internal string[] Defaults() => Keys.Where(k => k.Default).Select(k => k.Key).Take(MaxKeys).ToArray();
     }
     internal sealed record Take(FanSequenceRequest Request, string Index, string IndexSha256, int Frames,
         string[] Keys, int[] AffineMismatchFrames, string? StopReason);
@@ -34,8 +36,9 @@ internal static class GenericSequence
         ReadInt(ready, "genericOperationMaxKeys") == MaxKeys && ReadInt(ready, "genericOperationMaxFrames") >= MaxFrames;
 
     // Session-scoped keys exist only in identity reports written by this game
-    // process. Each comparison candidate is mapped back to the rows of the
-    // changed playing samples that carried its draw state.
+    // process. Particle emitters change their element count every frame, so
+    // candidates are generic keys present in changed playing samples and absent
+    // from every empty sample, not draw states.
     internal static Plan Collect(string comparisonPath, FanProbeSession session)
     {
         byte[] bytes = ReadFile(comparisonPath, 32 * 1024 * 1024);
@@ -43,68 +46,55 @@ internal static class GenericSequence
         var root = document.RootElement;
         Require(ReadString(root, "session") == session.Stem,
             "这份验证报告来自另一次游戏启动。绘制标识只在同一次启动内有效，请在本次登录中重新验证。");
-        Require(root.TryGetProperty("candidates", out var candidates) && candidates.ValueKind == JsonValueKind.Array,
-            "验证报告中没有候选绘制。");
-        var reports = new Dictionary<int, JsonDocument>();
-        var families = new List<Family>();
-        try
+        bool hasEmpty = root.TryGetProperty("empty", out var empty), hasPlaying = root.TryGetProperty("playing", out var playing);
+        Require(hasEmpty && hasPlaying && empty.ValueKind == JsonValueKind.Array && playing.ValueKind == JsonValueKind.Array,
+            "验证报告缺少空场或播放样本。");
+        int[] emptyShots = empty.EnumerateArray().Select(s => ReadInt(s, "shotNumber")).ToArray();
+        int[] changedShots = playing.EnumerateArray().Where(s => ReadFlag(s, "visibleChange"))
+            .Select(s => ReadInt(s, "shotNumber")).ToArray();
+        Require(emptyShots.Length > 0 && changedShots.Length > 0, "验证报告没有可比较的空场或变化样本。");
+        var emptyKeys = new HashSet<string>();
+        foreach (int shot in emptyShots)
+            foreach (var row in Rows(session, shot)) if (ReadString(row, "genericDrawKey") is { } key) emptyKeys.Add(key);
+        var seen = new Dictionary<string, (int Shots, JsonElement First, SortedSet<int> Counts)>();
+        foreach (int shot in changedShots)
         {
-            foreach (var candidate in candidates.EnumerateArray())
+            var inShot = new HashSet<string>();
+            foreach (var row in Rows(session, shot))
             {
-                var state = candidate.GetProperty("state");
-                var keys = new List<string>();
-                int shots = 0;
-                if (candidate.TryGetProperty("changedShots", out var changed) && changed.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var shot in changed.EnumerateArray())
-                    {
-                        int number = ReadInt(shot, "shotNumber"), first = ReadInt(shot, "firstSequence"), last = ReadInt(shot, "lastSequence");
-                        if (number <= 0 || first <= 0 || last < first) continue;
-                        if (!reports.TryGetValue(number, out var report))
-                        {
-                            string name = session.Stem + (number == 1 ? "" : FormattableString.Invariant($"-shot-{number}")) + ".json";
-                            string path = Path.Combine(session.Directory, name);
-                            if (!File.Exists(path)) continue;
-                            report = JsonDocument.Parse(ReadFile(path, 32 * 1024 * 1024));
-                            reports[number] = report;
-                        }
-                        if (!MatchesSession(report.RootElement, session, number) ||
-                            !report.RootElement.TryGetProperty("events", out var events)) continue;
-                        bool found = false;
-                        foreach (var row in events.EnumerateArray())
-                        {
-                            int sequence = ReadInt(row, "sequence");
-                            if (sequence < first || sequence > last || !SameState(row, state)) continue;
-                            string? key = ReadString(row, "genericDrawKey");
-                            if (!IsKey(key)) continue;
-                            found = true;
-                            if (!keys.Contains(key!)) keys.Add(key!);
-                        }
-                        if (found) shots++;
-                    }
-                }
-                if (keys.Count == 0) continue;
-                bool blended = state.TryGetProperty("blendEnabled", out var b) && b.ValueKind == JsonValueKind.True;
-                string label = FormattableString.Invariant(
-                    $"{ReadString(state, "type")} · {ReadInt(state, "elementCount")} 索引 · {(blended ? "混合" : "不混合")} · 写入掩码 {ReadInt(state, "writeMask")}");
-                families.Add(new(label, shots, blended, keys.ToArray()));
+                string? key = ReadString(row, "genericDrawKey");
+                if (!IsKey(key) || emptyKeys.Contains(key!)) continue;
+                if (!seen.TryGetValue(key!, out var entry)) entry = (0, row.Clone(), new SortedSet<int>());
+                entry.Counts.Add(ReadInt(row, "elementCount"));
+                if (inShot.Add(key!)) entry.Shots++;
+                seen[key!] = entry;
             }
         }
-        finally
+        var keys = seen.Select(pair =>
         {
-            foreach (var report in reports.Values) report.Dispose();
-        }
-        Require(families.Count > 0,
-            "候选绘制没有通用录制标识。请确认已安装 0.5.0-dev 原生扩展，并在本次登录中重新验证。");
-        return new(comparisonPath, Hash(bytes), families.ToArray());
+            var row = pair.Value.First;
+            bool blended = ReadFlag(row, "blendEnabled");
+            int mask = ReadInt(row, "writeMask");
+            string counts = string.Join('/', pair.Value.Counts.Take(5)) + (pair.Value.Counts.Count > 5 ? "…" : "");
+            string label = FormattableString.Invariant(
+                $"{pair.Key[..8]} · {counts} 索引 · {(blended ? "混合" : "不混合")} · 掩码 {mask} · {pair.Value.Shots}/{changedShots.Length} 张变化样本");
+            return new KeyInfo(pair.Key, label, pair.Value.Shots, blended, mask, blended && mask == 15 && pair.Value.Shots >= 2);
+        }).OrderByDescending(k => k.Default).ThenByDescending(k => k.Blended).ThenByDescending(k => k.Shots)
+          .ThenBy(k => k.Key, StringComparer.Ordinal).Take(32).ToArray();
+        Require(keys.Length > 0,
+            "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0-dev 原生扩展，并在本次登录中重新验证。");
+        return new(comparisonPath, Hash(bytes), keys);
     }
 
-    private static bool SameState(JsonElement row, JsonElement state)
+    private static List<JsonElement> Rows(FanProbeSession session, int shot)
     {
-        foreach (string key in new[] { "elementCount", "srcBlend", "dstBlend", "blendOp", "writeMask" })
-            if (ReadInt(row, key) != ReadInt(state, key)) return false;
-        return ReadString(row, "type") == ReadString(state, "type") &&
-            ReadFlag(row, "blendEnabled") == ReadFlag(state, "blendEnabled");
+        string name = session.Stem + (shot == 1 ? "" : FormattableString.Invariant($"-shot-{shot}")) + ".json";
+        string path = Path.Combine(session.Directory, name);
+        if (shot <= 0 || !File.Exists(path)) return [];
+        using var report = JsonDocument.Parse(ReadFile(path, 32 * 1024 * 1024));
+        if (!MatchesSession(report.RootElement, session, shot) || !report.RootElement.TryGetProperty("events", out var events))
+            return [];
+        return events.EnumerateArray().Select(e => e.Clone()).ToList();
     }
 
     internal static async Task<Take> RecordAsync(FanProbeSession session, string[] keys, int frames,
