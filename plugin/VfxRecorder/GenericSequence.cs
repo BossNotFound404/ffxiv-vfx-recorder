@@ -17,9 +17,11 @@ internal static class GenericSequence
     internal const string Importer = "导入通用特效序列.jsx";
     private const int IndexLimit = 8 * 1024 * 1024;
 
-    // One session-scoped generic key seen in changed playing samples and in
-    // none of the empty samples. Default selection: blended full-RGB draws seen
-    // in at least two changed samples.
+    // One session-scoped generic key seen in playing samples and in none of the
+    // empty samples. 0.6.1: default selection is every blended full-RGB draw,
+    // including ones seen in a single sample (brief parts such as a splash);
+    // non-blended or partial-mask draws are usually the effect light relighting
+    // the scene and stay unchecked.
     internal sealed record KeyInfo(string Key, string Label, int Shots, bool Blended, int WriteMask, bool Default);
     internal sealed record Plan(string ComparisonPath, string ComparisonSha256, KeyInfo[] Keys)
     {
@@ -50,9 +52,10 @@ internal static class GenericSequence
         Require(hasEmpty && hasPlaying && empty.ValueKind == JsonValueKind.Array && playing.ValueKind == JsonValueKind.Array,
             "验证报告缺少空场或播放样本。");
         int[] emptyShots = empty.EnumerateArray().Select(s => ReadInt(s, "shotNumber")).ToArray();
-        int[] changedShots = playing.EnumerateArray().Where(s => ReadFlag(s, "visibleChange"))
-            .Select(s => ReadInt(s, "shotNumber")).ToArray();
-        Require(emptyShots.Length > 0 && changedShots.Length > 0, "验证报告没有可比较的空场或变化样本。");
+        // 0.6.1: every playing sample counts, not only those whose centre region
+        // visibly changed -- large effects can reach beyond the centre crop.
+        int[] changedShots = playing.EnumerateArray().Select(s => ReadInt(s, "shotNumber")).Where(n => n > 0).ToArray();
+        Require(emptyShots.Length > 0 && changedShots.Length > 0, "验证报告没有可比较的空场或播放样本。");
         var emptyKeys = new HashSet<string>();
         foreach (int shot in emptyShots)
             foreach (var row in Rows(session, shot)) if (ReadString(row, "genericDrawKey") is { } key) emptyKeys.Add(key);
@@ -77,8 +80,9 @@ internal static class GenericSequence
             int mask = ReadInt(row, "writeMask");
             string counts = string.Join('/', pair.Value.Counts.Take(5)) + (pair.Value.Counts.Count > 5 ? "…" : "");
             string label = FormattableString.Invariant(
-                $"{pair.Key[..8]} · {counts} 索引 · {(blended ? "混合" : "不混合")} · 掩码 {mask} · {pair.Value.Shots}/{changedShots.Length} 张变化样本");
-            return new KeyInfo(pair.Key, label, pair.Value.Shots, blended, mask, blended && mask == 15 && pair.Value.Shots >= 2);
+                $"{pair.Key[..8]} · {counts} 索引 · {(blended ? "混合" : "不混合")} · 掩码 {mask} · {pair.Value.Shots}/{changedShots.Length} 张播放样本" +
+                (pair.Value.Shots == 1 ? "（仅 1 张：可能是短暂部分，也可能是无关特效）" : ""));
+            return new KeyInfo(pair.Key, label, pair.Value.Shots, blended, mask, blended && mask == 15);
         }).OrderByDescending(k => k.Default).ThenByDescending(k => k.Blended).ThenByDescending(k => k.Shots)
           .ThenBy(k => k.Key, StringComparer.Ordinal).Take(32).ToArray();
         Require(keys.Length > 0,
@@ -140,7 +144,7 @@ internal static class GenericSequence
     // 0.6 export options. Half precision and cropping shrink the EXR layers;
     // AfterExport decides what happens to the raw frames once export succeeded.
     internal enum AfterExport { Keep, Pack, Delete }
-    internal sealed record ExportOptions(bool Half = true, bool Crop = true, bool Coverage = false, AfterExport Raw = AfterExport.Pack);
+    internal sealed record ExportOptions(bool Half = true, bool Crop = false, bool Coverage = false, AfterExport Raw = AfterExport.Pack);
     internal sealed record ExportResult(string Folder, long ImageBytes, double Seconds, string RawNote);
     internal sealed record Progress(string Phase, int Done, int Total);
 
@@ -169,7 +173,7 @@ internal static class GenericSequence
         yield return "--out"; yield return output;
         yield return "--paced-operations";
         yield return "--exr-precision"; yield return options.Half ? "half" : "full";
-        if (!options.Crop) yield return "--no-crop";
+        yield return options.Crop ? "--crop" : "--no-crop";
         if (options.Coverage) yield return "--coverage";
         yield return "--after-export";
         yield return options.Raw switch { AfterExport.Pack => "pack", AfterExport.Delete => "delete", _ => "keep" };

@@ -410,7 +410,7 @@ def cycle_bounds(frames, *, first_only=False):
 
 
 def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
-           precision="half", crop=True, coverage=False, progress=None):
+           precision="half", crop=False, coverage=False, progress=None):
     if precision not in ("half", "full"):
         raise ValueError("EXR precision must be half or full.")
     started = time.perf_counter()

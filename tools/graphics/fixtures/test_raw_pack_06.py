@@ -42,7 +42,7 @@ class Release06Tests(unittest.TestCase):
 
     def test_default_layers_are_half_cropped_and_match_native_values(self):
         output = self.root / "export06"
-        report = export(self.index, output, 10)
+        report = export(self.index, output, 10, crop=True)  # crop is opt-in since 0.6.1
         self.assertEqual((report["exrPrecision"], report["exrCrop"], report["coverageWritten"]), ("half", True, False))
         self.assertFalse((output / "coverage").exists())
         self.assertIn("exportSeconds", report["performance"])
@@ -61,6 +61,7 @@ class Release06Tests(unittest.TestCase):
     def test_old_and_new_export_from_the_same_raw_recording_agree(self):
         old = export(self.index, self.root / "old", 10, precision="full", crop=False, coverage=True)
         new = export(self.index, self.root / "new", 10)
+        self.assertFalse(new["exrCrop"])  # 0.6.1 default: full-frame layers for AE
         self.assertEqual(old["sourceFrames"], new["sourceFrames"])
         for i in range(1, 5):
             for folder, prefix, identity, tolerance in (("01-multiply", "multiply", 1.0, 2.0 ** -11),

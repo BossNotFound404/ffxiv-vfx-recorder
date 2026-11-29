@@ -35,8 +35,11 @@ public sealed partial class Plugin
     private float genericSeconds = GenericSequence.DefaultFrames / 60f;
     private int genericStart, genericCancel;
 
+    // 0.6.1: cropped EXR data windows import into AE with opaque black outside
+    // the window (a black mask on the Multiply layer), so the panel always
+    // writes full-frame layers. --no-crop stays the CLI default path as well.
     private GenericSequence.ExportOptions GenericExportOptions() => new(
-        shortcutSettings.ExrHalf, shortcutSettings.ExrCrop, shortcutSettings.ExportCoverage,
+        shortcutSettings.ExrHalf, false, shortcutSettings.ExportCoverage,
         (GenericSequence.AfterExport)Math.Clamp(shortcutSettings.RawAfterExport, 0, 2));
 
     private static void StepTitle(int step, string title)
@@ -105,8 +108,8 @@ public sealed partial class Plugin
         }
         var candidates = plan.Plan.Keys;
         StepTitle(3, $"选择要录的绘制（已选 {genericChecked.Count} / 候选 {candidates.Length}）");
-        WrappedPresetText("默认勾选在至少两张变化样本中出现的完整混合绘制，通常不用改。" +
-            "不混合或只写部分颜色通道的多半是特效灯光重新照亮的场景，勾上会把原地面带进图层。最多 16 个。");
+        WrappedPresetText("默认勾选所有完整混合的绘制，包括只在 1 张样本里出现的短暂部分。在实际场景中测试时，若其中混入了别的特效（例如他人技能），请取消勾选。" +
+            "不混合或只写部分颜色通道的多半是特效灯光重新照亮的场景，默认不勾，勾上会把原地面带进图层。最多 16 个。");
         if (ImGui.TreeNode($"查看或修改候选（已选 {genericChecked.Count}）###genericKeys"))
         {
             foreach (var key in candidates)
@@ -152,9 +155,8 @@ public sealed partial class Plugin
     {
         if (!ImGui.TreeNode("导出设置###genericExport")) return;
         bool changed = false;
-        bool half = shortcutSettings.ExrHalf, crop = shortcutSettings.ExrCrop, coverage = shortcutSettings.ExportCoverage;
+        bool half = shortcutSettings.ExrHalf, coverage = shortcutSettings.ExportCoverage;
         changed |= ImGui.Checkbox("半精度 EXR（体积约为 32 位的 1/3，相乘层误差约 1/4000）", ref half);
-        changed |= ImGui.Checkbox("只保存特效所在区域（画布仍为全尺寸）", ref crop);
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
         int raw = Math.Clamp(shortcutSettings.RawAfterExport, 0, 2);
         ImGui.TextUnformatted("导出成功后，原始数据：");
@@ -164,7 +166,6 @@ public sealed partial class Plugin
         if (changed)
         {
             shortcutSettings.ExrHalf = half;
-            shortcutSettings.ExrCrop = crop;
             shortcutSettings.ExportCoverage = coverage;
             shortcutSettings.RawAfterExport = raw;
             pi.SavePluginConfig(shortcutSettings);
@@ -186,15 +187,16 @@ public sealed partial class Plugin
     private long memoryCheckedTicks;
     private string? memoryWarning;
 
-    // The native writer keeps max(2 GiB, 1/8 of RAM) plus its GPU staging in
-    // reserve and refuses to start below that. Warn before recording instead.
+    // The native writer keeps max(2 GiB, 1/8 of RAM) plus its GPU staging
+    // (well under 1 GiB at 2560x1440) in reserve and refuses to start below
+    // that. Warn before recording instead.
     private string? MemoryWarning()
     {
         if (Environment.TickCount64 - memoryCheckedTicks < 1000) return memoryWarning;
         memoryCheckedTicks = Environment.TickCount64;
         var status = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
         if (!GlobalMemoryStatusEx(ref status)) return memoryWarning = null;
-        ulong reserve = Math.Max(2UL << 30, status.TotalPhys / 8) + (3UL << 30);
+        ulong reserve = Math.Max(2UL << 30, status.TotalPhys / 8) + (1UL << 30);
         return memoryWarning = status.AvailPhys >= reserve ? null : FormattableString.Invariant(
             $"可用内存只有 {status.AvailPhys / (double)(1UL << 30):0.0} GB，录制可能无法开始。请先关闭 After Effects 等占用大量内存的程序（建议至少 {reserve / (double)(1UL << 30):0} GB 可用）。");
     }

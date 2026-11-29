@@ -15,7 +15,7 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public int FunctionKey { get; set; } = 9;
     // 0.6 export and verification settings.
     public bool ExrHalf { get; set; } = true;
-    public bool ExrCrop { get; set; } = true;
+    public bool ExrCrop { get; set; } // 0.6.1: unused by the panel (AE shows black outside a data window)
     public bool ExportCoverage { get; set; }
     public int RawAfterExport { get; set; } = 1; // 0 keep, 1 lossless archive, 2 delete
     public bool PixelChecks { get; set; }

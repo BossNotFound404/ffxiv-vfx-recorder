@@ -80,7 +80,7 @@ class ProgressFile:
 
 
 def export_paced(index, output, first=None, last=None, approved_review=None,
-                 precision="half", crop=True, coverage=False, progress=None, raw_action=None):
+                 precision="half", crop=False, coverage=False, progress=None, raw_action=None):
     from pack_fan_operations import export as export_operations
     from operation_review import verify_review
 
@@ -145,7 +145,10 @@ def main():
                         help="only archive, restore or delete the raw frames of --index")
     action.add_argument("--compact-folder", type=Path, help="archive the raw frames of every finished recording here")
     cli.add_argument("--exr-precision", choices=("half", "full"), default="half")
-    cli.add_argument("--no-crop", action="store_true", help="store full-frame EXR layers like 0.5.2")
+    crop = cli.add_mutually_exclusive_group()
+    crop.add_argument("--crop", action="store_true",
+                      help="store only the effect bounding box as the EXR dataWindow (AE shows black outside it)")
+    crop.add_argument("--no-crop", action="store_true", help="full-frame EXR layers (default since 0.6.1)")
     cli.add_argument("--coverage", action="store_true", help="also write the coverage PNG preview")
     cli.add_argument("--after-export", choices=("keep", "pack", "delete"), default="keep",
                      help="what to do with the raw frames after a successful export")
@@ -185,7 +188,7 @@ def main():
             return
         if args.paced_operations:
             result = export_paced(args.index, args.out, args.first, args.last, args.approved_review,
-                                  precision=args.exr_precision, crop=not args.no_crop, coverage=args.coverage,
+                                  precision=args.exr_precision, crop=args.crop, coverage=args.coverage,
                                   progress=progress, raw_action=None if args.after_export == "keep" else args.after_export)
         else:
             result = export(args.index, args.out, args.replay_exe or program.with_name("replay_draw_packet.exe"),

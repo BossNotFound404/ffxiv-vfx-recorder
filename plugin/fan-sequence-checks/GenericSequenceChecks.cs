@@ -48,10 +48,12 @@ internal static class GenericSequenceChecks
         var listed = plan.Keys.Select(k => k.Key).ToHashSet();
         Require(!listed.Contains(ambient), "空场出现过的标识不应成为候选。");
         Require(listed.SetEquals([crack, smoke, relight, scenery, once]), "播放变化帧里空场没有的标识都应列出。");
-        Require(plan.Defaults().ToHashSet().SetEquals([crack, smoke]), "默认只勾选至少两张变化样本中的完整混合绘制。");
+        Require(plan.Defaults().ToHashSet().SetEquals([crack, smoke, once]), "默认勾选所有完整混合绘制（含只出现一次的短暂部分）。");
         var smokeInfo = plan.Keys.Single(k => k.Key == smoke);
         Require(smokeInfo.Shots == 3 && smokeInfo.Label.Contains("12/30/72"), "逐帧变化的粒子数应归到同一标识。");
-        Require(plan.Keys.Take(2).All(k => k.Default), "默认勾选的标识应排在前面。");
+        Require(plan.Keys.Single(k => k.Key == crack).Shots == 3, "中心画面无明显变化的播放样本也应计入（大范围特效可能超出中心区域）。");
+        Require(plan.Keys.Single(k => k.Key == once).Label.Contains("仅 1 张"), "只出现一次的候选应有提示。");
+        Require(plan.Keys.Take(3).All(k => k.Default), "默认勾选的标识应排在前面。");
 
         Comparison("draws-1-1");
         Expect(() => GenericSequence.Collect(comparison, session), "另一次游戏启动");
@@ -80,7 +82,7 @@ internal static class GenericSequenceChecks
         string[] Args(GenericSequence.ExportOptions o) => GenericSequence.ExportArguments(take, "OUT", o).ToArray();
         var defaults = Args(new());
         Require(defaults.SequenceEqual(["--index", index, "--out", "OUT", "--paced-operations", "--exr-precision", "half",
-            "--after-export", "pack", "--progress", index + ".progress.json"]), "0.6 默认导出参数错误。");
+            "--no-crop", "--after-export", "pack", "--progress", index + ".progress.json"]), "0.6 默认导出参数错误。");
         var legacy = Args(new(false, false, true, GenericSequence.AfterExport.Keep));
         Require(legacy.Contains("full") && legacy.Contains("--no-crop") && legacy.Contains("--coverage") && legacy.Contains("keep"),
             "0.5.2 兼容导出参数错误。");

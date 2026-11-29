@@ -12,7 +12,7 @@ namespace VfxRecorder;
 
 public sealed partial class Plugin
 {
-    private const int EmptySamples = 3, PlayingSamples = 8;
+    private const int EmptySamples = 3, PlayingSamples = 16; // 0.6.1: 8 -> 16 to catch brief parts
     private readonly IGameGui verificationGameGui;
     private readonly IObjectTable verificationObjects;
     private enum VerifyPhase { Empty, AwaitPlayback, Playing, Pixel, Conditional, Stencil, SamePresent, CheckScene, Analyze }
