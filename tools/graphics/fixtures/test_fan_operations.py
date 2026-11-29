@@ -147,7 +147,7 @@ class FanOperationTests(unittest.TestCase):
                                             np.asarray(sheet.crop((192, 0, 384, 108)))))
         self.assertEqual(plan["scrubSheets"], review(self.index, preview, inspect_index, fan=True)["scrubSheets"])
         output = self.root / "single"
-        result = export_paced(self.index, output, 2, 2, preview)
+        result = export_paced(self.index, output, 2, 2, preview, precision="full", crop=False, coverage=True)
         self.assertEqual(result["sourceRangeInclusive"], [2, 2])
         self.assertFalse(result["wholeCycle"])
         self.assertEqual(result["sourceFrames"][0]["qpc"], 15000)
@@ -429,7 +429,8 @@ class FanOperationTests(unittest.TestCase):
 
     def test_offline_timelines_and_native_fp16_to_exr_roundtrip(self):
         output = self.root / "export"
-        report = export(self.index, output, 10)
+        # 0.5.2-compatible layers: float32, full frame, coverage PNG.
+        report = export(self.index, output, 10, precision="full", crop=False, coverage=True)
         self.assertEqual(report["timelineSourceIndices"], [0, 2, 2, 2, 3])
         self.assertEqual([frame["qpc"] for frame in report["sourceFrames"]], [1000, 1025, 1026, 1340])
         self.assertEqual(json.loads((output / "sequence.json").read_text(encoding="utf-8")), report)

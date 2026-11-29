@@ -90,6 +90,9 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void Show() => open = true;
 
+    private static readonly string DisplayVersion =
+        typeof(Plugin).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "";
+
     private bool IsBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null;
 
     private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene;
@@ -110,20 +113,35 @@ public sealed partial class Plugin : IDalamudPlugin
         savedDialogs.Draw();
         if (!open) return;
         ImGui.SetNextWindowSize(new System.Numerics.Vector2(560, 520), ImGuiCond.FirstUseEver);
-        bool visible = ImGui.Begin("VFX Recorder / 特效录制", ref open);
+        bool visible = ImGui.Begin($"VFX Recorder {DisplayVersion} / 特效录制###VfxRecorderMain", ref open);
         if (visible)
         {
+            ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.8f, 1f, 1f), "步骤 1 · 选择特效");
             ImGui.BeginDisabled(IsBusy());
             DrawPresetPicker();
             ImGui.EndDisabled();
             if (pickedPreset is { CaptureKind: PresetCaptureKind.Unverified } candidate) DrawPresetVerification(candidate);
-            if (SelectedPresetCanRecord && job == null) DrawCaptureControls();
-            DrawResult();
+            // 0.6: the blue-fan / tower specific recorders predate generic recording.
+            bool legacy = SelectedPresetCanRecord || job != null || result != null;
+            if (legacy)
+            {
+                ImGui.Separator();
+                if (job != null) ImGui.SetNextItemOpen(true);
+                if (ImGui.TreeNode("专用录制（蓝扇 / 分摊塔，旧流程）###legacyCapture"))
+                {
+                    if (SelectedPresetCanRecord && job == null) DrawCaptureControls();
+                    DrawResult();
+                    ImGui.TreePop();
+                }
+            }
             ImGui.BeginDisabled(VerificationBusy || drawReviewTask != null);
             DrawReview();
             ImGui.EndDisabled();
+            ImGui.Separator();
             if (ImGui.TreeNode("更多操作"))
             {
+                DrawCompactRecordings();
+                ImGui.Separator();
                 if (!IsBusy()) DrawSavedRecording();
                 DrawSavedDrawReview();
                 if (job == null && result is { } last)

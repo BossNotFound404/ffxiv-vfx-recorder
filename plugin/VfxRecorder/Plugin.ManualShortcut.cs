@@ -13,6 +13,12 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public int Version { get; set; } = 1;
     public bool Enabled { get; set; }
     public int FunctionKey { get; set; } = 9;
+    // 0.6 export and verification settings.
+    public bool ExrHalf { get; set; } = true;
+    public bool ExrCrop { get; set; } = true;
+    public bool ExportCoverage { get; set; }
+    public int RawAfterExport { get; set; } = 1; // 0 keep, 1 lossless archive, 2 delete
+    public bool PixelChecks { get; set; }
 }
 
 public sealed partial class Plugin

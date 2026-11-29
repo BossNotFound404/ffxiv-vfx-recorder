@@ -75,6 +75,30 @@ internal static class GenericSequenceChecks
         Expect(() => GenericSequence.ReadCompleted(request, [smoke, crack], 4), "标识");
         File.WriteAllText(index, Index("generic_unsupported_min_max_blend", crack).ToJsonString());
         Expect(() => GenericSequence.ReadCompleted(request, [crack], 4), "generic_unsupported_min_max_blend");
+
+        // 0.6 export options are passed to FanExport verbatim.
+        string[] Args(GenericSequence.ExportOptions o) => GenericSequence.ExportArguments(take, "OUT", o).ToArray();
+        var defaults = Args(new());
+        Require(defaults.SequenceEqual(["--index", index, "--out", "OUT", "--paced-operations", "--exr-precision", "half",
+            "--after-export", "pack", "--progress", index + ".progress.json"]), "0.6 默认导出参数错误。");
+        var legacy = Args(new(false, false, true, GenericSequence.AfterExport.Keep));
+        Require(legacy.Contains("full") && legacy.Contains("--no-crop") && legacy.Contains("--coverage") && legacy.Contains("keep"),
+            "0.5.2 兼容导出参数错误。");
+        Require(Args(new(Raw: GenericSequence.AfterExport.Delete)).Contains("delete"), "删除原始数据参数错误。");
+
+        // Progress file and the raw-data note shown after export.
+        string progress = Path.Combine(folder, "p.json");
+        File.WriteAllText(progress, "{\"phase\":\"compress\",\"done\":3,\"total\":8}");
+        Require(GenericSequence.ReadProgress(progress) == new GenericSequence.Progress("compress", 3, 8), "进度文件解析错误。");
+        File.WriteAllText(progress, "{\"phase\":");
+        Require(GenericSequence.ReadProgress(progress) == null && GenericSequence.ReadProgress(progress + ".none") == null,
+            "损坏或缺失的进度文件应被忽略。");
+        string Note(string json) { using var d = System.Text.Json.JsonDocument.Parse(json); return GenericSequence.RawNote(d.RootElement); }
+        Require(Note("{}").Contains("未压缩"), "无压缩记录时的说明错误。");
+        Require(Note("{\"rawArchive\":{\"rawBytes\":4294967296,\"archiveBytes\":1288490188}}").Contains("4.00 GB → 1.20 GB"),
+            "压缩结果说明错误。");
+        Require(Note("{\"rawArchive\":{\"error\":\"disk\"}}").Contains("原文件保持不变"), "压缩失败说明错误。");
+        Require(Note("{\"rawArchive\":{\"deleted\":true,\"freedBytes\":1048576}}").Contains("无法再重新导出"), "删除说明错误。");
     }
 
     private static void Expect(Action action, string fragment)

@@ -15,6 +15,7 @@ from pack_fan_operations import (EDGE, HEADER, PRESENT_MAX, QPC_MAX, TILE, captu
                                  inspect_paced_schedule, integer, preview_metadata, require_visible_target,
                                  verify_frame_size)
 from pack_rt0_exr import write_rgb
+import raw_pack
 
 
 ASSET = "vfx/omen/eff/m0119_trap_01t.avfx"
@@ -92,8 +93,7 @@ def inspect_index(path):
         integer(frame, "bytes", byte_count, byte_count)
         frame_path = path.parent / frame["file"]
         verify_frame_size(frame_path, frame)
-        with frame_path.open("rb") as payload:
-            header = payload.read(HEADER.size)
+        header = raw_pack.frame_bytes(frame_path)[:HEADER.size]
         expected_header = (b"FANOP002", w, h, EDGE, tile_count, i, frame["present"])
         if len(header) != HEADER.size or HEADER.unpack(header) != expected_header:
             raise ValueError(f"Frame header disagrees with tower source frame {i}.")

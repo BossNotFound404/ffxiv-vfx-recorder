@@ -45,6 +45,7 @@ public sealed partial class Plugin
         internal volatile string StopReason = "";
         internal volatile PresetBurst.Plan? BurstPlan;
         internal bool CameraMovedAfterSampling;
+        internal bool PixelChecks; // 0.6: single-draw sampling is an advanced diagnostic, off by default
     }
 
     // Only the framework update changes the active run or publishes a cache lookup. UI actions
@@ -57,15 +58,14 @@ public sealed partial class Plugin
     private string? verificationStartPath;
     private int verificationRefresh;
     private bool VerificationBusy => verificationRun != null || Volatile.Read(ref verificationStartPath) != null ||
-        burstTrial != null || Volatile.Read(ref burstRequested) != null || genericTrial != null;
+        burstTrial != null || Volatile.Read(ref burstRequested) != null || genericTrial != null || compactTask != null;
     private bool VerificationUsingScene => verificationRun is { Phase: not VerifyPhase.Analyze } ||
         Volatile.Read(ref verificationStartPath) != null || burstTrial is { Exporting: false } || Volatile.Read(ref burstRequested) != null ||
         genericTrial is { Exporting: false };
 
     private void DrawPresetVerification(EffectPreset selected)
     {
-        ImGui.Separator();
-        ImGui.TextUnformatted("游戏内验证");
+        StepTitle(2, "游戏内验证");
         if (DrawBurstTrial()) return;
         if (DrawGenericTrial()) return;
         if (verificationRun is { } run)
@@ -76,13 +76,16 @@ public sealed partial class Plugin
                 VerifyPhase.Empty => $"正在采空场 {run.Samples}/{EmptySamples}。保持机位，先不要播放特效。",
                 VerifyPhase.AwaitPlayback => "空场已采好。请在 VFXEditor 循环播放当前预设，或准备连续触发。画面中央出现目标后点下方按钮，期间只播放这一项。最多等 2 分钟。",
                 VerifyPhase.Playing => $"正在采播放画面 {run.Samples}/{PlayingSamples}。保持机位，让目标持续可见；短特效请重复触发。",
-                VerifyPhase.Pixel => $"正在核对候选绘制的实际像素。请保持播放和机位。已开始 {run.Samples} 次单笔取样。",
+                VerifyPhase.Pixel => run.PixelChecks ? $"正在核对候选绘制的实际像素。请保持播放和机位。已开始 {run.Samples} 次单笔取样。"
+                    : "正在比较空场与播放样本……",
                 VerifyPhase.Conditional => "正在尝试冻结一笔绘制的当帧输入。请继续播放并保持机位。",
                 VerifyPhase.Stencil => "正在采一笔写模板绘制的前后颜色和深度模板。请继续播放并保持机位。",
                 VerifyPhase.SamePresent => "正在同一帧内取样已改变 RGB 的绘制组。请继续播放并保持机位。",
                 VerifyPhase.CheckScene => "正在核对两组采样的机位。",
-                _ => "采样完成，正在本机整理。准备继续试录四帧时，请保持机位；只查看本次结果可以移动镜头。",
+                _ => "采样完成，正在本机整理。",
             });
+            int total = phase == VerifyPhase.Empty ? EmptySamples : phase == VerifyPhase.Playing ? PlayingSamples : 0;
+            if (total > 0) ImGui.ProgressBar(Math.Clamp(run.Samples / (float)total, 0, 1), new System.Numerics.Vector2(-1, 0), $"{run.Samples}/{total}");
             if (run.StopReason.Length == 0 && phase == VerifyPhase.AwaitPlayback &&
                 ImGui.Button("特效正在播放，采播放样本")) run.StartPlaying.TrySetResult();
             if (run.StopReason.Length == 0 && phase != VerifyPhase.Analyze && ImGui.Button("取消本次验证"))
@@ -90,13 +93,38 @@ public sealed partial class Plugin
             return;
         }
 
-        WrappedPresetText("固定机位，将目标放在画面中央 512 × 512 区域，把录制器、VFXEditor 面板和鼠标移到边缘。先清空目标，再采空场。");
+        WrappedPresetText("固定机位，把目标放在画面中央，把录制器、VFXEditor 面板和鼠标移到边缘。先清空目标，点下方按钮采空场；然后按提示播放特效。");
         var current = verificationTarget;
         bool ready = current != null && current.Path == selected.Path;
+        if (ready && current!.CacheNotice.Length > 0) WrappedPresetText(current.CacheNotice);
+        if (verificationLookupPath == selected.Path && verificationNotice.Length > 0) WrappedPresetText(verificationNotice);
+        ImGui.BeginDisabled(!ready || !CanBegin());
+        if (ImGui.Button(ready && current!.Last != null ? "重新验证（采 3 份空场）" : "开始验证（采 3 份空场）"))
+            Interlocked.CompareExchange(ref verificationStartPath, selected.Path, null);
+        ImGui.EndDisabled();
         if (ready && current!.Last is { } last)
         {
+            WrappedPresetText($"上次验证 · {last.Completed.ToLocalTime():yyyy-MM-dd HH:mm}。绘制标识只在本次游戏启动内有效，重启游戏后需重新验证。");
+            DrawGenericOffer(current, last);
+        }
+        DrawVerificationAdvanced(selected, ready ? current : null);
+    }
+
+    // 0.6: diagnostics kept from 0.4/0.5 development, folded away by default.
+    private void DrawVerificationAdvanced(EffectPreset selected, VerifyTarget? current)
+    {
+        ImGui.Separator();
+        if (!ImGui.TreeNode("高级 / 诊断###verifyAdvanced")) return;
+        bool pixel = shortcutSettings.PixelChecks;
+        if (ImGui.Checkbox("验证时做单笔像素检查、冻结与模板诊断（较慢，旧诊断）", ref pixel))
+        {
+            shortcutSettings.PixelChecks = pixel;
+            pi.SavePluginConfig(shortcutSettings);
+        }
+        if (current?.Last is { } last)
+        {
             string method = last.Algorithm == PresetDrawComparison.LegacySchema ? " · 旧版绘制状态报告" : "";
-            WrappedPresetText($"上次验证 · {last.Completed.ToLocalTime():yyyy-MM-dd HH:mm} · 游戏 {last.GameBuild}{method}");
+            WrappedPresetText($"上次验证 · 游戏 {last.GameBuild}{method}");
             WrappedPresetText(last.Summary);
             string report = current.Report(last.RunId);
             if (ImGui.SmallButton("打开验证报告目录")) OpenDirectory(Path.GetDirectoryName(report)!);
@@ -107,17 +135,10 @@ public sealed partial class Plugin
             if (last.StencilReport is { } stencil && ImGui.SmallButton("复制模板诊断原报告路径"))
                 ImGui.SetClipboardText(stencil);
             DrawBurstOffer(current, last);
-            DrawGenericOffer(current, last);
         }
-        if (ready && current!.CacheNotice.Length > 0) WrappedPresetText(current.CacheNotice);
-        if (verificationLookupPath == selected.Path && verificationNotice.Length > 0) WrappedPresetText(verificationNotice);
-        ImGui.BeginDisabled(!ready || !CanBegin());
-        if (ImGui.Button(ready && current!.Last != null ? "重新验证，采 3 份空场" : "采 3 份空场"))
-            Interlocked.CompareExchange(ref verificationStartPath, selected.Path, null);
-        ImGui.EndDisabled();
         if (!IsBusy() && ImGui.SmallButton("重查本机特效与采集目录"))
             Interlocked.Exchange(ref verificationRefresh, 1);
-        WrappedPresetText("插件最多取样 8 次，依次检查不同的候选绘制组。扩展支持且有多组实际改变 RGB 时，会再取一帧核对叠放顺序。原底可完整复合时会保存单笔 EXR。支持冻结回放的组合会另做换底对照。");
+        ImGui.TreePop();
     }
 
     private int verificationCancel;
@@ -194,7 +215,7 @@ public sealed partial class Plugin
         try
         {
             if (!CanBegin()) throw new InvalidOperationException("请登录角色，等当前操作和切场完成，再采空场。");
-            var run = new VerifyRun(target, ReadVerifyScene(), lifetime.Token);
+            var run = new VerifyRun(target, ReadVerifyScene(), lifetime.Token) { PixelChecks = shortcutSettings.PixelChecks };
             burstOffer = null;
             verificationNotice = "";
             var assembly = pi.AssemblyLocation;
@@ -315,18 +336,21 @@ public sealed partial class Plugin
             run.Phase = VerifyPhase.CheckScene;
             await run.SceneChecked.Task.WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
         }
-        string witness;
-        try
+        string witness = "";
+        if (run.PixelChecks)
         {
-            witness = await PresetPixelWitness.TryReviewAsync(target.Session, report, assembly, n => run.Samples = n, token, FinishSampling,
-                () => run.Phase = VerifyPhase.SamePresent, plan => run.BurstPlan = plan, () => run.Phase = VerifyPhase.Conditional,
-                () => run.Phase = VerifyPhase.Stencil)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException
-            or TimeoutException or JsonException or KeyNotFoundException or InvalidDataException or System.ComponentModel.Win32Exception)
-        {
-            witness = $"单笔检查未完成。{ex.Message}";
+            try
+            {
+                witness = await PresetPixelWitness.TryReviewAsync(target.Session, report, assembly, n => run.Samples = n, token, FinishSampling,
+                    () => run.Phase = VerifyPhase.SamePresent, plan => run.BurstPlan = plan, () => run.Phase = VerifyPhase.Conditional,
+                    () => run.Phase = VerifyPhase.Stencil)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException
+                or TimeoutException or JsonException or KeyNotFoundException or InvalidDataException or System.ComponentModel.Win32Exception)
+            {
+                witness = $"单笔检查未完成。{ex.Message}";
+            }
         }
         await FinishSampling().ConfigureAwait(false);
         if (witness.Length > 0) summary = witness + " " + summary;

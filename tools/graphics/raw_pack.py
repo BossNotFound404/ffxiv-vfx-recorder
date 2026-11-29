@@ -1,0 +1,386 @@
+"""Lossless archive for the per-frame native payloads of one recording (0.6).
+
+A recording index ``X.json`` names frame files ``X.json.frame-N.fanop``. After a
+successful export they can be folded into ``X.json.fanpack``:
+
+    b"FANPACK1" | compressed frames ... | table JSON | u64 table offset | u64 table length | b"FANPKEND"
+
+Each frame is byte-shuffled (low bytes, then high bytes of the half floats) and
+deflated. The table records the original size and SHA-256 of every frame, so a
+frame read back from the archive is byte-identical or rejected.
+
+Crash safety: the archive is written to ``.fanpack.partial`` and every frame is
+read back and checked against the original bytes before the partial file is
+renamed. Originals are deleted only after that rename. Any interruption before
+the rename leaves the originals untouched (the stale partial is discarded next
+time); any interruption after it leaves a verified archive, and the next run
+simply finishes deleting. Readers prefer an original file when it exists and
+otherwise read the archive, so every intermediate state stays exportable.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import time
+import zlib
+
+MAGIC, END = b"FANPACK1", b"FANPKEND"
+TAIL = struct.Struct("<QQ8s")
+SCHEMA = "fanop-raw-pack-v1"
+CODEC = "shuffle2-deflate1"
+DELETED_SCHEMA = "fanop-raw-deleted-v1"
+RECORDING_SCHEMAS = ("generic-native-operation-sequence-v1", "fan-native-operation-sequence-v2",
+                     "tower-native-operation-sequence-v1")
+FRAME = re.compile(r"(?P<index>.+\.json)\.frame-(?P<n>\d+)\.fanop")
+HEADER_BYTES = 32
+
+
+class RawDataDeleted(ValueError):
+    pass
+
+
+def pack_path(index):
+    return index.with_name(index.name + ".fanpack")
+
+
+def deleted_marker(index):
+    return index.with_name(index.name + ".raw-deleted.json")
+
+
+def _shuffle(data):
+    body = data[HEADER_BYTES:]
+    return data[:HEADER_BYTES] + body[0::2] + body[1::2]
+
+
+def _unshuffle(data, size):
+    body = memoryview(data)[HEADER_BYTES:]
+    n = size - HEADER_BYTES
+    if len(body) != n:
+        raise ValueError("Archived frame has the wrong length.")
+    out = bytearray(size)
+    out[:HEADER_BYTES] = data[:HEADER_BYTES]
+    half = (n + 1) // 2
+    out[HEADER_BYTES::2] = body[:half]
+    out[HEADER_BYTES + 1::2] = body[half:]
+    return bytes(out)
+
+
+def _encode(data):
+    return zlib.compress(_shuffle(data), 1)
+
+
+def _decode(blob, size):
+    return _unshuffle(zlib.decompress(blob), size)
+
+
+def _read_table(path):
+    with path.open("rb") as f:
+        if f.read(len(MAGIC)) != MAGIC:
+            raise ValueError(f"Not a raw frame archive: {path.name}")
+        f.seek(-TAIL.size, os.SEEK_END)
+        offset, length, end = TAIL.unpack(f.read(TAIL.size))
+        if end != END:
+            raise ValueError(f"Raw frame archive is incomplete: {path.name}")
+        f.seek(offset)
+        table = json.loads(f.read(length))
+    if table.get("schema") != SCHEMA or table.get("codec") != CODEC:
+        raise ValueError(f"Unsupported raw frame archive: {path.name}")
+    return table
+
+
+@lru_cache(maxsize=8)
+def _cached_table(path, mtime_ns, size):
+    table = _read_table(Path(path))
+    return {entry["file"]: entry for entry in table["frames"]}, table
+
+
+def _archive_entry(frame_path):
+    match = FRAME.fullmatch(frame_path.name)
+    if not match:
+        return None, None
+    archive = frame_path.with_name(match["index"] + ".fanpack")
+    try:
+        stat = archive.stat()
+    except FileNotFoundError:
+        return None, None
+    entries, _ = _cached_table(str(archive), stat.st_mtime_ns, stat.st_size)
+    return archive, entries.get(frame_path.name)
+
+
+def _missing(frame_path):
+    match = FRAME.fullmatch(frame_path.name)
+    if match and deleted_marker(frame_path.with_name(match["index"])).exists():
+        raise RawDataDeleted("这次录制的原始数据已在导出后删除，无法重新导出。")
+    raise ValueError(f"Missing or mismatched frame payload: {frame_path.name}")
+
+
+def frame_size(frame_path):
+    """Size of the original frame payload, from the file or the archive."""
+    try:
+        return frame_path.stat().st_size
+    except FileNotFoundError:
+        pass
+    _, entry = _archive_entry(frame_path)
+    if entry is None:
+        _missing(frame_path)
+    return entry["bytes"]
+
+
+def frame_bytes(frame_path):
+    """Original payload bytes of a frame, verified when read from the archive."""
+    try:
+        return frame_path.read_bytes()
+    except FileNotFoundError:
+        pass
+    archive, entry = _archive_entry(frame_path)
+    if entry is None:
+        _missing(frame_path)
+    with archive.open("rb") as f:
+        f.seek(entry["offset"])
+        blob = f.read(entry["length"])
+    data = _decode(blob, entry["bytes"])
+    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        raise ValueError(f"Archived frame failed its checksum: {frame_path.name}")
+    return data
+
+
+def _frames(index):
+    """Frame names and sizes the index promises, without schema-specific checks."""
+    raw = index.read_bytes()
+    record = json.loads(raw)
+    if record.get("schema") not in RECORDING_SCHEMAS or not isinstance(record.get("frames"), list):
+        raise ValueError(f"Not a native operation recording: {index.name}")
+    names = []
+    for i, frame in enumerate(record["frames"]):
+        name = f"{index.name}.frame-{i}.fanop"
+        if frame.get("file") != name or type(frame.get("bytes")) is not int or frame["bytes"] < HEADER_BYTES:
+            raise ValueError(f"Unexpected frame entry {i} in {index.name}")
+        names.append((name, frame["bytes"]))
+    return names, hashlib.sha256(raw).hexdigest()
+
+
+def _progress(callback, phase, done, total):
+    if callback:
+        callback(phase, done, total)
+
+
+def _verify_archive(index, archive, names, index_sha, callback=None, phase="verify"):
+    table = _read_table(archive)
+    entries = {e["file"]: e for e in table["frames"]}
+    if table.get("index") != index.name or table.get("indexSha256") != index_sha or len(entries) != len(names):
+        raise ValueError(f"The archive does not belong to this recording index: {archive.name}")
+    with archive.open("rb") as f:
+        for done, (name, size) in enumerate(names, 1):
+            entry = entries.get(name)
+            if entry is None or entry["bytes"] != size:
+                raise ValueError(f"The archive is missing frame {name}")
+            f.seek(entry["offset"])
+            data = _decode(f.read(entry["length"]), size)
+            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise ValueError(f"Archived frame failed its checksum: {name}")
+            original = index.parent / name
+            if original.exists() and hashlib.sha256(original.read_bytes()).hexdigest() != entry["sha256"]:
+                raise ValueError(f"Archived frame differs from the original file: {name}")
+            _progress(callback, phase, done, len(names))
+    return entries
+
+
+def _remove_originals(index, names):
+    removed = 0
+    for name, _ in names:
+        try:
+            (index.parent / name).unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def pack(index, callback=None, workers=None, interrupt_after=None):
+    """Fold the frames of ``index`` into a verified archive, then delete them.
+
+    Returns a summary dict. Idempotent: an existing verified archive is reused.
+    ``interrupt_after`` is a test hook that raises after that many frames.
+    """
+    index = Path(index).resolve(strict=True)
+    names, index_sha = _frames(index)
+    archive, partial = pack_path(index), pack_path(index).with_name(pack_path(index).name + ".partial")
+    started = time.perf_counter()
+    if partial.exists():
+        partial.unlink()
+    raw_bytes = 0
+    if archive.exists():
+        entries = _verify_archive(index, archive, names, index_sha, callback)
+        removed = _remove_originals(index, names)
+        return {"archive": archive.name, "frames": len(names), "resumed": True, "removedOriginals": removed,
+                "rawBytes": sum(e["bytes"] for e in entries.values()), "archiveBytes": archive.stat().st_size,
+                "seconds": round(time.perf_counter() - started, 3)}
+    for name, size in names:
+        path = index.parent / name
+        try:
+            actual = path.stat().st_size
+        except FileNotFoundError:
+            raise ValueError(f"Frame {name} is missing; nothing was changed.") from None
+        if actual != size:
+            raise ValueError(f"Frame {name} has an unexpected size; nothing was changed.")
+        raw_bytes += size
+    free = shutil.disk_usage(index.parent).free
+    if free < raw_bytes // 2 + (256 << 20):
+        raise ValueError(f"磁盘剩余空间不足以安全压缩（需要约 {raw_bytes // 2 >> 20} MB）。")
+    table = {"schema": SCHEMA, "codec": CODEC, "index": index.name, "indexSha256": index_sha, "frames": []}
+
+    def encode(item):
+        name, size = item
+        data = (index.parent / name).read_bytes()
+        if len(data) != size:
+            raise ValueError(f"Frame {name} changed while compressing.")
+        return name, size, hashlib.sha256(data).hexdigest(), _encode(data)
+
+    workers = workers or min(8, os.cpu_count() or 2)
+    try:
+        with partial.open("wb") as out, ThreadPoolExecutor(workers) as pool:
+            out.write(MAGIC)
+            # Bounded look-ahead keeps peak memory near workers * largest frame.
+            pending, done = [], 0
+            items = iter(names)
+            for item in items:
+                pending.append(pool.submit(encode, item))
+                if len(pending) < workers * 2:
+                    continue
+                done = _drain(pending.pop(0), out, table, done, len(names), callback, interrupt_after)
+            for future in pending:
+                done = _drain(future, out, table, done, len(names), callback, interrupt_after)
+            body = json.dumps(table, separators=(",", ":")).encode()
+            offset = out.tell()
+            out.write(body)
+            out.write(TAIL.pack(offset, len(body), END))
+            out.flush()
+            os.fsync(out.fileno())
+        _verify_archive(index, partial, names, index_sha, callback)
+        os.replace(partial, archive)
+    except BaseException:
+        try:
+            partial.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    removed = _remove_originals(index, names)
+    return {"archive": archive.name, "frames": len(names), "resumed": False, "removedOriginals": removed,
+            "rawBytes": raw_bytes, "archiveBytes": archive.stat().st_size,
+            "seconds": round(time.perf_counter() - started, 3)}
+
+
+def _drain(future, out, table, done, total, callback, interrupt_after):
+    name, size, digest, blob = future.result()
+    table["frames"].append({"file": name, "offset": out.tell(), "length": len(blob), "bytes": size, "sha256": digest})
+    out.write(blob)
+    done += 1
+    if interrupt_after is not None and done >= interrupt_after:
+        raise KeyboardInterrupt("simulated interruption")
+    _progress(callback, "compress", done, total)
+    return done
+
+
+def unpack(index, callback=None):
+    """Restore every original frame file and remove the archive."""
+    index = Path(index).resolve(strict=True)
+    names, index_sha = _frames(index)
+    archive = pack_path(index)
+    if not archive.exists():
+        missing = [n for n, _ in names if not (index.parent / n).exists()]
+        if missing:
+            raise ValueError(f"No archive and {len(missing)} frames are missing.")
+        return {"frames": len(names), "restored": 0}
+    entries = _verify_archive(index, archive, names, index_sha, callback)
+    restored = 0
+    with archive.open("rb") as f:
+        for done, (name, size) in enumerate(names, 1):
+            target = index.parent / name
+            if target.exists():
+                continue
+            entry = entries[name]
+            f.seek(entry["offset"])
+            data = _decode(f.read(entry["length"]), size)
+            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise ValueError(f"Archived frame failed its checksum: {name}")
+            temp = target.with_name(target.name + ".partial")
+            temp.write_bytes(data)
+            os.replace(temp, target)
+            restored += 1
+            _progress(callback, "restore", done, len(names))
+    archive.unlink()
+    return {"frames": len(names), "restored": restored}
+
+
+def delete_raw(index):
+    """Delete originals and archive; keep the index and a marker listing checksums."""
+    index = Path(index).resolve(strict=True)
+    names, index_sha = _frames(index)
+    archive = pack_path(index)
+    sums = {}
+    if archive.exists():
+        sums = {e["file"]: e["sha256"] for e in _read_table(archive)["frames"]}
+    freed = 0
+    for name, _ in names:
+        path = index.parent / name
+        if name not in sums and path.exists():
+            sums[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    marker = deleted_marker(index)
+    marker.write_text(json.dumps({"schema": DELETED_SCHEMA, "index": index.name, "indexSha256": index_sha,
+                                  "deletedUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                  "frameSha256": sums}, indent=1) + "\n", encoding="utf-8")
+    for name, _ in names:
+        path = index.parent / name
+        if path.exists():
+            freed += path.stat().st_size
+            path.unlink()
+    if archive.exists():
+        freed += archive.stat().st_size
+        archive.unlink()
+    return {"frames": len(names), "freedBytes": freed}
+
+
+def compact_folder(folder, callback=None, log=print):
+    """Archive every finished recording in ``folder`` whose frames are all present."""
+    folder = Path(folder).resolve(strict=True)
+    summary = {"packed": 0, "resumed": 0, "skipped": 0, "rawBytes": 0, "archiveBytes": 0, "errors": []}
+    candidates = []
+    for index in sorted(folder.glob("*.json")):
+        if index.name.endswith(".raw-deleted.json"):
+            continue
+        try:
+            names, _ = _frames(index)
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError, OSError):
+            continue
+        if not names:
+            continue
+        have_archive = pack_path(index).exists()
+        present = [n for n, _ in names if (index.parent / n).exists()]
+        if not present:
+            continue
+        if len(present) != len(names) and not have_archive:
+            summary["skipped"] += 1
+            log(f"跳过（原始帧不完整）：{index.name}")
+            continue
+        candidates.append(index)
+    for i, index in enumerate(candidates, 1):
+        log(f"[{i}/{len(candidates)}] {index.name}")
+        step = None
+        if callback:
+            def step(phase, done, total, i=i):
+                callback(f"{i}/{len(candidates)} {phase}", done, total)
+        try:
+            result = pack(index, step)
+        except (ValueError, OSError) as error:
+            summary["errors"].append(f"{index.name}: {error}")
+            log(f"  未压缩：{error}")
+            continue
+        summary["resumed" if result["resumed"] else "packed"] += 1
+        summary["rawBytes"] += result["rawBytes"]
+        summary["archiveBytes"] += result["archiveBytes"]
+    return summary

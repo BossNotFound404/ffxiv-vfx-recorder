@@ -8,7 +8,7 @@ using static RoundTableStudio.FanSequenceBridge;
 
 namespace VfxRecorder;
 
-// 0.5.0-dev generic affine recording: select the draws that a same-session
+// Generic affine recording (0.5.0+): select the draws that a same-session
 // preset comparison found, replay them natively onto black/white/gray plates
 // for every paced 60 fps frame, and export multiply/add EXR sequences.
 internal static class GenericSequence
@@ -82,7 +82,7 @@ internal static class GenericSequence
         }).OrderByDescending(k => k.Default).ThenByDescending(k => k.Blended).ThenByDescending(k => k.Shots)
           .ThenBy(k => k.Key, StringComparer.Ordinal).Take(32).ToArray();
         Require(keys.Length > 0,
-            "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0-dev 原生扩展，并在本次登录中重新验证。");
+            "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0 以上的原生扩展，并在本次登录中重新验证。");
         return new(comparisonPath, Hash(bytes), keys);
     }
 
@@ -109,7 +109,7 @@ internal static class GenericSequence
             if (timer.Elapsed >= ReadyTimeout) throw new InvalidOperationException($"采集扩展尚无可用的新镜头。{session.Directory}");
             await Task.Delay(PollDelay, cancellation).ConfigureAwait(false);
         }
-        Require(Supported(ready.Value.Notice), "当前采集扩展不支持通用试录。请安装 0.5.0-dev 原生扩展并重启游戏。");
+        Require(Supported(ready.Value.Notice), "当前采集扩展不支持通用试录。请安装 0.5.0 以上的原生扩展并重启游戏。");
         var request = ready.Value.Request with { ManualStop = true, RequestedFrames = frames, Paced60 = true };
         string command = request.Token + FormattableString.Invariant($":generic-manual60:{frames}:") + string.Join(',', keys);
         WriteArmFile(request, command, false);
@@ -137,7 +137,46 @@ internal static class GenericSequence
         return new(request, request.Report, Hash(bytes), rows.GetArrayLength(), keys, mismatch, ReadString(report, "stopReason"));
     }
 
-    internal static async Task<string> ExportAsync(FileInfo? assembly, Take take, CancellationToken cancellation)
+    // 0.6 export options. Half precision and cropping shrink the EXR layers;
+    // AfterExport decides what happens to the raw frames once export succeeded.
+    internal enum AfterExport { Keep, Pack, Delete }
+    internal sealed record ExportOptions(bool Half = true, bool Crop = true, bool Coverage = false, AfterExport Raw = AfterExport.Pack);
+    internal sealed record ExportResult(string Folder, long ImageBytes, double Seconds, string RawNote);
+    internal sealed record Progress(string Phase, int Done, int Total);
+
+    internal static string ProgressPath(Take take) => take.Index + ".progress.json";
+
+    internal static Progress? ReadProgress(string path)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(ReadFile(path, 4096));
+            var root = doc.RootElement;
+            return new(ReadString(root, "phase") ?? "", ReadInt(root, "done"), ReadInt(root, "total"));
+        }
+        catch (Exception e) when (e is IOException or JsonException or InvalidDataException or UnauthorizedAccessException
+            or InvalidOperationException or KeyNotFoundException or FormatException)
+        { return null; }
+    }
+
+    internal static string Megabytes(long bytes) => bytes >= 1L << 30
+        ? FormattableString.Invariant($"{bytes / (double)(1L << 30):0.00} GB")
+        : FormattableString.Invariant($"{bytes / (double)(1L << 20):0} MB");
+
+    internal static IEnumerable<string> ExportArguments(Take take, string output, ExportOptions options)
+    {
+        yield return "--index"; yield return take.Index;
+        yield return "--out"; yield return output;
+        yield return "--paced-operations";
+        yield return "--exr-precision"; yield return options.Half ? "half" : "full";
+        if (!options.Crop) yield return "--no-crop";
+        if (options.Coverage) yield return "--coverage";
+        yield return "--after-export";
+        yield return options.Raw switch { AfterExport.Pack => "pack", AfterExport.Delete => "delete", _ => "keep" };
+        yield return "--progress"; yield return ProgressPath(take);
+    }
+
+    internal static async Task<ExportResult> ExportAsync(FileInfo? assembly, Take take, ExportOptions options, CancellationToken cancellation)
     {
         string exe = FanSequenceExporter.ToolPath(assembly);
         Require(File.Exists(exe), "缺少全画幅整理工具 FanExport。");
@@ -146,15 +185,73 @@ internal static class GenericSequence
         var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe)!, UseShellExecute = false,
             CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
             StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8 };
-        foreach (string arg in new[] { "--index", take.Index, "--out", output, "--paced-operations" }) start.ArgumentList.Add(arg);
-        var run = await FanSequenceExporter.RunToolForResultAsync(start, "通用序列导出", cancellation).ConfigureAwait(false);
-        if (run.ExitCode != 0)
-            throw new InvalidDataException("通用序列未导出。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        foreach (string arg in ExportArguments(take, output, options)) start.ArgumentList.Add(arg);
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            var run = await FanSequenceExporter.RunToolForResultAsync(start, "通用序列导出", cancellation).ConfigureAwait(false);
+            if (run.ExitCode != 0)
+                throw new InvalidDataException("通用序列未导出。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        }
+        finally { TryDelete(ProgressPath(take)); }
+        return ReadExport(output, take, timer.Elapsed.TotalSeconds);
+    }
+
+    internal static ExportResult ReadExport(string output, Take take, double seconds)
+    {
         using var manifest = JsonDocument.Parse(ReadFile(Path.Combine(output, "sequence.json"), 16 * 1024 * 1024));
         var m = manifest.RootElement;
         Require(ReadString(m, "schema") == "generic-paced-operation-export-v1" && ReadString(m, "nativeIndexSha256") == take.IndexSha256 &&
             ReadString(m, "importer") == Importer && File.Exists(Path.Combine(output, Importer)),
             "导出目录与本次录制不符。");
-        return output;
+        long images = m.TryGetProperty("performance", out var perf) && perf.TryGetProperty("imageBytes", out var b) &&
+            b.TryGetInt64(out long value) ? value : 0;
+        return new(output, images, seconds, RawNote(m));
+    }
+
+    private static long Long(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.TryGetInt64(out long n) ? n : 0;
+
+    internal static string RawNote(JsonElement manifest)
+    {
+        if (!manifest.TryGetProperty("rawArchive", out var raw) || raw.ValueKind != JsonValueKind.Object)
+            return "原始数据保持未压缩。";
+        if (ReadString(raw, "error") is { } error)
+            return "原始数据压缩未完成，原文件保持不变（" + (error.Length > 120 ? error[..119] + "…" : error) + "）。";
+        if (raw.TryGetProperty("deleted", out var deleted) && deleted.ValueKind == JsonValueKind.True)
+            return $"已按设置删除原始数据，释放 {Megabytes(Long(raw, "freedBytes"))}。这次录制无法再重新导出。";
+        return $"原始数据已无损压缩：{Megabytes(Long(raw, "rawBytes"))} → {Megabytes(Long(raw, "archiveBytes"))}，可随时重新导出。";
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    // 0.6 tool for recordings made before 0.6: archive every finished
+    // recording's raw frames in one folder. Lossless and resumable.
+    internal static string CompactProgressPath(string folder) => Path.Combine(folder, "compact-raw.progress.json");
+
+    internal static async Task<string> CompactFolderAsync(FileInfo? assembly, string folder, CancellationToken cancellation)
+    {
+        string exe = FanSequenceExporter.ToolPath(assembly);
+        Require(File.Exists(exe), "缺少全画幅整理工具 FanExport。");
+        var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe)!, UseShellExecute = false,
+            CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
+            StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8 };
+        foreach (string arg in new[] { "--compact-folder", folder, "--progress", CompactProgressPath(folder) }) start.ArgumentList.Add(arg);
+        (int ExitCode, string Output, string Error) run;
+        try { run = await FanSequenceExporter.RunToolForResultAsync(start, "旧录制压缩", cancellation).ConfigureAwait(false); }
+        finally { TryDelete(CompactProgressPath(folder)); }
+        if (run.ExitCode != 0)
+            throw new InvalidDataException("旧录制压缩未完成，未压缩的录制保持原样。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        string line = run.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? "";
+        using var doc = JsonDocument.Parse(line);
+        var r = doc.RootElement;
+        int packed = ReadInt(r, "packed"), resumed = ReadInt(r, "resumed"), skipped = ReadInt(r, "skipped");
+        int errors = r.TryGetProperty("errors", out var list) && list.ValueKind == JsonValueKind.Array ? list.GetArrayLength() : 0;
+        long before = Long(r, "rawBytes"), after = Long(r, "archiveBytes");
+        return $"已压缩 {packed + resumed} 次录制：{Megabytes(before)} → {Megabytes(after)}，释放约 {Megabytes(Math.Max(0, before - after))}。" +
+            (skipped > 0 ? $"{skipped} 次原始帧不完整，已跳过。" : "") + (errors > 0 ? $"{errors} 次未压缩，原文件保持不变。" : "");
     }
 }

@@ -9,12 +9,15 @@ from pathlib import Path
 import os
 import re
 import struct
+import time
 from tempfile import TemporaryDirectory
 
 import numpy as np
+import OpenEXR
 from PIL import Image
 
 from pack_rt0_exr import write_rgb
+import raw_pack
 from pack_terrain_fan import ASSET, ASSET_SHA256
 
 
@@ -121,7 +124,9 @@ def preview_files(report, times, importer):
     guide = (f"采样范围 {w}×{h}。在 AE 中运行「{importer}」。"
              f"逐帧合成保留全部 {len(report['sourceFrames'])} 张原帧。{timing}"
              "可在逐帧合成底部加入自己的背景。时间线自上而下放 Add（相加）、Multiply（相乘）和你的底图。"
-             "Multiply 已包含逐帧暗底，coverage 目录用于单独查看遮挡。"
+             + ("Multiply 已包含逐帧暗底，coverage 目录用于单独查看遮挡。" if report.get("coverageWritten", True)
+                else "Multiply 已包含逐帧暗底。")
+             + ("每张 EXR 只保存特效所在区域，画布仍为全尺寸，导入 AE 后位置不变。" if report.get("exrCrop") else "") +
              "素材记录游戏后处理前的线性光，游戏画面中的辉光和色调映射会影响最终外观。\n")
     return {
         "sequence.json": json.dumps(report, indent=2, allow_nan=False).encode("utf-8") + b"\n",
@@ -265,17 +270,76 @@ def inspect_index(path):
 
 
 def verify_frame_size(path, frame):
-    try:
-        valid = path.resolve(strict=True).parent == path.parent.resolve() and path.stat().st_size == frame["bytes"]
-    except FileNotFoundError:
-        valid = False
-    if not valid:
+    # 0.6: a frame may live in the recording's lossless .fanpack archive.
+    escaped = path.exists() and path.resolve(strict=True).parent != path.parent.resolve()
+    if escaped or raw_pack.frame_size(path) != frame["bytes"]:
         raise ValueError(f"Missing or mismatched frame payload: {path.name}")
+
+
+def peak_memory_bytes():
+    """Peak resident memory of this process (for the 0.6 performance record)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+            counters = Counters()
+            counters.cb = ctypes.sizeof(Counters)
+            psapi = ctypes.WinDLL("psapi")
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            if psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return int(counters.PeakWorkingSetSize)
+            return None
+        import resource
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+    except (OSError, AttributeError, ImportError, ValueError):
+        return None
+
+
+def write_layer(path, values, identity, precision="half", crop=True):
+    """Write one RGB EXR layer and verify it reads back exactly.
+
+    precision "half" stores 16-bit floats (Add is already half on the GPU, so it
+    is lossless; Multiply is rounded to half). "full" keeps float32 like 0.5.2.
+    crop stores only the bounding box of pixels that differ from the neutral
+    value (1 for Multiply, 0 for Add); the display window stays full size, so
+    the layer keeps its canvas position in AE.
+    Returns (stored_pixels, data_window) for the export record.
+    """
+    pixels = values.astype(np.float16 if precision == "half" else np.float32)
+    h, w = pixels.shape[:2]
+    x0, y0, x1, y1 = 0, 0, w - 1, h - 1
+    if crop:
+        ys, xs = np.nonzero(np.any(pixels != identity, axis=2))
+        if len(ys):
+            x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+        else:
+            x0 = y0 = x1 = y1 = 0
+        pixels = np.ascontiguousarray(pixels[y0:y1 + 1, x0:x1 + 1])
+    header = {"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.scanlineimage,
+              "dataWindow": (np.array([x0, y0], np.int32), np.array([x1, y1], np.int32)),
+              "displayWindow": (np.array([0, 0], np.int32), np.array([w - 1, h - 1], np.int32))}
+    with OpenEXR.File(header, {"RGB": pixels}) as image:
+        image.write(str(path))
+    with OpenEXR.File(str(path)) as image:
+        same = np.array_equal(pixels, image.channels()["RGB"].pixels)
+        window = [int(v) for corner in image.header()["dataWindow"] for v in corner]
+    if not same or window != [x0, y0, x1, y1]:
+        raise ValueError(f"{path.name} failed the EXR round trip.")
+    return pixels.shape[0] * pixels.shape[1], [x0, y0, x1, y1]
 
 
 def read_tiles(path, frame, w, h):
     verify_frame_size(path, frame)
-    raw = path.read_bytes()
+    raw = raw_pack.frame_bytes(path)
     expected = (b"FANOP002", w, h, EDGE, frame["tileCount"], frame["index"], frame["present"])
     if len(raw) != frame["bytes"] or HEADER.unpack_from(raw) != expected:
         raise ValueError(f"Frame header disagrees with the index: {path.name}")
@@ -345,7 +409,11 @@ def cycle_bounds(frames, *, first_only=False):
     return first, last
 
 
-def export(index, destination, fps, whole_cycle=False, *, first=None, last=None):
+def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
+           precision="half", crop=True, coverage=False, progress=None):
+    if precision not in ("half", "full"):
+        raise ValueError("EXR precision must be half or full.")
+    started = time.perf_counter()
     index = index.resolve(strict=True)
     destination = destination.absolute()
     record, frequency, index_hash = inspect_index(index)
@@ -369,9 +437,11 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".fanop-", dir=destination.parent) as work:
         stage = Path(work) / "sequence"
-        for folder in ("01-multiply", "02-add", "coverage"):
+        for folder in ("01-multiply", "02-add") + (("coverage",) if coverage else ()):
             (stage / folder).mkdir(parents=True)
         source_evidence = []
+        windows = {"multiply": [], "add": []}
+        stored = 0
         for i, frame in enumerate(frames):
             emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
             sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
@@ -379,10 +449,17 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None)
                 sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
             source_evidence.append(sample)
             tag = f"{i+1:06}"
-            write_rgb(stage / "01-multiply" / f"multiply_{tag}.exr", gain)
-            write_rgb(stage / "02-add" / f"add_{tag}.exr", emission)
-            alpha = np.rint(np.clip(1 - trans, 0, 1) * 65535).astype(np.uint16)
-            Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
+            n, window = write_layer(stage / "01-multiply" / f"multiply_{tag}.exr", gain, 1.0, precision, crop)
+            stored += n
+            windows["multiply"].append(window)
+            n, window = write_layer(stage / "02-add" / f"add_{tag}.exr", emission, 0.0, precision, crop)
+            stored += n
+            windows["add"].append(window)
+            if coverage:
+                alpha = np.rint(np.clip(1 - trans, 0, 1) * 65535).astype(np.uint16)
+                Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
+            if progress:
+                progress("export", i + 1, len(frames))
         if hashlib.sha256(index.read_bytes()).hexdigest() != index_hash:
             raise ValueError("The source index changed during export.")
         generic = record["schema"] == GENERIC_SCHEMA
@@ -395,6 +472,16 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None)
                   "qpcFrequency": frequency, "sourceFrames": source_evidence, **timing_fields,
                   "formula": "linear RGBA16F scene RGB (before game post) approximated by background * Multiply + Add. "
                              "Coverage PNG is a separate measurement; the Multiply pass already includes dark backing."}
+        output_bytes = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
+        report.update(exrPrecision=precision, exrCrop=crop, coverageWritten=coverage,
+                      dataWindows=windows,
+                      performance={"exportSeconds": round(time.perf_counter() - started, 3),
+                                   "peakMemoryBytes": peak_memory_bytes(), "imageBytes": output_bytes,
+                                   "storedPixelFraction": round(stored / (2 * len(frames) * w * h), 4)})
+        if precision == "half":
+            report["formula"] += " 0.6: EXR layers are stored as half floats (Add exactly; Multiply rounded to half)."
+        if crop:
+            report["formula"] += " Each EXR stores only its non-neutral bounding box (dataWindow) on the full display window."
         if report["samplingMode"] == "paced_qpc":
             report.update(sampleGrid=record["sampleGrid"], observedGamePresents=record["observedGamePresents"],
                           intentionalUnselectedPresents=record["observedGamePresents"] - record["observedFrames"],
@@ -438,10 +525,12 @@ def refresh_paced_preview(index, destination, backup):
     for source_frame, saved in zip(frames, report["sourceFrames"]):
         keys = ("index", "present", "qpc", "scheduleSlot", "selectionQpc")
         if (any(saved.get(key) != source_frame[key] for key in keys)
-                or sha256_file(index.parent / source_frame["file"]) != saved.get("sha256")):
+                or hashlib.sha256(raw_pack.frame_bytes(index.parent / source_frame["file"])).hexdigest() != saved.get("sha256")):
             raise ValueError("An existing export frame disagrees with its native capture.")
-    for folder, prefix, ext in (("01-multiply", "multiply", "exr"), ("02-add", "add", "exr"),
-                                ("coverage", "coverage", "png")):
+    layers = [("01-multiply", "multiply", "exr"), ("02-add", "add", "exr")]
+    if report.get("coverageWritten", True):
+        layers.append(("coverage", "coverage", "png"))
+    for folder, prefix, ext in layers:
         expected = {f"{prefix}_{i + 1:06}.{ext}" for i in range(len(frames))}
         actual = {p.name for p in (destination / folder).glob(f"*.{ext}") if p.is_file() and p.stat().st_size > 0}
         if actual != expected:
