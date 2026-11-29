@@ -1,12 +1,12 @@
-﻿{
+{
   "Author": "BossNotFound404",
-  "Name": "VFX Recorder / 鐗规晥褰曞埗",
+  "Name": "VFX Recorder / 特效录制",
   "InternalName": "VfxRecorder",
   "AssemblyVersion": "0.5.1.0",
   "DalamudApiLevel": 15,
   "CanUnloadAsync": false,
   "ApplicableVersion": "any",
-  "Punchline": "鍒嗙粍鏁寸悊銆佸娉ㄥ拰鍒嗕韩鐗规晥棰勮锛屽皢宸叉敮鎸佺殑鐗规晥褰曟垚 AE 绱犳潗銆?,
-  "Description": "杈撳叆 /vfxrec 褰曞埗钃濇墖鍜?m0119 鍒嗘憡濉旓紝閫愬抚鍥炵湅骞惰鍒囥€傝瘯鎾叾浠栫壒鏁堟椂鍙獙璇佸疄闄呮敼鍙橀鑹茬殑缁樺埗銆傛牳瀵瑰悓涓€甯х殑鐩搁偦缁樺埗鍚庯紝閰嶅鎵╁睍鍙瘯褰曡缁勮繛缁洓甯э紝瀵煎嚭涓ょ粍 EXR 鍜?AE 瀵煎叆鑴氭湰銆備篃鍙绾挎鏌ュ凡鏈夌粯鍒舵姤鍛娿€?,
+  "Punchline": "分组整理、备注和分享特效预设，将已支持的特效录成 AE 素材。",
+  "Description": "输入 /vfxrec 录制蓝扇和 m0119 分摊塔，逐帧回看并裁切。试播其他特效时可验证实际改变颜色的绘制。核对同一帧的相邻绘制后，配套扩展可试录该组连续四帧，导出两组 EXR 和 AE 导入脚本。也可离线检查已有绘制报告。",
   "Tags": ["VFX", "capture", "After Effects"]
 }
