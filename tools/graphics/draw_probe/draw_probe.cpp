@@ -20,6 +20,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -293,6 +294,14 @@ std::array<uint64_t, max_generic_keys> generic_selectors{};
 unsigned generic_selector_count = 0;
 std::string requested_generic_keys;
 std::shared_ptr<draw_identity::frame_cache> generic_identity_cache;
+// Per selected interval diagnostics: draw callbacks seen, identities that
+// produced a key, incomplete identities, and selected matches. The first
+// sampled interval also lists the keys of its blended draws.
+struct generic_counters { unsigned calls = 0, keyed = 0, incomplete = 0, matched = 0; };
+generic_counters generic_frame_counters;
+bool generic_first_sampled = false;
+std::vector<std::string> generic_first_blend_keys;
+std::map<std::string, unsigned> generic_incomplete_reasons;
 bool generic_selected(uint64_t key) {
     return key && std::find(generic_selectors.begin(), generic_selectors.begin() + generic_selector_count, key) !=
                   generic_selectors.begin() + generic_selector_count;
@@ -1419,7 +1428,21 @@ bool record_generic(api::command_list *list, ID3D11DeviceContext *context, const
         draw_identity::set_incomplete(id, "identity_metadata_allocation_failed");
     }
     for (auto *view : views) if (view) view->Release();
-    if (!generic_selected(generic_draw_key(row, id))) return false;
+    const auto key = generic_draw_key(row, id);
+    const bool selected = generic_selected(key);
+    {
+        std::lock_guard lock(gate);
+        auto &c = generic_frame_counters;
+        if (id.incomplete_reason) {
+            ++c.incomplete;
+            if (generic_incomplete_reasons.size() < 16) ++generic_incomplete_reasons[id.incomplete_reason];
+        }
+        if (key) ++c.keyed;
+        if (selected) ++c.matched;
+        if (!generic_first_sampled && key && row.blend.BlendEnable && generic_first_blend_keys.size() < 48)
+            generic_first_blend_keys.push_back(draw_key_text(key));
+    }
+    if (!selected) return false;
     ComPtr<ID3D11RenderTargetView> target;
     context->OMGetRenderTargets(1, &target, nullptr);
     std::unique_lock lock(gate);
@@ -1444,8 +1467,9 @@ bool record(api::command_list *list, const draw_arguments &args) {
         if (!recording || !immediate || list->get_device() != immediate->get_device()) return false;
         if (list != immediate) { ++deferred; return false; }
         if (args.indexed) ++indexed_count; else ++draw_count;
-        if (rows.size() >= max_rows) return false;
-        fan = fan_active;
+        if (generic_operation_mode) ++generic_frame_counters.calls;
+        if (rows.size() >= max_rows && !generic_operation_mode) return false;
+        fan = fan_active && !generic_operation_mode;
         tower = tower_operation_mode;
         generic = generic_operation_mode;
         pair_ordinal = requested_pair_ordinal;
@@ -2980,7 +3004,13 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
             operation_mode = true;
             tower_operation_mode = tower_sequence;
             generic_operation_mode = generic;
-            if (generic) generic_identity_cache = std::make_shared<draw_identity::frame_cache>();
+            if (generic) {
+                generic_identity_cache = std::make_shared<draw_identity::frame_cache>();
+                generic_frame_counters = {};
+                generic_first_sampled = false;
+                generic_first_blend_keys.clear();
+                generic_incomplete_reasons.clear();
+            }
             begin_operation(lock, swapchain, present_time.QuadPart, paced_operation, tower_sequence, auto_start, manual_stop,
                             generic ? &requested_generic_keys : nullptr);
         } else {

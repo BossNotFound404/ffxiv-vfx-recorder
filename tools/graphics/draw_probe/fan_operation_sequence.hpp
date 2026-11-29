@@ -81,6 +81,7 @@ struct fan_operation_frame {
     std::array<unsigned, 3> roles{};
     bool payload_staged = false;
     bool affine_mismatch = false;
+    std::array<unsigned, 4> generic_counts{};
     size_t byte_count = 0;
     std::unique_ptr<char[]> bytes;
 };
@@ -109,6 +110,7 @@ struct fan_operation_writer {
     // Set once before the first frame by generic sessions only: a JSON array
     // of the selected session-scoped generic draw keys.
     std::string generic_keys;
+    std::string generic_diagnostics = "{}";
     bool matched_target = false;
     const char *stop_reason = nullptr;
     fan_operation_pacing pacing;
@@ -201,6 +203,8 @@ struct fan_operation_writer {
                                 << ",\"readbackUs\":" << frame.readback_us;
                             if (!self.generic_keys.empty())
                                 out << ",\"genericDraws\":" << frame.roles[2]
+                                    << ",\"genericCalls\":" << frame.generic_counts[0] << ",\"genericKeyed\":" << frame.generic_counts[1]
+                                    << ",\"genericIncomplete\":" << frame.generic_counts[2] << ",\"genericMatched\":" << frame.generic_counts[3]
                                     << ",\"affineMismatch\":" << (frame.affine_mismatch ? "true" : "false");
                             if (self.paced)
                                 out << ",\"scheduleSlot\":" << frame.schedule_slot << ",\"selectionQpc\":" << frame.selection_qpc;
@@ -284,7 +288,8 @@ struct fan_operation_writer {
         }
         out << "]}";
         if (generic)
-            out << ",\"genericKeys\":" << generic_keys << ",\"layerModel\":\"affine_rgb_black_white_plates_gray_check\""
+            out << ",\"genericKeys\":" << generic_keys << ",\"genericDiagnostics\":" << generic_diagnostics
+                << ",\"layerModel\":\"affine_rgb_black_white_plates_gray_check\""
                 << ",\"assetIdentification\":\"session_generic_draw_keys_from_preset_comparison\"";
         if (manual_stop) {
             out << ",\"manualStopMode\":true,\"requestedFrameCount\":" << target
@@ -871,6 +876,24 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
             frame.qpc = qpc;
             frame.roles = s.roles;
             frame.tower_mask = s.tower_group.mask;
+            if (s.generic) {
+                const auto &c = generic_frame_counters;
+                frame.generic_counts = {c.calls, c.keyed, c.incomplete, c.matched};
+                if (!generic_first_sampled && c.calls) {
+                    generic_first_sampled = true;
+                    std::string json = "{\"firstFrameIndex\":" + std::to_string(s.observed) + ",\"firstFrameBlendKeys\":[";
+                    for (size_t i = 0; i < generic_first_blend_keys.size(); ++i)
+                        json += (i ? ",\"" : "\"") + generic_first_blend_keys[i] + "\"";
+                    json += "],\"incompleteReasons\":{";
+                    bool first = true;
+                    for (const auto &[reason, count] : generic_incomplete_reasons) {
+                        json += (first ? "\"" : ",\"") + reason + "\":" + std::to_string(count);
+                        first = false;
+                    }
+                    json += "}}";
+                    s.writer->generic_diagnostics = std::move(json);
+                }
+            }
             if (s.paced) {
                 frame.schedule_slot = s.pacing.next_slot;
                 frame.selection_qpc = s.pacing.selection_qpc;
@@ -913,8 +936,11 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     s.roles = {};
     s.tower_group = {};
     s.gpu.source_id = 0;
-    // Identity bindings are cached per interval only.
-    if (s.generic) generic_identity_cache = std::make_shared<draw_identity::frame_cache>();
+    // Identity bindings and diagnostics are per interval only.
+    if (s.generic) {
+        generic_identity_cache = std::make_shared<draw_identity::frame_cache>();
+        generic_frame_counters = {};
+    }
     draw_count = indexed_count = deferred = 0;
     if (!s.accepting && !s.queued.empty() && (s.retired || GetTickCount64() - s.drain_started >= 10000)) {
         const char *exhausted = "operation_readback_timed_out";
