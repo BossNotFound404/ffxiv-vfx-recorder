@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import unittest
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import OpenEXR
@@ -158,6 +159,21 @@ class Release06Tests(unittest.TestCase):
         summary = raw_pack.compact_folder(self.root, log=lambda *_: None)
         self.assertEqual((summary["packed"], summary["errors"]), (1, []))
         self.assertEqual(raw_pack.compact_folder(self.root, log=lambda *_: None)["packed"], 0)
+
+
+class ProgressFileTests(unittest.TestCase):
+    def test_progress_write_failure_never_raises(self):
+        from export_fan_ae import ProgressFile
+        with TemporaryDirectory() as work:
+            # A target whose parent does not exist stands in for a locked file.
+            progress = ProgressFile(Path(work) / "missing" / "p.json")
+            progress("compress", 1, 2, force=True)
+            progress.close()
+            ok = ProgressFile(Path(work) / "p.json")
+            ok("export", 2, 2)
+            self.assertEqual(json.loads((Path(work) / "p.json").read_text())["done"], 2)
+            ok.close()
+            self.assertFalse((Path(work) / "p.json").exists())
 
 
 # Keep the 0.5.2 suite from being collected a second time through this module.

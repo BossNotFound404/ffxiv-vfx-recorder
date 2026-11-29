@@ -1,5 +1,6 @@
 """Turn a completed native blue fan capture into an editable After Effects sequence."""
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -75,8 +76,23 @@ class ProgressFile:
             return
         self.last = now
         temp = self.path.with_name(self.path.name + ".tmp")
-        temp.write_text(json.dumps({"phase": phase, "done": done, "total": total}), encoding="utf-8")
-        os.replace(temp, self.path)
+        # 0.6.1: progress is cosmetic. The plugin may hold the file open while
+        # it polls (Windows then refuses the replace with WinError 5); never let
+        # that abort an export or a raw-data archive. Skip this update instead.
+        try:
+            temp.write_text(json.dumps({"phase": phase, "done": done, "total": total}), encoding="utf-8")
+            os.replace(temp, self.path)
+        except OSError:
+            pass
+
+    def close(self):
+        for path in (self.path, self.path and self.path.with_name(self.path.name + ".tmp")):
+            if path is None:
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
 
 def export_paced(index, output, first=None, last=None, approved_review=None,
@@ -167,6 +183,7 @@ def main():
     if not args.compact_folder and args.index is None:
         cli.error("--index is required.")
     progress = ProgressFile(args.progress)
+    atexit.register(progress.close)  # also runs on cli.exit()
     if args.compact_folder or args.raw:
         try:
             if args.compact_folder:

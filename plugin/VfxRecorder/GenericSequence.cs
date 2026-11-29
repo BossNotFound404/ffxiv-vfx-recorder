@@ -154,7 +154,14 @@ internal static class GenericSequence
     {
         try
         {
-            using var doc = JsonDocument.Parse(ReadFile(path, 4096));
+            // 0.6.1: share read/write/delete so the exporter can atomically
+            // replace the file while the panel is reading it.
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length is <= 0 or > 4096) return null;
+            var bytes = new byte[(int)stream.Length];
+            stream.ReadExactly(bytes);
+            using var doc = JsonDocument.Parse(bytes);
             var root = doc.RootElement;
             return new(ReadString(root, "phase") ?? "", ReadInt(root, "done"), ReadInt(root, "total"));
         }
@@ -197,7 +204,7 @@ internal static class GenericSequence
             if (run.ExitCode != 0)
                 throw new InvalidDataException("通用序列未导出。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
         }
-        finally { TryDelete(ProgressPath(take)); }
+        finally { TryDelete(ProgressPath(take)); TryDelete(ProgressPath(take) + ".tmp"); }
         return ReadExport(output, take, timer.Elapsed.TotalSeconds);
     }
 
@@ -246,7 +253,7 @@ internal static class GenericSequence
         foreach (string arg in new[] { "--compact-folder", folder, "--progress", CompactProgressPath(folder) }) start.ArgumentList.Add(arg);
         (int ExitCode, string Output, string Error) run;
         try { run = await FanSequenceExporter.RunToolForResultAsync(start, "旧录制压缩", cancellation).ConfigureAwait(false); }
-        finally { TryDelete(CompactProgressPath(folder)); }
+        finally { TryDelete(CompactProgressPath(folder)); TryDelete(CompactProgressPath(folder) + ".tmp"); }
         if (run.ExitCode != 0)
             throw new InvalidDataException("旧录制压缩未完成，未压缩的录制保持原样。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
         string line = run.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? "";
