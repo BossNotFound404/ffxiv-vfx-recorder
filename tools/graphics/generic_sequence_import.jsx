@@ -43,11 +43,21 @@
                 !project.linearizeWorkingSpace && !project.linearBlending;
         } catch (e) { return false; }
     }
+    // Only change what differs: assigning "None" again makes AE 2025 warn that the
+    // profile "None" is missing (83 :: 0), although the setting is applied.
     function applyColor() {
-        project.bitsPerChannel = 32;
-        try { project.workingSpace = "None"; } catch (e1) { project.workingSpace = ""; }
-        project.linearizeWorkingSpace = false;
-        try { project.linearBlending = false; } catch (e2) { notes.push("无法关闭「使用 1.0 灰度系数混合颜色」，请在项目设置中手动关闭。"); }
+        if (project.bitsPerChannel !== 32) project.bitsPerChannel = 32;
+        var space = "";
+        try { space = project.workingSpace; } catch (e0) {}
+        if (space !== "None" && space !== "") {
+            app.beginSuppressDialogs();
+            try {
+                try { project.workingSpace = "None"; } catch (e1) { project.workingSpace = ""; }
+            } finally { app.endSuppressDialogs(false); }
+        }
+        if (project.linearizeWorkingSpace) project.linearizeWorkingSpace = false;
+        try { if (project.linearBlending) project.linearBlending = false; }
+        catch (e2) { notes.push("无法关闭「使用 1.0 灰度系数混合颜色」，请在项目设置中手动关闭。"); }
     }
 
     function deselectAll() {
@@ -63,17 +73,38 @@
 
     // "Interpret As Linear Light" is not scriptable. Copy it from a template item
     // that is already set to Off, using Remember / Apply Interpretation (verified in AE 2025).
+    // Average of the centre of an item at t = 0, read through an expression.
+    function reading(item) {
+        var tag = "__vfxrec_probe_" + new Date().getTime();
+        var view = project.items.addComp(tag, item.width, item.height, 1, 1, 30);
+        var holder = project.items.addComp(tag + "_h", 10, 10, 1, 1, 30);
+        try {
+            view.layers.add(item);
+            var slider = holder.layers.addNull().property("ADBE Effect Parade").addProperty("ADBE Slider Control").property(1);
+            slider.expression = 'var v = comp("' + tag + '").layer(1).sampleImage([' + item.width / 2 + ',' + item.height / 2 +
+                '], [2, 2], true, 0); v[0] * 1000000;';
+            return slider.valueAtTime(0, false) / 1000000;
+        } finally {
+            holder.remove();
+            view.remove();
+        }
+    }
+    function isOff(value) { return Math.abs(value - 0.2) < 0.01; }  // template image is flat 0.2; On reads about 0.51
+
+    // "Interpret As Linear Light" is not scriptable. Copy it from a template item
+    // that is already set to Off, using Remember / Apply Interpretation, and verify
+    // the result on a probe copy of the template image (0.7.0-dev test: the menu
+    // commands can silently do nothing when AE starts from its Home screen).
     function linearLightOff(items, fps) {
         if (!cfg.exrTemplate) return false;
         var file = File(root.fsName + "/" + cfg.exrTemplate);
-        if (!file.exists) return false;
+        var image = File(root.fsName + "/" + cfg.exrTemplate.replace(/\.aep$/, ".exr"));
+        if (!file.exists || !image.exists) return false;
         var remember = menu(["记住解释", "记住解释素材", "Remember Interpretation"]);
         var apply = menu(["应用解释", "应用解释素材", "Apply Interpretation"]);
         if (!remember || !apply) return false;
-        var folder = null, ok = false;
+        var folder = null, probe = null, ok = false;
         try {
-            // Importing the template project can raise a harmless warning about its
-            // working-space profile "None" (83 :: 0, AE 2025); it does not affect the result.
             app.beginSuppressDialogs();
             try { folder = project.importFile(new ImportOptions(file)); }
             finally { app.endSuppressDialogs(false); }
@@ -82,20 +113,30 @@
                 var item = folder.item(i);
                 if (item instanceof FootageItem && item.name.indexOf("EXR线性光关") === 0) template = item;
             }
-            if (template) {
-                deselectAll();
-                template.selected = true;
-                app.executeCommand(remember);
-                template.selected = false;
-                for (var k = 0; k < items.length; k++) items[k].selected = true;
-                app.executeCommand(apply);
-                deselectAll();
-                for (var m = 0; m < items.length; m++) items[m].mainSource.conformFrameRate = fps;
-                ok = true;
+            probe = project.importFile(new ImportOptions(image));
+            if (template && isOff(reading(template))) {
+                if (isOff(reading(probe))) {
+                    ok = true;  // this AE already imports EXR with linear light off
+                } else {
+                    for (var attempt = 0; attempt < 2 && !ok; attempt++) {
+                        if (attempt > 0) { try { template.openInViewer(); } catch (ignoredViewer) {} }
+                        deselectAll();
+                        template.selected = true;
+                        app.executeCommand(remember);
+                        deselectAll();
+                        for (var k = 0; k < items.length; k++) items[k].selected = true;
+                        probe.selected = true;
+                        app.executeCommand(apply);
+                        deselectAll();
+                        ok = isOff(reading(probe));
+                    }
+                }
             }
         } catch (e) {
             ok = false;
         } finally {
+            for (var m = 0; m < items.length; m++) { try { items[m].mainSource.conformFrameRate = fps; } catch (ignoredFps) {} }
+            if (probe) { try { probe.remove(); } catch (ignoredProbe) {} }
             if (folder) { try { folder.remove(); } catch (ignored) {} }
         }
         return ok;
