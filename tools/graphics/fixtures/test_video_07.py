@@ -133,6 +133,19 @@ class Release07Tests(unittest.TestCase):
         self.assertEqual(scan_exports(self.root)["exports"][0]["formats"], ["exr", "h264", "prores"])
         self.assertFalse([p for p in self.root.iterdir() if p.name.startswith(".fan-reexport-")])
 
+    def test_exr_export_carries_the_linear_light_template(self):
+        from pack_fan_operations import EXR_TEMPLATE, EXR_TEMPLATE_IMAGE, exr_template_files
+        if not exr_template_files():
+            self.skipTest("the AE template has not been made in this checkout")
+        self.generic()
+        out = self.root / "x-generic-AE"
+        export_paced(self.index, out, formats=["exr", "h264"])
+        self.assertTrue((out / EXR_TEMPLATE).is_file() and (out / EXR_TEMPLATE_IMAGE).is_file())
+        self.assertEqual(config(out)["exrTemplate"], EXR_TEMPLATE)
+        export_paced(self.index, self.root / "video-only", formats=["h264"])
+        self.assertFalse((self.root / "video-only" / "_ae").exists())
+        self.assertIsNone(config(self.root / "video-only")["exrTemplate"])
+
     def test_reexport_is_refused_after_raw_data_was_deleted(self):
         self.generic()
         out = self.root / "x-generic-AE"
