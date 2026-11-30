@@ -165,6 +165,20 @@ class Release07Tests(unittest.TestCase):
         self.assertFalse((self.root / "video-only" / "_ae").exists())
         self.assertIsNone(config(self.root / "video-only")["exrTemplate"])
 
+    def test_scan_cli_writes_the_list_to_a_file(self):
+        # The plugin keeps only the last 4096 characters of stdout; a real capture
+        # folder lists far more, so the list must come back in a file (0.7.0-dev bug).
+        import sys
+        from unittest import mock
+        import export_fan_ae
+        self.generic()
+        export_paced(self.index, self.root / ("x" * 120 + "-generic-AE"), formats=["h264"])
+        target = self.root / "list.json"
+        with mock.patch.object(sys, "argv", ["x", "--scan-exports", str(self.root), "--json-out", str(target)]):
+            export_fan_ae.main()
+        rows = json.loads(target.read_text(encoding="utf-8"))["exports"]
+        self.assertEqual([r["formats"] for r in rows], [["h264"]])
+
     def test_reexport_is_refused_after_raw_data_was_deleted(self):
         self.generic()
         out = self.root / "x-generic-AE"

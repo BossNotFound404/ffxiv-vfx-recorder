@@ -323,6 +323,7 @@ def main():
                      help="0.7: comma-separated exr,h264,prores (generic recordings; default exr)")
     cli.add_argument("--ffmpeg", help="0.7: ffmpeg.exe path or folder (default: search PATH and common folders)")
     cli.add_argument("--overwrite", action="store_true", help="0.7: with --add-formats, regenerate formats that exist")
+    cli.add_argument("--json-out", type=Path, help="0.7: with --scan-exports, write the JSON here (stdout is size-limited)")
     cli.add_argument("--exr-precision", choices=("half", "full"), default="half")
     crop = cli.add_mutually_exclusive_group()
     crop.add_argument("--crop", action="store_true",
@@ -356,7 +357,13 @@ def main():
         return
     if args.scan_exports:
         try:
-            print(json.dumps(scan_exports(args.scan_exports), ensure_ascii=False))
+            text = json.dumps(scan_exports(args.scan_exports), ensure_ascii=False)
+            if args.json_out:
+                temp = args.json_out.with_name(args.json_out.name + ".tmp")
+                temp.write_text(text, encoding="utf-8")
+                os.replace(temp, args.json_out)
+            else:
+                print(text)
         except OSError as exc:
             cli.exit(1, f"无法读取采集目录。{exc}\n")
         return

@@ -279,11 +279,19 @@ internal static class GenericSequence
 
     internal static async Task<ExportEntry[]> ScanExportsAsync(FileInfo? assembly, string folder, CancellationToken cancellation)
     {
-        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, ["--scan-exports", folder]), "扫描导出", cancellation)
-            .ConfigureAwait(false);
-        if (run.ExitCode != 0)
-            throw new InvalidDataException("无法扫描导出目录。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
-        using var doc = JsonDocument.Parse(LastLine(run.Output));
+        // The list can exceed the tool's bounded stdout, so it comes back in a file.
+        string list = Path.Combine(Path.GetTempPath(), $"vfxrecorder-scan-{Guid.NewGuid():N}.json");
+        byte[] bytes;
+        try
+        {
+            var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, ["--scan-exports", folder, "--json-out", list]),
+                "扫描导出", cancellation).ConfigureAwait(false);
+            if (run.ExitCode != 0)
+                throw new InvalidDataException("无法扫描导出目录。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+            bytes = ReadFile(list, 8 * 1024 * 1024);
+        }
+        finally { TryDelete(list); }
+        using var doc = JsonDocument.Parse(bytes);
         return doc.RootElement.GetProperty("exports").EnumerateArray().Select(e => new ExportEntry(
             ReadString(e, "folder") ?? "", ReadString(e, "name") ?? "", ReadString(e, "index") ?? "", ReadInt(e, "frames"),
             e.GetProperty("formats").EnumerateArray().Select(f => f.GetString() ?? "").Where(x => Array.IndexOf(AllFormats, x) >= 0).ToArray(),
