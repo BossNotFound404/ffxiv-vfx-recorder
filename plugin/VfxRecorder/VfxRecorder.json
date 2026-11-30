@@ -2,7 +2,7 @@
   "Author": "BossNotFound404",
   "Name": "VFX Recorder / 特效录制",
   "InternalName": "VfxRecorder",
-  "AssemblyVersion": "0.6.2.0",
+  "AssemblyVersion": "0.7.0.0",
   "DalamudApiLevel": 15,
   "CanUnloadAsync": false,
   "ApplicableVersion": "any",
