@@ -314,6 +314,23 @@ def inspect_index(path):
     return record, frequency, hashlib.sha256(raw).hexdigest()
 
 
+def move_with_retry(source, target, attempts=40, delay=0.25, replace=False):
+    """Rename a file or directory, retrying while Windows reports a transient lock.
+
+    Antivirus and indexing services briefly open freshly written files; renaming
+    their folder then fails with WinError 5 although nothing is wrong (0.7.0-dev
+    test: a 720-file EXR re-export). os.rename keeps "target must not exist".
+    """
+    for attempt in range(attempts):
+        try:
+            (os.replace if replace else os.rename)(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
 def verify_frame_size(path, frame):
     # 0.6: a frame may live in the recording's lossless .fanpack archive.
     escaped = path.exists() and path.resolve(strict=True).parent != path.parent.resolve()
@@ -581,7 +598,7 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
         for name, data in preview_files(report, times, GENERIC_IMPORTER if generic else DEFAULT_IMPORTER).items():
             (stage / name).parent.mkdir(parents=True, exist_ok=True)
             (stage / name).write_bytes(data)
-        stage.rename(destination)
+        move_with_retry(stage, destination)
     return report
 
 

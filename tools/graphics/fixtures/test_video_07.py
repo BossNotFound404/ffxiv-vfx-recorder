@@ -58,6 +58,25 @@ class LockedEncoderTests(unittest.TestCase):
         self.assertIn("不可用", reason)
 
 
+class MoveRetryTests(unittest.TestCase):
+    def test_transient_permission_error_is_retried(self):
+        from unittest import mock
+        import pack_fan_operations
+        calls = []
+
+        def flaky(source, target):
+            calls.append(source)
+            if len(calls) < 3:
+                raise PermissionError(5, "Access is denied")
+
+        with mock.patch.object(pack_fan_operations.os, "rename", flaky):
+            pack_fan_operations.move_with_retry("a", "b", delay=0)
+        self.assertEqual(len(calls), 3)
+        with mock.patch.object(pack_fan_operations.os, "rename", mock.Mock(side_effect=PermissionError(5, "x"))):
+            with self.assertRaises(PermissionError):
+                pack_fan_operations.move_with_retry("a", "b", attempts=2, delay=0)
+
+
 @unittest.skipIf(FFMPEG is None, "ffmpeg is not installed")
 class Release07Tests(unittest.TestCase):
     width, height = 32, 18  # 4:2:0 needs even dimensions

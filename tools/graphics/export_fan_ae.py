@@ -11,6 +11,7 @@ import time
 
 from fan_display_profile import InsufficientColorEvidence, resolve_profile
 from pack_fan_sequence import pack, read_index
+from pack_fan_operations import move_with_retry
 import raw_pack
 import video_layers
 
@@ -61,7 +62,7 @@ def export(index, output, replayer, adapter_index=None):
         (staged / "sequence.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         if output.exists():
             raise FileExistsError(output)
-        os.rename(staged, output)
+        move_with_retry(staged, output)
     return result
 
 
@@ -153,7 +154,7 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
                       processId=capture["processId"], sessionShot=capture["sessionShot"],
                       requestToken=capture["requestToken"], nativeIndexFile=index.name, importer=plugin_importer)
         (staged / "sequence.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        os.rename(staged, output)
+        move_with_retry(staged, output)
     if raw_action:
         # The export is complete and kept even if archiving the raw data fails;
         # raw_pack never deletes an original before its archive is verified.
@@ -266,15 +267,15 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
                     target = folder / rel
                     if target.exists():
                         (old / rel).parent.mkdir(parents=True, exist_ok=True)
-                        os.replace(target, old / rel)
+                        move_with_retry(target, old / rel)
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(work / "new" / rel, target)
+                    move_with_retry(work / "new" / rel, target)
                     moved.append(rel)
         except OSError:
             for rel in reversed(moved):
-                os.replace(folder / rel, work / "new" / rel)
+                move_with_retry(folder / rel, work / "new" / rel)
                 if (old / rel).exists():
-                    os.replace(old / rel, folder / rel)
+                    move_with_retry(old / rel, folder / rel)
             raise
         merged = dict(report)
         formats_now = [f for f in video_layers.ALL_FORMATS if f in set(present) | set(wanted)]
@@ -296,7 +297,7 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
             temp = folder / (name + ".tmp")
             temp.write_bytes(data)
-            os.replace(temp, folder / name)
+            move_with_retry(temp, folder / name, replace=True)
     return {"folder": str(folder), "added": wanted, "formats": formats_now, "note": note}
 
 
