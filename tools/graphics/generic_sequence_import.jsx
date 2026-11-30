@@ -72,7 +72,11 @@
         if (!remember || !apply) return false;
         var folder = null, ok = false;
         try {
-            folder = project.importFile(new ImportOptions(file));
+            // Importing the template project can raise a harmless warning about its
+            // working-space profile "None" (83 :: 0, AE 2025); it does not affect the result.
+            app.beginSuppressDialogs();
+            try { folder = project.importFile(new ImportOptions(file)); }
+            finally { app.endSuppressDialogs(false); }
             var template = null;
             for (var i = 1; i <= folder.numItems; i++) {
                 var item = folder.item(i);
