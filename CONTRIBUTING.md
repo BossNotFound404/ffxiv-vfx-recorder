@@ -4,7 +4,7 @@
 
 ## 卫月插件
 
-安装 .NET 10 SDK，准备同一发行版的 Dalamud API 15 程序集目录，其中应含 `Dalamud.dll` 和 `Dalamud.Bindings.ImGui.dll`。插件项目默认读取 `%APPDATA%\XIVLauncher\addon\Hooks\dev`，其他位置通过 `DalamudLibPath` 指定。参考构建使用 API 15.0.4.1。[Dalamud 插件开发指南](https://dalamud.dev/plugin-development/getting-started)
+安装 .NET 10 SDK，准备同一发行版的 Dalamud API 15 程序集目录，其中应含 `Dalamud.dll`、`Dalamud.Bindings.ImGui.dll` 和读取本地 AVFX 所需的 `Lumina.dll`。插件项目默认读取 `%APPDATA%\XIVLauncher\addon\Hooks\dev`，其他位置通过 `DalamudLibPath` 指定。参考构建使用 API 15.0.4.1。[Dalamud 插件开发指南](https://dalamud.dev/plugin-development/getting-started)
 
 ```powershell
 $api = 'D:\SDK\Dalamud-API15'
@@ -38,12 +38,14 @@ $env:PYTHONPATH = (Resolve-Path tools/graphics).Path
 .\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tools/graphics/fixtures
 .\.venv\Scripts\python.exe -m PyInstaller tools/graphics/GreenScreenFanExport.spec
 .\.venv\Scripts\python.exe -m PyInstaller tools/graphics/VfxTowerExport.spec
+.\.venv\Scripts\python.exe -m PyInstaller tools/graphics/VfxDrawReview.spec
 Copy-Item artifacts/replay/replay_draw_packet.exe dist/FanExport/
 .\dist\FanExport\GreenScreenFanExport.exe --help
 .\dist\TowerExport\VfxTowerExport.exe --help
+.\dist\DrawReview\VfxDrawReview.exe --help
 ```
 
-两份完整的输出目录 `dist/FanExport`、`dist/TowerExport` 放在插件 DLL 旁。各自目录里包含工具、运行库和记录协议版本及工具 SHA-256 的 JSON。保留它们的名称和目录结构，插件会在启动工具前核验协议。分发整理器时，请随附 wheel 自带的许可证、PyInstaller 启动器例外、Python 许可证，以及 `docs/windows-export-notices` 的补充声明。在安装包中将补充声明保存为 `third-party/`。
+将完整的 `dist/FanExport`、`dist/TowerExport`、`dist/DrawReview` 三个目录放在插件 DLL 旁。各目录包含工具、运行库和记录协议版本及工具 SHA-256 的 JSON。保留它们的名称和目录结构，插件会在启动工具前核验协议。分发整理器时，请随附 wheel 自带的许可证、PyInstaller 启动器例外、Python 许可证，以及 `docs/windows-export-notices` 的补充声明。在安装包中将补充声明保存为 `third-party/`。
 
 直接从源码整理现有记录时，只需安装 `requirements.txt` 内的依赖，然后运行：
 
@@ -55,6 +57,20 @@ Copy-Item artifacts/replay/replay_draw_packet.exe dist/FanExport/
 对于旧版中央取样蓝扇记录，把第一条命令的 `--paced-operations` 改成 `--replay-exe artifacts/replay/replay_draw_packet.exe`，保留同一次录制的绘制包及前后像素。
 
 ## 提交改动
+
+### 复查陌生 AVFX 的绘制诊断
+
+在 x64 Native Tools Command Prompt 中运行 `tools\graphics\fixtures\check_draw_identity.cmd artifacts\identity-check`，可在 Windows 的 D3D11 软件设备上核对着色器和视图编号、共享深度资源与绑定数量上限。运行前面的托管回归可核对旧版、缺项、混用扩展会话和外形相同的两个候选组。
+
+对于已能通过原始绘制逐字节回放的单笔样本，用回放器的 `--rgb-controls` 输出原混合黑、白、灰、绿及彩色图案。运行 `python tools/graphics/check_rgb_affine.py CONTROL_DIRECTORY` 检验逐通道的“底图 × 增益 + 相加层”。给出 `--original-before` 和 `--original-after` 可以额外对照同帧的原始像素。该工具按底图 Alpha 分开报告，输出固定 Alpha 的单笔 RGB 结果。完整动画、后处理与目标归属需要另外验证。
+
+### 报告问题与变更协议
+
+已保存的原生单笔冻结输入报告可用 `VfxDrawReview.exe conditional-review REPORT -o NEW_DIRECTORY` 复查。工具在原始适配器上回放并比较中央 RGBA16F 的全部字节，通过后发布 `receipt.json`。命令使用相邻、摘要与能力标记相符的回放器。源码提供 [GPU 夹具和离线拒绝测试](tools/graphics/fixtures/conditional_draw/README.md)。
+
+写模板的原始报告使用 `VfxDrawReview.exe stencil-review REPORT -o NEW_DIRECTORY`。此入口同时核对源文件、完整模板状态、预算预检、两次复位回放的颜色与全幅绘制后 D24S8，并从原始字节重新统计颜色和模板的变化。硬件复现及更改动态参考值的回归见[模板诊断夹具](tools/graphics/fixtures/conditional_stencil/README.md)。
+
+连续四帧回归使用自生成的三个活动绘制组，在真实 D3D11 Present 上核对时间、固定几何、整组原底及每帧的独立换底。运行方式见[四帧硬件回归](tools/graphics/fixtures/same_present_sequence/README.md)。测试驱动只随源码提供；操作面板与导出器读取本地采集器封存的文件。
 
 在 Issue 里写明工具版本、特效、分辨率、采样方式、错误文本，标明问题出现在会话识别、采集、整理还是 AE 导入。请用合成样例重现，提交前移除本机路径、会话令牌、游戏文件和第三方安装包。
 

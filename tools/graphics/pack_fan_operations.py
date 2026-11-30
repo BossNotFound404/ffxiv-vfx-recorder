@@ -7,14 +7,19 @@ import json
 import math
 from pathlib import Path
 import os
+import re
 import struct
+import time
 from tempfile import TemporaryDirectory
 
 import numpy as np
+import OpenEXR
 from PIL import Image
 
 from pack_rt0_exr import write_rgb
+import raw_pack
 from pack_terrain_fan import ASSET, ASSET_SHA256
+import video_layers
 
 
 HEADER = struct.Struct("<8s6I")
@@ -23,6 +28,11 @@ TILE = np.dtype([("id", "<u4"), ("samples", "<f2", (EDGE, EDGE, 8))])
 QPC_MAX = 2**63 - 1
 PRESENT_MAX = 2**32 - 1
 DEFAULT_IMPORTER = "导入全屏蓝扇.jsx"
+GENERIC_IMPORTER = "导入通用特效序列.jsx"
+GENERIC_SCHEMA = "generic-native-operation-sequence-v1"
+GENERIC_KEY = re.compile(r"[0-9a-f]{16}")
+EXR_TEMPLATE = "_ae/exr-linear-off-template.aep"
+EXR_TEMPLATE_IMAGE = "_ae/exr-linear-off-template.exr"
 
 
 def integer(row, key, lower, upper):
@@ -32,6 +42,34 @@ def integer(row, key, lower, upper):
     if type(value) is not int or not lower <= value <= upper:
         raise ValueError(f"Invalid {key}: {value}")
     return value
+
+
+def capture_count(record, limit):
+    budget = integer(record, "requestedFrames", 2, limit)
+    manual = record.get("manualStopMode", False)
+    if type(manual) is not bool:
+        raise ValueError("Invalid manual recording mode.")
+    if not manual:
+        return integer(record, "observedFrames", budget, budget)
+    if record.get("samplingMode") != "paced_qpc" or record.get("autoStart", False) is not False:
+        raise ValueError("Invalid manual capture schedule.")
+    count = integer(record, "observedFrames", 1, budget)
+    integer(record, "requestedFrameCount", budget, budget)
+    integer(record, "frameCount", count, count)
+    integer(record, "missingRequestedFrames", 0, 0)
+    if (record.get("stopReason") not in ("user", "limit") or
+            (record["stopReason"] == "limit" and count != budget) or type(record.get("matchedTarget")) is not bool):
+        raise ValueError("Manual capture finish metadata disagrees with the published frames.")
+    return count
+
+
+def target_draws(frame):
+    return sum(frame.get(key, 0) for key in ("coverageDraws", "screenDraws", "addDraws"))
+
+
+def require_visible_target(frames):
+    if not any(target_draws(frame) and frame["tileCount"] for frame in frames):
+        raise ValueError("所选帧内没有可见的目标特效。请扩大首尾范围，或在目标特效出现时重新录制。")
 
 
 def preview_timing(frames, frequency, fps):
@@ -74,7 +112,49 @@ def preview_metadata(record, frames, frequency, fps):
     }
 
 
+def exr_template_files():
+    """The AE template whose EXR item is interpreted with linear light off (0.7)."""
+    folder = Path(__file__).with_name("ae")
+    files = {EXR_TEMPLATE: folder / Path(EXR_TEMPLATE).name, EXR_TEMPLATE_IMAGE: folder / Path(EXR_TEMPLATE_IMAGE).name}
+    return {rel: path.read_bytes() for rel, path in files.items()} if all(p.is_file() for p in files.values()) else {}
+
+
+def generic_preview_files(report, times, importer):
+    """0.7 generic importer: EXR and/or H.264 / ProRes dual videos."""
+    w, h, fps = report["width"], report["height"], report["outputFps"]
+    mapping = report["timelineSourceIndices"]
+    formats = report.get("formats", ["exr"])
+    template = exr_template_files() if "exr" in formats else {}
+    config = {"width": w, "height": h, "previewFps": fps, "previewFrames": len(mapping),
+              "duration": len(mapping) / fps, "times": times, "formats": formats,
+              "exr": {"multiply": "01-multiply/multiply_000001.exr", "add": "02-add/add_000001.exr"} if "exr" in formats else None,
+              "video": {fmt: video_layers.video_paths(fmt) for fmt in formats if fmt in video_layers.VIDEO_FORMATS},
+              "exrTemplate": EXR_TEMPLATE if template else None}
+    if report["previewTiming"] == "native_schedule_slots":
+        config.update(sourceFps=report["previewGrid"]["rate"], timelineSourceIndices=mapping)
+    names = {"exr": "EXR 序列（01-multiply、02-add）", "h264": "H.264 双视频（03-video 中的 .mp4）",
+             "prores": "ProRes 4444 双视频（03-video 中的 .mov）"}
+    guide = (f"本目录包含：{'、'.join(names[f] for f in formats)}。画面 {w}×{h}，{fps} fps。\n\n"
+             f"After Effects：选「文件 › 脚本 › 运行脚本文件」，运行「{importer}」。脚本会建立合成，"
+             "并把工程设为「工作色彩空间：无、不线性化、不用 1.0 灰度系数混合」（已有工程会先询问）。"
+             "EXR 会自动设为「线性光：关」；若自动设置失败，脚本会提示手动修改。\n\n"
+             "其他软件（Premiere、DaVinci 等）使用双视频：把 multiply 放在你的画面之上并设为「正片叠底 / 相乘」，"
+             "add 放在最上层并设为「相加 / 线性减淡（添加）」。不要用「滤色」代替「相加」。\n\n"
+             "图层记录的是游戏后处理之前的颜色，按屏幕值直接合成即可，与游戏画面的观感基本一致。"
+             "视频把超过 1 的高光截断为白色，需要完整精度时请导出 EXR。\n")
+    files = {
+        "sequence.json": json.dumps(report, indent=2, allow_nan=False).encode("utf-8") + b"\n",
+        importer: Path(__file__).with_name("generic_sequence_import.jsx").read_text(encoding="utf-8-sig")
+        .replace("/*__CAPTURE_CONFIG__*/ null", json.dumps(config, ensure_ascii=False)).encode("utf-8-sig"),
+        "导入说明.txt": guide.encode("utf-8-sig"),
+    }
+    files.update(template)
+    return files
+
+
 def preview_files(report, times, importer):
+    if importer == GENERIC_IMPORTER:
+        return generic_preview_files(report, times, importer)
     w, h, fps = report["width"], report["height"], report["outputFps"]
     mapping = report["timelineSourceIndices"]
     config = {"width": w, "height": h, "previewFps": fps, "previewFrames": len(mapping),
@@ -89,7 +169,9 @@ def preview_files(report, times, importer):
     guide = (f"采样范围 {w}×{h}。在 AE 中运行「{importer}」。"
              f"逐帧合成保留全部 {len(report['sourceFrames'])} 张原帧。{timing}"
              "可在逐帧合成底部加入自己的背景。时间线自上而下放 Add（相加）、Multiply（相乘）和你的底图。"
-             "Multiply 已包含逐帧暗底，coverage 目录用于单独查看遮挡。"
+             + ("Multiply 已包含逐帧暗底，coverage 目录用于单独查看遮挡。" if report.get("coverageWritten", True)
+                else "Multiply 已包含逐帧暗底。")
+             + ("每张 EXR 只保存特效所在区域，画布仍为全尺寸，导入 AE 后位置不变。" if report.get("exrCrop") else "") +
              "素材记录游戏后处理前的线性光，游戏画面中的辉光和色调映射会影响最终外观。\n")
     return {
         "sequence.json": json.dumps(report, indent=2, allow_nan=False).encode("utf-8") + b"\n",
@@ -112,13 +194,39 @@ def inspect_paced_schedule(record, frames, first, arm_qpc, frequency):
     if not isinstance(ledger, list) or len(ledger) != observed:
         raise ValueError("The paced capture Present ledger is incomplete.")
 
+    auto_start = record.get("autoStart", False)
+    if type(auto_start) is not bool or (not auto_start and ("triggerPresent" in record or "requestPresent" in record)):
+        raise ValueError("Invalid automatic trigger metadata.")
+    fan_preroll = auto_start and record.get("schema") == "fan-native-operation-sequence-v2"
+    if auto_start:
+        integer(record, "requestPresent", 1, first - (1 if fan_preroll else 2))
+        trigger = first + int(fan_preroll)
+        integer(record, "triggerPresent", trigger, trigger)
+        if fan_preroll:
+            if len(frames) < 3 or frames[0]["tileCount"] or frames[1]["present"] != trigger:
+                raise ValueError("The automatic fan capture lacks its measured leading neutral frame or first draw.")
+            roles = ("coverageDraws", "screenDraws", "addDraws")
+            for role in roles:
+                integer(frames[0], role, 0, 0)
+            if not sum(integer(frames[1], role, 0, PRESENT_MAX) for role in roles):
+                raise ValueError("No supported fan draw was recorded at the trigger Present.")
+        elif not frames[0].get("towerDrawMask") or not record.get("towerGroupFrames"):
+            raise ValueError("The automatic tower capture has no confirmed ordered draw group.")
+        elif not any(frame["tileCount"] for frame in frames):
+            raise ValueError("The triggered tower produced no visible pixels during the recording.")
+
+    phase_qpc, phase_slot = arm_qpc, 0
     previous_qpc, last_slot, selected = arm_qpc, -1, 0
     for i, row in enumerate(ledger):
         present = integer(row, "present", first + i, first + i)
         qpc = integer(row, "qpc", previous_qpc + 1, min(arm_qpc + max_elapsed, QPC_MAX))
         # The capture is armed for the next draw interval, so scheduling uses
         # the previous Present's QPC. The selected frame keeps its own QPC.
-        eligible_slot = (previous_qpc - arm_qpc + tolerance) * rate // frequency
+        if fan_preroll and i == 1:
+            # The draw detector observes every Present before the first draw.
+            # Force that actual interval onto slot one, even above 60 game FPS.
+            phase_qpc, phase_slot = previous_qpc, 1
+        eligible_slot = phase_slot + (previous_qpc - phase_qpc + tolerance) * rate // frequency
         expected_slot = eligible_slot if eligible_slot > last_slot else None
         slot = row.get("scheduleSlot")
         if ("scheduleSlot" not in row or (slot is not None and type(slot) is not int)
@@ -143,7 +251,16 @@ def inspect_paced_schedule(record, frames, first, arm_qpc, frequency):
 def inspect_index(path):
     raw = path.read_bytes()
     record = json.loads(raw)
-    if (record.get("schema") != "fan-native-operation-sequence-v2"
+    generic = record.get("schema") == GENERIC_SCHEMA
+    if generic:
+        keys = record.get("genericKeys")
+        if (record.get("captureExtent") != "full_target" or record.get("status") != "complete"
+                or not isinstance(keys, list) or not 1 <= len(keys) <= 16 or len(set(keys)) != len(keys)
+                or not all(isinstance(k, str) and GENERIC_KEY.fullmatch(k) for k in keys)
+                or record.get("layerModel") != "affine_rgb_black_white_plates_gray_check"
+                or not record.get("manualStopMode")):
+            raise ValueError("Expected a complete full-viewport native generic operation recording.")
+    elif (record.get("schema") != "fan-native-operation-sequence-v2"
             or record.get("captureExtent") != "full_target" or record.get("status") != "complete"
             or (record.get("asset"), record.get("assetSha256")) != (ASSET, ASSET_SHA256)):
         raise ValueError("Expected a complete full-viewport native blue-fan operation recording.")
@@ -152,9 +269,8 @@ def inspect_index(path):
     if w * h > 2560 * 1440:
         raise ValueError("Unexpected native pixel count.")
     grid_size = math.ceil(w / EDGE) * math.ceil(h / EDGE)
-    count = integer(record, "requestedFrames", 2, 360)
+    count = capture_count(record, 360)
     frames = record.get("frames")
-    integer(record, "observedFrames", count, count)
     integer(record, "faultPresent", 0, 0)
     if not isinstance(frames, list) or len(frames) != count:
         raise ValueError("Frames are missing or a native capture fault was recorded.")
@@ -164,11 +280,21 @@ def inspect_index(path):
     mode = record.get("samplingMode", "native_every_present")
     if mode not in ("native_every_present", "paced_qpc"):
         raise ValueError(f"Unsupported native sampling mode: {mode}")
+    if record.get("autoStart") and mode != "paced_qpc":
+        raise ValueError("An automatic fan capture requires its paced trigger ledger.")
     if mode == "native_every_present" and any(key in record for key in
                                              ("sampleGrid", "observedGamePresents", "observedPresents")):
         raise ValueError("An every-Present recording cannot contain a paced capture ledger.")
     for i, frame in enumerate(frames):
         tile_count = integer(frame, "tileCount", 0, grid_size)
+        if record.get("manualStopMode"):
+            for role in ("coverageDraws", "screenDraws", "addDraws"):
+                integer(frame, role, 0, PRESENT_MAX)
+            if generic and (integer(frame, "genericDraws", 0, PRESENT_MAX) != frame["addDraws"]
+                            or type(frame.get("affineMismatch")) is not bool):
+                raise ValueError(f"Invalid generic draw ledger at source frame {i}.")
+            if tile_count and not target_draws(frame):
+                raise ValueError("A visible manual frame has no matching fan draws.")
         ticks = integer(frame, "qpc", previous + 1, QPC_MAX)
         present = integer(frame, "present", first, PRESENT_MAX)
         integer(frame, "index", i, i)
@@ -178,6 +304,8 @@ def inspect_index(path):
                 or frame["bytes"] != HEADER.size + tile_count * TILE.itemsize):
             raise ValueError(f"Invalid identity, geometry or payload size at source frame {i}.")
         previous = ticks
+    if record.get("manualStopMode") and record["matchedTarget"] != any(map(target_draws, frames)):
+        raise ValueError("Manual target identification disagrees with the recorded fan draws.")
     if mode == "paced_qpc":
         inspect_paced_schedule(record, frames, first, arm_qpc, frequency)
         for frame in frames:
@@ -186,18 +314,94 @@ def inspect_index(path):
     return record, frequency, hashlib.sha256(raw).hexdigest()
 
 
+def move_with_retry(source, target, attempts=40, delay=0.25, replace=False):
+    """Rename a file or directory, retrying while Windows reports a transient lock.
+
+    Antivirus and indexing services briefly open freshly written files; renaming
+    their folder then fails with WinError 5 although nothing is wrong (0.7.0-dev
+    test: a 720-file EXR re-export). os.rename keeps "target must not exist".
+    """
+    for attempt in range(attempts):
+        try:
+            (os.replace if replace else os.rename)(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
 def verify_frame_size(path, frame):
-    try:
-        valid = path.resolve(strict=True).parent == path.parent.resolve() and path.stat().st_size == frame["bytes"]
-    except FileNotFoundError:
-        valid = False
-    if not valid:
+    # 0.6: a frame may live in the recording's lossless .fanpack archive.
+    escaped = path.exists() and path.resolve(strict=True).parent != path.parent.resolve()
+    if escaped or raw_pack.frame_size(path) != frame["bytes"]:
         raise ValueError(f"Missing or mismatched frame payload: {path.name}")
 
 
-def decode_frame(path, frame, w, h):
+def peak_memory_bytes():
+    """Peak resident memory of this process (for the 0.6 performance record)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+            counters = Counters()
+            counters.cb = ctypes.sizeof(Counters)
+            psapi = ctypes.WinDLL("psapi")
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            if psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return int(counters.PeakWorkingSetSize)
+            return None
+        import resource
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+    except (OSError, AttributeError, ImportError, ValueError):
+        return None
+
+
+def write_layer(path, values, identity, precision="half", crop=True):
+    """Write one RGB EXR layer and verify it reads back exactly.
+
+    precision "half" stores 16-bit floats (Add is already half on the GPU, so it
+    is lossless; Multiply is rounded to half). "full" keeps float32 like 0.5.2.
+    crop stores only the bounding box of pixels that differ from the neutral
+    value (1 for Multiply, 0 for Add); the display window stays full size, so
+    the layer keeps its canvas position in AE.
+    Returns (stored_pixels, data_window) for the export record.
+    """
+    pixels = values.astype(np.float16 if precision == "half" else np.float32)
+    h, w = pixels.shape[:2]
+    x0, y0, x1, y1 = 0, 0, w - 1, h - 1
+    if crop:
+        ys, xs = np.nonzero(np.any(pixels != identity, axis=2))
+        if len(ys):
+            x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+        else:
+            x0 = y0 = x1 = y1 = 0
+        pixels = np.ascontiguousarray(pixels[y0:y1 + 1, x0:x1 + 1])
+    header = {"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.scanlineimage,
+              "dataWindow": (np.array([x0, y0], np.int32), np.array([x1, y1], np.int32)),
+              "displayWindow": (np.array([0, 0], np.int32), np.array([w - 1, h - 1], np.int32))}
+    with OpenEXR.File(header, {"RGB": pixels}) as image:
+        image.write(str(path))
+    with OpenEXR.File(str(path)) as image:
+        same = np.array_equal(pixels, image.channels()["RGB"].pixels)
+        window = [int(v) for corner in image.header()["dataWindow"] for v in corner]
+    if not same or window != [x0, y0, x1, y1]:
+        raise ValueError(f"{path.name} failed the EXR round trip.")
+    return pixels.shape[0] * pixels.shape[1], [x0, y0, x1, y1]
+
+
+def read_tiles(path, frame, w, h):
     verify_frame_size(path, frame)
-    raw = path.read_bytes()
+    raw = raw_pack.frame_bytes(path)
     expected = (b"FANOP002", w, h, EDGE, frame["tileCount"], frame["index"], frame["present"])
     if len(raw) != frame["bytes"] or HEADER.unpack_from(raw) != expected:
         raise ValueError(f"Frame header disagrees with the index: {path.name}")
@@ -206,6 +410,13 @@ def decode_frame(path, frame, w, h):
     ids = records["id"]
     if np.any(ids >= tiles_x * tiles_y) or len(np.unique(ids)) != len(ids):
         raise ValueError(f"Invalid tile IDs in {path.name}")
+    return records, hashlib.sha256(raw).hexdigest()
+
+
+def decode_frame(path, frame, w, h):
+    records, digest = read_tiles(path, frame, w, h)
+    ids = records["id"]
+    tiles_x, tiles_y = math.ceil(w / EDGE), math.ceil(h / EDGE)
     # Keep the full spatial extent. Zero emission and unit transmission/gain
     # are the native neutral values for every omitted tile.
     canvas = np.empty((tiles_y * EDGE, tiles_x * EDGE, 8), np.float16)
@@ -213,7 +424,11 @@ def decode_frame(path, frame, w, h):
     canvas[..., 7] = 15
     blocks = canvas.reshape(tiles_y, EDGE, tiles_x, EDGE, 8).swapaxes(1, 2)
     blocks[ids // tiles_x, ids % tiles_x] = records["samples"]
-    pixels = canvas[:h, :w]
+    emission, gain, transmission = decode_samples(canvas[:h, :w], path)
+    return emission, gain, transmission, digest
+
+
+def decode_samples(pixels, path):
     if not np.isfinite(pixels).all():
         raise ValueError(f"Nonfinite native sample in {path.name}")
     flags = pixels[..., 7].astype(np.uint8)
@@ -226,13 +441,14 @@ def decode_frame(path, frame, w, h):
     transmission = controls[..., 0]
     if np.any(transmission < 0) or np.any(transmission > 1):
         raise ValueError(f"Invalid native coverage in {path.name}")
-    return pixels[..., :3], controls[..., 1:], transmission, hashlib.sha256(raw).hexdigest()
+    return pixels[..., :3], controls[..., 1:], transmission
 
 
-def cycle_bounds(frames):
+def cycle_bounds(frames, *, first_only=False):
     """Choose one run with measured neutral frames on both sides."""
     candidates = []
     start = None
+    roles = ("coverageDraws", "screenDraws", "addDraws")
     for i, frame in enumerate(frames):
         if frame["tileCount"] > 0:
             if start is None:
@@ -240,47 +456,104 @@ def cycle_bounds(frames):
         elif start is not None:
             if start > 0:
                 group = frames[start:i]
-                roles = ("coverageDraws", "screenDraws", "addDraws")
                 if all(any(f.get(role, 0) for f in group) for role in roles):
                     candidates.append((sum(f["tileCount"] for f in group), start - 1, i))
+            if first_only:
+                break
             start = None
+        elif first_only and i > 1 and not any(frame.get(role, 0) for role in roles):
+            # The trigger draw and its successors disappeared without any
+            # visible contribution. Do not borrow a later cast of the asset.
+            break
     if not candidates:
         raise ValueError("No whole fan cycle with neutral frames before and after all three draw roles.")
     _, first, last = max(candidates)
     return first, last
 
 
-def export(index, destination, fps, whole_cycle=False):
+def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
+           precision="half", crop=False, coverage=False, progress=None, formats=("exr",), ffmpeg=None):
+    if precision not in ("half", "full"):
+        raise ValueError("EXR precision must be half or full.")
+    formats = video_layers.parse_formats(",".join(formats))
+    videos = [f for f in formats if f in video_layers.VIDEO_FORMATS]
+    started = time.perf_counter()
     index = index.resolve(strict=True)
     destination = destination.absolute()
     record, frequency, index_hash = inspect_index(index)
     if destination.exists() or not 1 <= fps <= 99:
         raise ValueError("Choose a new directory and an AE preview frame rate from 1 to 99.")
+    if videos and record["schema"] != GENERIC_SCHEMA:
+        raise ValueError("视频导出只用于通用录制。")
+    if videos and ffmpeg is None:
+        raise ValueError("视频导出需要 ffmpeg。")
     frames = record["frames"]
-    first, last = cycle_bounds(frames) if whole_cycle else (0, len(frames) - 1)
+    if first is not None or last is not None:
+        whole_cycle = False
+    if whole_cycle:
+        first, last = cycle_bounds(frames, first_only=record.get("autoStart") is True)
+    else:
+        first = 0 if first is None else first
+        last = len(frames) - 1 if last is None else last
+        if type(first) is not int or type(last) is not int or not 0 <= first <= last < len(frames):
+            raise ValueError("所选首尾帧超出本次录制的范围。")
     frames = frames[first:last + 1]
+    if record.get("manualStopMode") or record.get("samplingMode") == "paced_qpc":
+        require_visible_target(frames)
     w, h = record["fullTargetWidth"], record["fullTargetHeight"]
     times, timing_fields = preview_metadata(record, frames, frequency, fps)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    exr = "exr" in formats
+    # 0.7: videos play in real time, so each source frame is repeated for every
+    # preview tick that holds it (the EXR importer does the same with time remapping).
+    mapping = timing_fields["timelineSourceIndices"]
+    repeats = [0] * len(frames)
+    for source in mapping:
+        repeats[source] += 1
     with TemporaryDirectory(prefix=".fanop-", dir=destination.parent) as work:
         stage = Path(work) / "sequence"
-        for folder in ("01-multiply", "02-add", "coverage"):
+        stage.mkdir(parents=True)
+        for folder in (("01-multiply", "02-add") if exr else ()) + (("coverage",) if coverage else ()):
             (stage / folder).mkdir(parents=True)
         source_evidence = []
-        for i, frame in enumerate(frames):
-            emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
-            sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
-            if record.get("samplingMode") == "paced_qpc":
-                sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
-            source_evidence.append(sample)
-            tag = f"{i+1:06}"
-            write_rgb(stage / "01-multiply" / f"multiply_{tag}.exr", gain)
-            write_rgb(stage / "02-add" / f"add_{tag}.exr", emission)
-            alpha = np.rint((1 - trans) * 65535).astype(np.uint16)
-            Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
+        windows = {"multiply": [], "add": []}
+        stored = 0
+        writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage) if videos else None
+        try:
+            for i, frame in enumerate(frames):
+                emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
+                sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
+                if record.get("samplingMode") == "paced_qpc":
+                    sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
+                source_evidence.append(sample)
+                tag = f"{i+1:06}"
+                if exr:
+                    n, window = write_layer(stage / "01-multiply" / f"multiply_{tag}.exr", gain, 1.0, precision, crop)
+                    stored += n
+                    windows["multiply"].append(window)
+                    n, window = write_layer(stage / "02-add" / f"add_{tag}.exr", emission, 0.0, precision, crop)
+                    stored += n
+                    windows["add"].append(window)
+                if writers:
+                    writers.write(gain, emission, repeats[i])
+                if coverage:
+                    alpha = np.rint(np.clip(1 - trans, 0, 1) * 65535).astype(np.uint16)
+                    Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
+                if progress:
+                    progress("export", i + 1, len(frames))
+            if writers:
+                if progress:
+                    progress("video", 1, 1)
+                video_summary = writers.close(len(mapping))
+        except BaseException:
+            if writers:
+                writers.abort()
+            raise
         if hashlib.sha256(index.read_bytes()).hexdigest() != index_hash:
             raise ValueError("The source index changed during export.")
-        report = {"format": "full-native-fan-ae-v2", "width": w, "height": h, "outputFps": fps,
+        generic = record["schema"] == GENERIC_SCHEMA
+        report = {"format": "full-native-generic-ae-v1" if generic else "full-native-fan-ae-v2",
+                  "width": w, "height": h, "outputFps": fps,
                   "host": record["hostExecutable"], "nativeIndex": index.name, "nativeIndexSha256": index_hash,
                   "recordedFrames": record["observedFrames"], "sourceRangeInclusive": [first, last],
                   "wholeCycle": whole_cycle,
@@ -288,13 +561,44 @@ def export(index, destination, fps, whole_cycle=False):
                   "qpcFrequency": frequency, "sourceFrames": source_evidence, **timing_fields,
                   "formula": "linear RGBA16F scene RGB (before game post) approximated by background * Multiply + Add. "
                              "Coverage PNG is a separate measurement; the Multiply pass already includes dark backing."}
+        output_bytes = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
+        report.update(exrPrecision=precision, exrCrop=crop, coverageWritten=coverage,
+                      dataWindows=windows,
+                      performance={"exportSeconds": round(time.perf_counter() - started, 3),
+                                   "peakMemoryBytes": peak_memory_bytes(), "imageBytes": output_bytes,
+                                   "storedPixelFraction": round(stored / (2 * len(frames) * w * h), 4)})
+        if precision == "half":
+            report["formula"] += " 0.6: EXR layers are stored as half floats (Add exactly; Multiply rounded to half)."
+        if crop:
+            report["formula"] += " Each EXR stores only its non-neutral bounding box (dataWindow) on the full display window."
         if report["samplingMode"] == "paced_qpc":
             report.update(sampleGrid=record["sampleGrid"], observedGamePresents=record["observedGamePresents"],
                           intentionalUnselectedPresents=record["observedGamePresents"] - record["observedFrames"],
                           observedPresents=record["observedPresents"])
-        for name, data in preview_files(report, times, DEFAULT_IMPORTER).items():
+        if record.get("autoStart"):
+            report.update(autoStart=True, requestPresent=record["requestPresent"], triggerPresent=record["triggerPresent"])
+        if record.get("manualStopMode"):
+            report.update(manualStopMode=True, stopReason=record["stopReason"], requestedFrames=record["requestedFrames"])
+        if generic:
+            # The gray plate is an independent per-frame check of the affine
+            # model; flagged frames stay in the sequence and are listed.
+            report.update(genericKeys=record["genericKeys"], layerModel=record["layerModel"],
+                          affineMismatchSourceFrames=[f["index"] for f in frames if f["affineMismatch"]],
+                          formula="linear scene RGB (before game post) = background * Multiply + Add, measured by "
+                                  "replaying the selected draws with the game's own blend state onto black and white "
+                                  "plates; coverage PNG is an approximate preview (1 - mean Multiply).")
+            # 0.7: formats are chosen independently; videos hold display values
+            # clipped to [0, 1] (see video_layers.py for the locked encoder).
+            report.update(formats=formats, previewSourceTimes=times)
+            if not exr:
+                report.update(exrPrecision=None, dataWindows=None)
+            if videos:
+                report.update(video=video_summary, videoClippedPixels=writers.clipped,
+                              ffmpeg={"path": str(ffmpeg), "version": video_layers.ffmpeg_version(ffmpeg)})
+        for name, data in preview_files(report, times, GENERIC_IMPORTER if generic else DEFAULT_IMPORTER).items():
+            (stage / name).parent.mkdir(parents=True, exist_ok=True)
             (stage / name).write_bytes(data)
-        stage.rename(destination)
+        move_with_retry(stage, destination)
     return report
 
 
@@ -310,7 +614,7 @@ def refresh_paced_preview(index, destination, backup):
         raise ValueError("The existing export must match the original paced capture index.")
     source = record["frames"]
     first, last = report["sourceRangeInclusive"]
-    if type(first) is not int or type(last) is not int or not 0 <= first < last < len(source):
+    if type(first) is not int or type(last) is not int or not 0 <= first <= last < len(source):
         raise ValueError("Unexpected source range in the existing export.")
     frames = source[first:last + 1]
     if ((report["width"], report["height"]) != (record["fullTargetWidth"], record["fullTargetHeight"])
@@ -319,10 +623,12 @@ def refresh_paced_preview(index, destination, backup):
     for source_frame, saved in zip(frames, report["sourceFrames"]):
         keys = ("index", "present", "qpc", "scheduleSlot", "selectionQpc")
         if (any(saved.get(key) != source_frame[key] for key in keys)
-                or sha256_file(index.parent / source_frame["file"]) != saved.get("sha256")):
+                or hashlib.sha256(raw_pack.frame_bytes(index.parent / source_frame["file"])).hexdigest() != saved.get("sha256")):
             raise ValueError("An existing export frame disagrees with its native capture.")
-    for folder, prefix, ext in (("01-multiply", "multiply", "exr"), ("02-add", "add", "exr"),
-                                ("coverage", "coverage", "png")):
+    layers = [("01-multiply", "multiply", "exr"), ("02-add", "add", "exr")]
+    if report.get("coverageWritten", True):
+        layers.append(("coverage", "coverage", "png"))
+    for folder, prefix, ext in layers:
         expected = {f"{prefix}_{i + 1:06}.{ext}" for i in range(len(frames))}
         actual = {p.name for p in (destination / folder).glob(f"*.{ext}") if p.is_file() and p.stat().st_size > 0}
         if actual != expected:

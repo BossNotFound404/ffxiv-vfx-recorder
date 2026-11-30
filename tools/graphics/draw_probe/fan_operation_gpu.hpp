@@ -12,6 +12,9 @@ constexpr unsigned fan_operation_ring_size = 8;
 constexpr char fan_operation_compact_shader[] = R"(
 Texture2D<float4> emission : register(t0);
 Texture2D<float4> gain : register(t1);
+#ifdef GENERIC_AFFINE
+Texture2D<float4> middle : register(t2);
+#endif
 RWByteAddressBuffer output : register(u0);
 groupshared uint active;
 groupshared uint tile_slot;
@@ -25,6 +28,18 @@ void main(uint3 pixel : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane
     if (pixel.x < width && pixel.y < height) {
         e = emission.Load(int3(pixel.xy, 0));
         g = gain.Load(int3(pixel.xy, 0));
+#ifdef GENERIC_AFFINE
+        // Plate 0 started black, plate 1 white, plate 2 mid gray. The same
+        // original blend equation ran on all three. An affine destination
+        // response satisfies p2 = 0.5 * (p0 + p1).
+        const float3 m = g.rgb - e.rgb;
+        const float3 check = middle.Load(int3(pixel.xy, 0)).rgb;
+        const float3 residual = abs(check - 0.5 * (e.rgb + g.rgb));
+        if (any(residual > 0.001 + 0.001 * abs(g.rgb)))
+            output.InterlockedOr(4, 2);
+        e = float4(e.rgb, saturate(dot(m, float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))));
+        g = float4(m, 1);
+#endif
     }
     if (any(e != float4(0, 0, 0, 1)) || any(g != float4(1, 1, 1, 1)))
         InterlockedOr(active, 1);
@@ -56,6 +71,10 @@ struct fan_operation_readback_slot {
 struct fan_operation_gpu {
     ComPtr<ID3D11Device> device;
     std::array<ComPtr<ID3D11RenderTargetView>, 2> controls;
+    // Generic affine sessions add a mid-gray plate that checks the measured
+    // destination response. Fan and tower sessions never create it.
+    ComPtr<ID3D11RenderTargetView> middle_control;
+    bool generic = false;
     std::array<ComPtr<ID3D11BlendState>, 4> emission_blends;
     std::array<ComPtr<ID3D11BlendState>, 2> gain_blends;
     ComPtr<ID3D11Texture2D> depth;
@@ -76,7 +95,7 @@ struct fan_operation_gpu {
         return SUCCEEDED(device->CreateBlendState(&desc, &state));
     }
 
-    const char *prepare(ID3D11DeviceContext *context, unsigned w, unsigned h) {
+    const char *prepare(ID3D11DeviceContext *context, unsigned w, unsigned h, bool generic_affine = false) {
         static_assert(fan_operation_tile_bytes == 4100 && fan_operation_tile_edge == 16 &&
                       fan_operation_status_bytes == 8);
         width = w;
@@ -98,11 +117,13 @@ struct fan_operation_gpu {
         texture.Format = format;
         texture.SampleDesc.Count = 1;
         texture.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        std::array<ComPtr<ID3D11ShaderResourceView>, 2> inputs;
-        for (size_t i = 0; i < controls.size(); ++i) {
+        generic = generic_affine;
+        std::array<ComPtr<ID3D11ShaderResourceView>, 3> inputs;
+        for (size_t i = 0; i < (generic ? 3u : 2u); ++i) {
             ComPtr<ID3D11Texture2D> control;
+            auto &view = i < controls.size() ? controls[i] : middle_control;
             if (FAILED(device->CreateTexture2D(&texture, nullptr, &control)) ||
-                FAILED(device->CreateRenderTargetView(control.Get(), nullptr, &controls[i])) ||
+                FAILED(device->CreateRenderTargetView(control.Get(), nullptr, &view)) ||
                 FAILED(device->CreateShaderResourceView(control.Get(), nullptr, &inputs[i])))
                 return "operation_control_texture_failed";
         }
@@ -116,8 +137,9 @@ struct fan_operation_gpu {
 
         ComPtr<ID3DBlob> bytecode;
         ComPtr<ID3D11ComputeShader> shader;
+        const D3D_SHADER_MACRO generic_macros[] = {{"GENERIC_AFFINE", "1"}, {nullptr, nullptr}};
         if (FAILED(D3DCompile(fan_operation_compact_shader, sizeof(fan_operation_compact_shader) - 1,
-                              "fan_operation_compact", nullptr, nullptr, "main", "cs_5_0",
+                              "fan_operation_compact", generic ? generic_macros : nullptr, nullptr, "main", "cs_5_0",
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, nullptr)) ||
             FAILED(device->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, &shader)))
             return "operation_compact_shader_failed";
@@ -138,7 +160,7 @@ struct fan_operation_gpu {
         staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         auto status = staging;
         status.ByteWidth = fan_operation_status_bytes;
-        ID3D11ShaderResourceView *views[] = {inputs[0].Get(), inputs[1].Get()};
+        ID3D11ShaderResourceView *views[] = {inputs[0].Get(), inputs[1].Get(), inputs[2].Get()};
         for (auto &slot : ring) {
             if (FAILED(device->CreateBuffer(&buffer, nullptr, &slot.packed)) ||
                 FAILED(device->CreateBuffer(&status, nullptr, &slot.status)) ||
@@ -154,7 +176,7 @@ struct fan_operation_gpu {
             const UINT zeros[4]{};
             deferred_context->ClearUnorderedAccessViewUint(counter.Get(), zeros);
             deferred_context->CSSetShader(shader.Get(), nullptr, 0);
-            deferred_context->CSSetShaderResources(0, 2, views);
+            deferred_context->CSSetShaderResources(0, generic ? 3 : 2, views);
             deferred_context->CSSetUnorderedAccessViews(0, 1, output.GetAddressOf(), nullptr);
             deferred_context->Dispatch(tiles_x, tiles_y, 1);
             ID3D11UnorderedAccessView *none = nullptr;
@@ -262,6 +284,111 @@ struct fan_operation_gpu {
         source_id = identity;
         // Leave the original draw to the wrapper. The original query values,
         // depth and stencil get exactly one application of the game's state.
+        return nullptr;
+    }
+
+    // RGB destination response must be affine for black/white plates to
+    // determine it, and must not read destination alpha because the plates
+    // do not carry the game's alpha channel.
+    static const char *affine_rgb_fault(const D3D11_BLEND_DESC &desc) {
+        if (desc.AlphaToCoverageEnable) return "generic_unsupported_alpha_to_coverage";
+        const auto &b = desc.RenderTarget[0];
+        if (!b.BlendEnable) return nullptr;
+        const auto dest_free = [](D3D11_BLEND f) {
+            switch (f) {
+            case D3D11_BLEND_ZERO: case D3D11_BLEND_ONE: case D3D11_BLEND_SRC_COLOR: case D3D11_BLEND_INV_SRC_COLOR:
+            case D3D11_BLEND_SRC_ALPHA: case D3D11_BLEND_INV_SRC_ALPHA: case D3D11_BLEND_BLEND_FACTOR:
+            case D3D11_BLEND_INV_BLEND_FACTOR: case D3D11_BLEND_SRC1_COLOR: case D3D11_BLEND_INV_SRC1_COLOR:
+            case D3D11_BLEND_SRC1_ALPHA: case D3D11_BLEND_INV_SRC1_ALPHA: return true;
+            default: return false;
+            }
+        };
+        if (b.BlendOp != D3D11_BLEND_OP_ADD && b.BlendOp != D3D11_BLEND_OP_SUBTRACT &&
+            b.BlendOp != D3D11_BLEND_OP_REV_SUBTRACT) return "generic_unsupported_min_max_blend";
+        // A destination color factor on the source term stays linear in the
+        // destination; on the destination term it would square it.
+        const bool source_ok = dest_free(b.SrcBlend) || b.SrcBlend == D3D11_BLEND_DEST_COLOR ||
+                               b.SrcBlend == D3D11_BLEND_INV_DEST_COLOR;
+        if (!source_ok || !dest_free(b.DestBlend)) return "generic_unsupported_destination_alpha_blend";
+        return nullptr;
+    }
+
+    const char *replay_generic(ID3D11DeviceContext *context, ID3D11RenderTargetView *original, const draw_arguments &args,
+                               bool clear) {
+        if (!generic || !middle_control) return "generic_plates_unavailable";
+        if (!args.count || !args.instances) return "operation_unsupported_draw_arguments";
+        if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return "operation_unsupported_draw_context";
+        const auto pipeline = inspect_pipeline(context, has_predication(context));
+        if (pipeline.predication || pipeline.render_targets.to_ulong() != 1 ||
+            pipeline.stream_output.any() || pipeline.output_uavs.any())
+            return "operation_unsafe_draw_outputs";
+        D3D11_RENDER_TARGET_VIEW_DESC view{};
+        original->GetDesc(&view);
+        ComPtr<ID3D11Resource> resource;
+        original->GetResource(&resource);
+        ComPtr<ID3D11Texture2D> color;
+        if (FAILED(resource.As(&color))) return "operation_unsupported_target_resource";
+        D3D11_TEXTURE2D_DESC texture{};
+        color->GetDesc(&texture);
+        if (view.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || view.Texture2D.MipSlice != 0 ||
+            !plain_surface(texture) || texture.SampleDesc.Count != 1 || texture.SampleDesc.Quality != 0 ||
+            texture.Width != width || texture.Height != height)
+            return "operation_target_geometry_mismatch";
+        // Unclamped float targets only: a UNORM game target would clamp
+        // values the fp32 plates keep.
+        if (view.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && view.Format != DXGI_FORMAT_R32G32B32A32_FLOAT &&
+            view.Format != DXGI_FORMAT_R11G11B10_FLOAT)
+            return "generic_unsupported_target_format";
+        const auto identity = reinterpret_cast<uintptr_t>(resource.Get());
+        if (source_id && source_id != identity) return "operation_multiple_render_targets";
+        ComPtr<ID3D11DepthStencilView> original_depth;
+        context->OMGetRenderTargets(0, nullptr, &original_depth);
+        ComPtr<ID3D11Texture2D> depth_source;
+        if (pipeline.depth_may_write || pipeline.stencil_may_write)
+            if (const auto *fault = prepare_depth(original_depth.Get(), depth_source)) return fault;
+        ComPtr<ID3D11BlendState> original_blend;
+        FLOAT blend_factor[4]{};
+        UINT sample_mask = 0;
+        context->OMGetBlendState(&original_blend, blend_factor, &sample_mask);
+        D3D11_BLEND_DESC desc{};
+        if (original_blend) {
+            original_blend->GetDesc(&desc);
+            ComPtr<ID3D11BlendState1> blend1;
+            if (SUCCEEDED(original_blend.As(&blend1))) {
+                D3D11_BLEND_DESC1 desc1{};
+                blend1->GetDesc1(&desc1);
+                if (desc1.RenderTarget[0].LogicOpEnable) return "operation_unsupported_logic_operation";
+            }
+        } else {
+            desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        }
+        if (const auto *fault = affine_rgb_fault(desc)) return fault;
+        if (clear) {
+            const FLOAT black[4]{0, 0, 0, 0}, white[4]{1, 1, 1, 1}, gray[4]{.5f, .5f, .5f, .5f};
+            context->ClearRenderTargetView(controls[0].Get(), black);
+            context->ClearRenderTargetView(controls[1].Get(), white);
+            context->ClearRenderTargetView(middle_control.Get(), gray);
+        }
+        ID3D11RenderTargetView *plates[] = {controls[0].Get(), controls[1].Get(), middle_control.Get()};
+        for (auto *plate : plates) {
+            auto *dsv = original_depth.Get();
+            if (depth_source) {
+                // Every private pass starts from the live pre-draw depth and
+                // stencil; the game's own draw applies its writes once.
+                context->CopyResource(depth.Get(), depth_source.Get());
+                dsv = depth_view.Get();
+            }
+            context->OMSetRenderTargets(1, &plate, dsv);
+            context->OMSetBlendState(original_blend.Get(), blend_factor, sample_mask);
+            if (args.indexed) {
+                context->DrawIndexedInstanced(args.count, args.instances, args.first_element, args.base_vertex, args.first_instance);
+            } else {
+                context->DrawInstanced(args.count, args.instances, args.first_element, args.first_instance);
+            }
+        }
+        context->OMSetRenderTargets(1, &original, original_depth.Get());
+        context->OMSetBlendState(original_blend.Get(), blend_factor, sample_mask);
+        source_id = identity;
         return nullptr;
     }
 };

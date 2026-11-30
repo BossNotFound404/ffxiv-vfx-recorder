@@ -30,7 +30,7 @@ struct fan_operation_observation {
 
 struct fan_operation_pacing {
     static constexpr int64_t rate = 60;
-    int64_t origin = 0, frequency = 0, tolerance = 0, max_elapsed = 0;
+    int64_t origin = 0, phase_qpc = 0, phase_slot = 0, frequency = 0, tolerance = 0, max_elapsed = 0;
     int64_t last_slot = -1, next_slot = 0, selection_qpc = 0;
     unsigned max_presents = 0, missed_slots = 0;
     std::vector<fan_operation_observation> observations;
@@ -38,7 +38,7 @@ struct fan_operation_pacing {
     bool start(int64_t qpc, int64_t ticks, unsigned samples) {
         // The largest subsequent product is (elapsed + tolerance) * rate.
         if (qpc <= 0 || ticks <= 0 || ticks > INT64_MAX / (rate * 32)) return false;
-        origin = selection_qpc = qpc;
+        origin = phase_qpc = selection_qpc = qpc;
         frequency = ticks;
         tolerance = ticks / 1000;
         max_elapsed = ticks * (15 + (samples + rate - 1) / rate);
@@ -65,7 +65,7 @@ struct fan_operation_pacing {
     bool choose_next(int64_t qpc) {
         // Called before the next game interval. Any grid slots older than
         // the newest eligible one stay missed, including after a long frame.
-        const auto newest = ((qpc - origin + tolerance) * rate) / frequency;
+        const auto newest = phase_slot + ((qpc - phase_qpc + tolerance) * rate) / frequency;
         next_slot = newest > last_slot ? newest : -1;
         selection_qpc = qpc;
         return next_slot >= 0;
@@ -80,6 +80,8 @@ struct fan_operation_frame {
     uint64_t readback_us = 0;
     std::array<unsigned, 3> roles{};
     bool payload_staged = false;
+    bool affine_mismatch = false;
+    std::array<unsigned, 4> generic_counts{};
     size_t byte_count = 0;
     std::unique_ptr<char[]> bytes;
 };
@@ -87,8 +89,10 @@ struct fan_operation_frame {
 struct fan_operation_writer {
     const std::wstring path;
     const std::string host, token;
-    const unsigned shot, target, arm_present, width, height;
-    const int64_t arm_qpc, frequency;
+    const unsigned shot, target, width, height;
+    unsigned arm_present, request_present = 0, trigger_present = 0;
+    int64_t arm_qpc;
+    const int64_t frequency;
     const idle_present_qpc_window idle;
     std::mutex mutex;
     bool running = false, sealed = false;
@@ -102,7 +106,13 @@ struct fan_operation_writer {
     size_t writer_frames = 0, peak_writer_frames = 0, write_cursor = 0;
     const size_t max_writer_bytes;
     const fan_operation_memory startup_memory;
-    const bool paced, tower;
+    const bool paced, tower, manual_stop;
+    // Set once before the first frame by generic sessions only: a JSON array
+    // of the selected session-scoped generic draw keys.
+    std::string generic_keys;
+    std::string generic_diagnostics = "{}";
+    bool matched_target = false;
+    const char *stop_reason = nullptr;
     fan_operation_pacing pacing;
     unsigned tower_group_frames = 0, tower_partial_frames = 0, tower_fault_mask = 0;
     size_t tower_fault_draw = 0;
@@ -113,10 +123,11 @@ struct fan_operation_writer {
     fan_operation_writer(std::wstring file, std::string executable, std::string request, unsigned session,
                          unsigned frame_count, unsigned arm, int64_t qpc, int64_t ticks, unsigned w, unsigned h,
                          size_t byte_limit, const fan_operation_memory &memory, const idle_present_qpc_window &baseline,
-                         bool paced_capture = false, bool tower_capture = false)
+                         bool paced_capture = false, bool tower_capture = false, bool manual_stop_capture = false)
         : path(std::move(file)), host(std::move(executable)), token(std::move(request)), shot(session),
-          target(frame_count), arm_present(arm), width(w), height(h), arm_qpc(qpc), frequency(ticks),
-          idle(baseline), max_writer_bytes(byte_limit), startup_memory(memory), paced(paced_capture), tower(tower_capture) {
+          target(frame_count), width(w), height(h), arm_present(arm), arm_qpc(qpc), frequency(ticks),
+          idle(baseline), max_writer_bytes(byte_limit), startup_memory(memory), paced(paced_capture), tower(tower_capture),
+          manual_stop(manual_stop_capture) {
         pending.reserve(target);
         published.reserve(target);
     }
@@ -190,6 +201,11 @@ struct fan_operation_writer {
                                 << ",\"tileCount\":" << frame.tiles << ",\"coverageDraws\":" << frame.roles[0]
                                 << ",\"screenDraws\":" << frame.roles[1] << ",\"addDraws\":" << frame.roles[2]
                                 << ",\"readbackUs\":" << frame.readback_us;
+                            if (!self.generic_keys.empty())
+                                out << ",\"genericDraws\":" << frame.roles[2]
+                                    << ",\"genericCalls\":" << frame.generic_counts[0] << ",\"genericKeyed\":" << frame.generic_counts[1]
+                                    << ",\"genericIncomplete\":" << frame.generic_counts[2] << ",\"genericMatched\":" << frame.generic_counts[3]
+                                    << ",\"affineMismatch\":" << (frame.affine_mismatch ? "true" : "false");
                             if (self.paced)
                                 out << ",\"scheduleSlot\":" << frame.schedule_slot << ",\"selectionQpc\":" << frame.selection_qpc;
                             if (self.tower)
@@ -209,7 +225,10 @@ struct fan_operation_writer {
                 self.fault_present = frame.present;
                 self.fault = error;
             }
-            if (!entry.empty()) self.published.emplace_back(std::move(entry));
+            if (!entry.empty()) {
+                self.matched_target |= frame.roles[0] || frame.roles[1] || frame.roles[2];
+                self.published.emplace_back(std::move(entry));
+            }
         }
         if (self.sealed) {
             lock.unlock();
@@ -226,15 +245,19 @@ struct fan_operation_writer {
 
     bool publish_index() const {
         const auto *status = fault.load();
-        if (!status && published.size() != target) status = "operation_incomplete";
+        const unsigned expected = manual_stop && stop_reason ? observed : target;
+        if (!status && (published.empty() || published.size() != expected || (manual_stop && !stop_reason)))
+            status = "operation_incomplete";
         std::ostringstream out;
-        out << "{\"schema\":" << std::quoted(tower ? "tower-native-operation-sequence-v1" : "fan-native-operation-sequence-v2")
+        const bool generic = !generic_keys.empty();
+        out << "{\"schema\":" << std::quoted(generic ? "generic-native-operation-sequence-v1" :
+                                             tower ? "tower-native-operation-sequence-v1" : "fan-native-operation-sequence-v2")
             << ",\"captureExtent\":\"full_target\",\"status\":"
             << std::quoted(status ? status : "complete") << ",\"requestToken\":" << std::quoted(token)
             << ",\"hostExecutable\":" << std::quoted(host) << ",\"processId\":" << GetCurrentProcessId()
             << ",\"sessionShot\":" << shot
-            << ",\"asset\":" << std::quoted(tower ? tower_ground::asset : "vfx/monster/gimmick3/eff/n4gb_b_g02c0a1.avfx")
-            << ",\"assetSha256\":" << std::quoted(tower ? tower_ground::asset_sha256 : fan_inventory::avfx_sha256)
+            << ",\"asset\":" << std::quoted(generic ? "" : tower ? tower_ground::asset : "vfx/monster/gimmick3/eff/n4gb_b_g02c0a1.avfx")
+            << ",\"assetSha256\":" << std::quoted(generic ? "" : tower ? tower_ground::asset_sha256 : fan_inventory::avfx_sha256)
             << ",\"fullTargetWidth\":" << width << ",\"fullTargetHeight\":" << height
             << ",\"armPresent\":" << arm_present << ",\"armQpc\":" << arm_qpc << ",\"qpcFrequency\":" << frequency
             << ",\"armToFirstCaptureQpcTicks\":" << (first_capture_qpc ? first_capture_qpc - arm_qpc : 0)
@@ -252,7 +275,7 @@ struct fan_operation_writer {
             << ",\"initialAvailableCommitBytes\":" << startup_memory.commit
             << ",\"physicalMemoryReserveBytes\":" << startup_memory.physical_reserve
             << ",\"commitMemoryReserveBytes\":" << startup_memory.commit_reserve
-            << ",\"missingRequestedFrames\":" << target - published.size()
+            << ",\"missingRequestedFrames\":" << expected - published.size()
             << ",\"unpublishedAcceptedFrames\":" << observed - published.size()
             << ",\"maxQueuedFrames\":" << fan_operation_ring_size
             << ",\"peakQueuedFrames\":" << peak_queue << ",\"pressureWaitMs\":0,\"faultPresent\":" << fault_present
@@ -264,6 +287,18 @@ struct fan_operation_writer {
             out << idle.ticks[(idle.next + idle.ticks.size() - idle.count + i) % idle.ticks.size()];
         }
         out << "]}";
+        if (generic)
+            out << ",\"genericKeys\":" << generic_keys << ",\"genericDiagnostics\":" << generic_diagnostics
+                << ",\"layerModel\":\"affine_rgb_black_white_plates_gray_check\""
+                << ",\"assetIdentification\":\"session_generic_draw_keys_from_preset_comparison\"";
+        if (manual_stop) {
+            out << ",\"manualStopMode\":true,\"requestedFrameCount\":" << target
+                << ",\"frameCount\":" << published.size() << ",\"matchedTarget\":" << (matched_target ? "true" : "false");
+            if (stop_reason) out << ",\"stopReason\":" << std::quoted(stop_reason);
+        }
+        if (request_present)
+            out << ",\"autoStart\":true,\"requestPresent\":" << request_present
+                << ",\"triggerPresent\":" << trigger_present;
         if (tower) {
             const auto *qualification = tower_group_frames
                 ? (tower_partial_frames ? "complete_and_provisional_partial_groups" : "complete_groups_only")
@@ -303,6 +338,9 @@ struct fan_operation_writer {
 
 struct fan_operation_session {
     bool active = false, busy = false, retired = false, sealed = false, accepting = false, paced = false, tower = false;
+    bool generic = false;
+    bool stop_requested = false;
+    const char *stop_reason = nullptr;
     unsigned observed = 0, peak_queue = 0, fault_present = 0;
     uint64_t drain_started = 0;
     uint64_t next_cancel_poll = 0, next_memory_poll = 0, remaining_memory = 0;
@@ -314,12 +352,15 @@ struct fan_operation_session {
     unsigned tower_group_frames = 0, tower_partial_frames = 0, tower_fault_mask = 0;
     size_t tower_fault_draw = 0;
     fan_operation_gpu gpu;
+    operation_trigger trigger;
     fan_operation_pacing pacing;
     std::array<unsigned, 3> roles{};
     std::deque<fan_operation_frame> queued;
     std::shared_ptr<fan_operation_writer> writer;
 };
 fan_operation_session operation_capture;
+
+bool waiting_for_operation_trigger() { return operation_capture.trigger.waiting(); }
 
 void stop_operation(const char *fault, unsigned present, unsigned tower_mask = 0, size_t tower_draw = 0) {
     auto &s = operation_capture;
@@ -337,12 +378,14 @@ void stop_operation(const char *fault, unsigned present, unsigned tower_mask = 0
 void seal_operation(bool swapchain_destroyed);
 void finish_operation(std::unique_lock<std::mutex> &lock);
 
-void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapchain, int64_t qpc, bool paced, bool tower) {
+void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapchain, int64_t qpc, bool paced, bool tower,
+                     bool auto_start, bool manual_stop, const std::string *generic_keys = nullptr) {
     auto &s = operation_capture;
     s = {};
     s.active = s.busy = true;
     s.paced = paced;
     s.tower = tower;
+    s.generic = generic_keys != nullptr;
     const auto desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());
     const bool valid_geometry = desc.type == api::resource_type::texture_2d &&
         (tower ? tower_ground::valid_target(desc.texture.width, desc.texture.height) :
@@ -366,7 +409,13 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
     const auto baseline = idle_present_qpc.last_present + 1 == presents ? idle_present_qpc : idle_present_qpc_window{};
     idle_present_qpc = {};
     s.writer = std::make_shared<fan_operation_writer>(report_path, host_name(), request_token, session_shot,
-        requested_sequence_frames, presents, qpc, frequency.QuadPart, width, height, byte_limit, budget, baseline, paced, tower);
+        requested_sequence_frames, presents, qpc, frequency.QuadPart, width, height, byte_limit, budget, baseline,
+        paced, tower, manual_stop);
+    if (generic_keys) s.writer->generic_keys = *generic_keys;
+    if (auto_start) {
+        s.trigger.arm(presents, qpc, GetTickCount64());
+        s.writer->request_present = presents;
+    }
     auto *context = immediate ? reinterpret_cast<ID3D11DeviceContext *>(immediate->get_native()) : nullptr;
     lock.unlock();
     const char *fault = nullptr;
@@ -381,9 +430,12 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
     else if (byte_limit < 2 * max_frame_bytes)
         fault = "operation_insufficient_memory_reserve";
     else
-        fault = s.gpu.prepare(context, width, height);
+        fault = s.gpu.prepare(context, width, height, s.generic);
     lock.lock();
     if (fault) stop_operation(fault, presents);
+    if (manual_stop && !s.fault && !publish_new(s.writer->path + L".recording.json", "{\"requestToken\":\"" +
+            s.writer->token + "\",\"manualStopMode\":true,\"armPresent\":" + std::to_string(s.writer->arm_present) + "}\n"))
+        stop_operation("operation_recording_marker_failed", presents);
     s.accepting = recording = !s.fault;
     s.busy = false;
     if (s.retired) {
@@ -436,6 +488,12 @@ void record_tower_operation(std::unique_lock<std::mutex> &lock, api::command_lis
     auto &s = operation_capture;
     if (!s.active || !s.tower || s.fault || !recording) return;
     const int member = tower_ground::classify(row);
+    // Other effects can use individual textures from the tower inventory.
+    // Only a classified combination may start an isolated preview take.
+    if (s.trigger.waiting() && member < 0 && !s.tower_group.mask) {
+        if (!row.reflected) s.trigger.unobserved = true;
+        return;
+    }
     const auto *fault = s.tower_group.error_for(member);
     if (!fault && (s.busy || !scope.known_threading() || active_graphics_queries(list)))
         fault = "operation_tower_unsafe_graphics_query_or_context";
@@ -457,6 +515,28 @@ void record_tower_operation(std::unique_lock<std::mutex> &lock, api::command_lis
     if (fault) stop_operation(fault, interval + 1, s.tower_group.mask, row.draw_ordinal);
 }
 
+// Generic sessions: one selected draw whose session-scoped generic key the
+// plugin requested. Invoked before the original draw, like record_operation.
+void record_generic_operation(std::unique_lock<std::mutex> &lock, api::command_list *list, ID3D11DeviceContext *context,
+                              ID3D11RenderTargetView *target, const native_draw_scope &scope, const draw_arguments &args,
+                              unsigned interval) {
+    auto &s = operation_capture;
+    if (!s.active || !s.generic || s.fault || !recording) return;
+    const char *fault = nullptr;
+    if (s.busy || !scope.known_threading() || active_graphics_queries(list))
+        fault = "operation_unsafe_graphics_query_or_context";
+    else if (!target)
+        fault = "generic_missing_color_target";
+    if (!fault) {
+        const bool clear = !s.gpu.source_id;
+        lock.unlock();
+        fault = s.gpu.replay_generic(context, target, args, clear);
+        lock.lock();
+    }
+    if (fault) stop_operation(fault, interval + 1);
+    else ++s.roles[2];
+}
+
 // Only the 8-byte counter crosses from GPU to CPU first. A later Present
 // schedules one exactly sized staging copy from the still-owned GPU slot.
 const char *stage_operation_payload(ID3D11DeviceContext *context, fan_operation_frame &frame, fan_operation_gpu &gpu) {
@@ -469,7 +549,10 @@ const char *stage_operation_payload(ID3D11DeviceContext *context, fan_operation_
     std::array<uint32_t, 2> status;
     std::memcpy(status.data(), map.pData, sizeof(status));
     context->Unmap(slot.status.Get(), 0);
-    if (status[0] > gpu.tile_capacity || status[1]) return "operation_unrepresentable_native_value";
+    // Bit 1: non-finite or out-of-range value. Bit 2 (generic only): the gray
+    // plate disagreed with the black/white affine model somewhere.
+    if (status[0] > gpu.tile_capacity || (status[1] & ~2u)) return "operation_unrepresentable_native_value";
+    frame.affine_mismatch = (status[1] & 2u) != 0;
     frame.tiles = status[0];
     if (frame.tiles) {
         const D3D11_BOX payload{fan_operation_status_bytes, 0, 0,
@@ -528,6 +611,7 @@ void seal_operation(bool swapchain_destroyed) {
         s.writer->fault_present = s.fault_present;
     }
     s.writer->observed = s.observed;
+    s.writer->stop_reason = s.stop_reason;
     s.writer->peak_queue = s.peak_queue;
     s.writer->first_capture_qpc = s.first_capture_qpc;
     s.writer->last_capture_qpc = s.observed ? s.last_qpc : 0;
@@ -551,14 +635,87 @@ void finish_operation(std::unique_lock<std::mutex> &lock) {
     auto retired_gpu = std::move(s.gpu);
     s.writer.reset();
     s.active = s.busy = false;
+    retire_operation_after_draw = false;
     operation_mode = false;
     tower_operation_mode = false;
+    generic_operation_mode = false;
+    generic_identity_cache.reset();
     fan_active = false;
     immediate = nullptr;
     stop_request_watch();
     if (rearm_sidecar) advance_profile_shot();
     else done = true;
     lock.unlock();
+}
+
+void finish_retired_operation_after_draw() {
+    // Swapchain destruction can happen while a direct draw is unwinding.
+    // There might never be another Present to retire the GPU state.
+    std::unique_lock lock(gate);
+    auto &s = operation_capture;
+    if (!s.active || !s.retired || s.busy || active_fan_callbacks.load()) return;
+    s.queued.clear();
+    seal_operation(true);
+    finish_operation(lock);
+}
+
+void observe_operation_trigger(api::command_queue *queue, unsigned present, int64_t qpc, uint64_t now) {
+    auto &s = operation_capture;
+    auto &trigger = s.trigger;
+    trigger.unobserved |= deferred != 0 || active_graphics_queries(immediate);
+    if (queue->get_immediate_command_list() != immediate) {
+        stop_operation("operation_present_context_changed", present);
+        return;
+    }
+    const bool matched = s.gpu.source_id != 0;
+    if (const auto *fault = trigger.observe(present, qpc, now, matched, s.tower)) {
+        stop_operation(fault, present);
+        return;
+    }
+    if (!matched) {
+        if (!trigger.waiting_announced && trigger.neutral_start_qpc) {
+            if (!publish_new(s.writer->path + L".waiting.json", "{\"requestToken\":\"" + s.writer->token + "\"}\n"))
+                stop_operation("operation_waiting_marker_failed", present);
+            else trigger.waiting_announced = true;
+        }
+        return;
+    }
+
+    // No payload or writer work has been scheduled before this point. The
+    // supported draws have already been replayed during their original interval.
+    auto &writer = *s.writer;
+    writer.trigger_present = present;
+    writer.arm_present = trigger.previous_present;
+    writer.arm_qpc = trigger.previous_qpc;
+    if (!s.tower) {
+        // One *observed* draw-free interval precedes the first effect draw.
+        // Its zero-tile payload represents the neutral private transfer exactly.
+        --writer.arm_present;
+        writer.arm_qpc = trigger.neutral_start_qpc;
+    }
+    auto &pace = s.pacing;
+    pace.origin = pace.phase_qpc = pace.selection_qpc = writer.arm_qpc;
+    if (!s.tower) {
+        fan_operation_frame neutral;
+        neutral.present = trigger.previous_present;
+        neutral.qpc = trigger.previous_qpc;
+        neutral.schedule_slot = 0;
+        neutral.selection_qpc = writer.arm_qpc;
+        if (const auto *fault = pace.observe(writer.arm_present, neutral.present, neutral.qpc, false)) {
+            stop_operation(fault, present);
+            return;
+        }
+        s.queued.emplace_back(std::move(neutral));
+        s.observed = s.peak_queue = 1;
+        s.first_capture_qpc = trigger.previous_qpc;
+        // Always select the trigger interval, including at 120/144 Hz. From
+        // this real selection timestamp the usual 60 Hz scheduling resumes.
+        pace.phase_qpc = pace.selection_qpc = trigger.previous_qpc;
+        pace.phase_slot = pace.next_slot = 1;
+    }
+    if (!publish_new(writer.path + L".trigger.json", "{\"requestToken\":\"" + writer.token +
+                     "\",\"triggerPresent\":" + std::to_string(present) + "}\n"))
+        stop_operation("operation_trigger_marker_failed", present);
 }
 
 void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *queue, api::swapchain *swapchain, int64_t qpc) {
@@ -575,16 +732,27 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     s.busy = true;
     const unsigned current_present = presents;
     const bool selected = s.accepting && recording.load();
-    if (s.paced && (s.accepting || (s.fault && current_present == s.fault_present))) {
-        const auto *fault = s.pacing.observe(s.writer->arm_present, current_present, qpc,
-                                            selected && s.observed + 1 == s.writer->target);
-        if (fault && s.accepting) stop_operation(fault, current_present);
-    }
     if (!s.fault && s.writer->fault) stop_operation(s.writer->fault, current_present);
     const auto now = GetTickCount64();
-    if (!s.fault && now >= s.next_cancel_poll) {
+    if (!s.fault && (s.writer->manual_stop ? s.accepting : now >= s.next_cancel_poll)) {
         s.next_cancel_poll = now + 100;
-        if (read_request() == arm_request::cancel_fan) stop_operation("cancelled", current_present);
+        const auto request = read_request();
+        if (request == arm_request::cancel_fan) stop_operation("cancelled", current_present);
+        else if (s.writer->manual_stop && request == arm_request::stop_save) s.stop_requested = true;
+    }
+    if (s.accepting && s.trigger.waiting()) {
+        observe_operation_trigger(queue, current_present, qpc, now);
+        if (s.accepting && s.trigger.waiting()) {
+            // No capture, readback, or frame files while observing an idle scene.
+            draw_count = indexed_count = deferred = 0;
+            s.busy = false;
+            return;
+        }
+    }
+    if (!s.trigger.waiting() && s.paced && (s.accepting || (s.fault && current_present == s.fault_present))) {
+        const auto *fault = s.pacing.observe(s.writer->arm_present, current_present, qpc,
+                                            selected && (s.stop_requested || s.observed + 1 == s.writer->target));
+        if (fault && s.accepting) stop_operation(fault, current_present);
     }
     if (s.paced && s.accepting && !selected) {
         // No selected draws in this interval. Leave GPU work and bulk CPU
@@ -597,6 +765,8 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
         stop_operation("operation_present_discontinuity", current_present);
     if (recording && deferred) stop_operation("operation_deferred_draws_observed", current_present);
     if (recording && active_graphics_queries(immediate)) stop_operation("operation_graphics_query_active", current_present);
+    if (recording && s.tower && s.writer->trigger_present && !s.tower_group_frames && !s.tower_group.mask)
+        stop_operation("operation_tower_unconfirmed_group", current_present);
     if (recording) {
         const auto desc = swapchain->get_device()->get_resource_desc(swapchain->get_current_back_buffer());
         if (desc.type != api::resource_type::texture_2d || desc.texture.width != s.gpu.width ||
@@ -706,6 +876,24 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
             frame.qpc = qpc;
             frame.roles = s.roles;
             frame.tower_mask = s.tower_group.mask;
+            if (s.generic) {
+                const auto &c = generic_frame_counters;
+                frame.generic_counts = {c.calls, c.keyed, c.incomplete, c.matched};
+                if (!generic_first_sampled && c.calls) {
+                    generic_first_sampled = true;
+                    std::string json = "{\"firstFrameIndex\":" + std::to_string(s.observed) + ",\"firstFrameBlendKeys\":[";
+                    for (size_t i = 0; i < generic_first_blend_keys.size(); ++i)
+                        json += (i ? ",\"" : "\"") + generic_first_blend_keys[i] + "\"";
+                    json += "],\"incompleteReasons\":{";
+                    bool first = true;
+                    for (const auto &[reason, count] : generic_incomplete_reasons) {
+                        json += (first ? "\"" : ",\"") + reason + "\":" + std::to_string(count);
+                        first = false;
+                    }
+                    json += "}}";
+                    s.writer->generic_diagnostics = std::move(json);
+                }
+            }
             if (s.paced) {
                 frame.schedule_slot = s.pacing.next_slot;
                 frame.selection_qpc = s.pacing.selection_qpc;
@@ -730,9 +918,12 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                 ++s.observed;
                 s.last_qpc = qpc;
                 s.peak_queue = std::max(s.peak_queue, static_cast<unsigned>(s.queued.size()));
-                if (s.observed == s.writer->target) {
-                    if (s.tower && !s.tower_group_frames && !s.tower_partial_frames)
+                if (s.stop_requested || s.observed == s.writer->target) {
+                    if (s.tower && s.writer->trigger_present && !s.tower_group_frames)
+                        stop_operation("operation_tower_unconfirmed_group", current_present + 1);
+                    else if (s.tower && !s.writer->manual_stop && !s.tower_group_frames && !s.tower_partial_frames)
                         stop_operation("operation_tower_no_matched_draws", current_present + 1);
+                    if (s.writer->manual_stop) s.stop_reason = s.stop_requested ? "user" : "limit";
                     s.accepting = false;
                     recording = false;
                     s.drain_started = GetTickCount64();
@@ -745,6 +936,11 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     s.roles = {};
     s.tower_group = {};
     s.gpu.source_id = 0;
+    // Identity bindings and diagnostics are per interval only.
+    if (s.generic) {
+        generic_identity_cache = std::make_shared<draw_identity::frame_cache>();
+        generic_frame_counters = {};
+    }
     draw_count = indexed_count = deferred = 0;
     if (!s.accepting && !s.queued.empty() && (s.retired || GetTickCount64() - s.drain_started >= 10000)) {
         const char *exhausted = "operation_readback_timed_out";

@@ -4,7 +4,9 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -12,8 +14,9 @@ import numpy as np
 import OpenEXR
 from PIL import Image
 
+from operation_review import review
 from pack_fan_operations import HEADER
-from pack_tower_operations import (ASSET, ASSET_SHA256, IDENTIFICATION, NATIVE_SCHEMA, ROLE_MASKS,
+from pack_tower_operations import (ASSET, ASSET_SHA256, IDENTIFICATION, IMPORTER, NATIVE_SCHEMA, ROLE_MASKS,
                                    export, inspect_index)
 from pack_terrain_fan import ASSET as FAN_ASSET, ASSET_SHA256 as FAN_SHA
 
@@ -86,6 +89,8 @@ class TowerOperationTests(unittest.TestCase):
         self.assertEqual(result["crop"], {"x": 16, "y": 14, "width": 3, "height": 3})
         self.assertEqual(result["cropPlacement"], {"centerX": 17.5, "centerY": 15.5, "scale": [100, 100]})
         self.assertEqual(result["durationSeconds"], 5 / 60)
+        self.assertEqual(result["importer"], IMPORTER)
+        self.assertTrue((output / IMPORTER).is_file())
         self.assertEqual(result["timelineSourceIndices"], [0, 0, 1, 2, 3])
         self.assertEqual(result["previewGrid"]["missingScheduleSlots"], [1])
         self.assertEqual(result["phaseRanges"]["intro"]["timelineRangeInclusive"], [0, 2])
@@ -113,6 +118,36 @@ class TowerOperationTests(unittest.TestCase):
         self.assertEqual(result["previewGrid"]["missingScheduleSlots"], [])
         with self.assertRaisesRegex(ValueError, "intro range"):
             export(self.index, self.root / "invalid-clip", first=1, intro=(0, 1))
+
+    def test_manual_short_stop_review_and_reviewed_trim(self):
+        self.record.update(manualStopMode=True, requestedFrames=120, requestedFrameCount=120, observedFrames=4,
+                           frameCount=4, matchedTarget=True, stopReason="user", missingRequestedFrames=0)
+        self.record["sampleGrid"].update(maxObservedPresents=16 * 120 + 128, maxElapsedQpcTicks=17 * 120000)
+        self.write_index()
+        path = self.root / "review.json"
+        plan = review(self.index, path, inspect_index, fan=False)
+        self.assertEqual((plan["sourceCount"], plan["firstActive"], plan["lastActive"]), (4, 1, 3))
+        self.assertEqual(plan["brightest"], 2)
+        self.assertEqual([r["seconds"] for r in plan["frames"]], [0, 2 / 60, 3 / 60, 4 / 60])
+        self.assertEqual(plan["durationSeconds"], 5 / 60)
+        report = export(self.index, self.root / "trim", first=1, last=1, approved_review=path)
+        self.assertEqual(report["selectedGroupQualification"], "provisional_partial_groups_only")
+        self.assertEqual(report["sourceFrames"][0]["sha256"], plan["frames"][1]["sha256"])
+        with self.assertRaisesRegex(ValueError, "没有可见"):
+            export(self.index, self.root / "blank-slice", first=0, last=0)
+        self.write_payload(1, [self.edge_tile(3)])
+        with self.assertRaisesRegex(ValueError, "预览不一致"):
+            export(self.index, self.root / "stale", first=1, approved_review=path)
+        self.assertFalse((self.root / "stale").exists())
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the AE scripting mock")
+    def test_ae_import_held_slots_and_single_image_slice(self):
+        runner = Path(__file__).with_name("test_tower_ae_import.cjs")
+        for label, options in (("含缺帧", {}), ("单张", {"first": 2, "last": 2})):
+            with self.subTest(label=label):
+                output = self.root / label
+                export(self.index, output, padding=1, **options)
+                subprocess.run(["node", str(runner), str(output)], check=True)
 
     def test_cross_asset_and_unverified_status_rejected(self):
         valid = deepcopy(self.record)

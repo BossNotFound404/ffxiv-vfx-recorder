@@ -388,8 +388,10 @@ struct packet_readbacks {
     };
     std::vector<plane> planes;
     size_t staging_bytes = 0, next = 0;
-    size_t deferred_bytes = 0, depth_tags = 0, copied_metadata = 0;
-    bool packed = false;
+    size_t deferred_bytes = 0, depth_tags = 0, copied_metadata = 0, raw_plane_cursor = 0;
+    static constexpr size_t raw_poll_bytes = 4u*1024*1024;
+    size_t staging_limit = limit;
+    bool packed = false, raw_only = false;
     std::string result;
 
     size_t packet_byte_bound(size_t metadata_size) const noexcept {
@@ -398,7 +400,7 @@ struct packet_readbacks {
     }
 
     void reserve_staging(size_t bytes) {
-        need(bytes <= limit - staging_bytes, "packet_staging_budget");
+        need(bytes <= staging_limit - staging_bytes, "packet_staging_budget");
         staging_bytes += bytes;
     }
 
@@ -416,10 +418,12 @@ struct packet_readbacks {
         if (result.empty()) {
             const size_t raw = data.size() + deferred_bytes;
             need(raw <= limit, "packet_byte_budget");
-            packed = depth_tags && depth_tags <= limit - raw;
+            packed = !raw_only && depth_tags && depth_tags <= limit - raw;
             result.reserve(packed ? raw / 2 : raw);
         }
+        size_t remaining = raw_poll_bytes;
         for (; next < planes.size(); ++next) {
+            if (raw_only && !remaining) return false;
             auto &p = planes[next];
             D3D11_MAPPED_SUBRESOURCE mapped{};
             const HRESULT mapped_status = context->Map(p.staging.Get(), p.mip, D3D11_MAP_READ,
@@ -437,7 +441,20 @@ struct packet_readbacks {
                 result.append(data, copied_metadata, p.offset - copied_metadata);
                 copied_metadata = p.offset;
                 const char *src = static_cast<const char *>(mapped.pData) + p.first;
-                if (packed && p.pack_depth) append_packed_depth(result, src, mapped.RowPitch, p.pitch, p.rows);
+                if (raw_only) {
+                    const size_t size=size_t(p.pitch)*p.rows;
+                    const auto stop=std::min(size,raw_plane_cursor+remaining);
+                    remaining-=stop-raw_plane_cursor;
+                    while (raw_plane_cursor<stop) {
+                        const auto row=raw_plane_cursor/p.pitch, column=raw_plane_cursor%p.pitch;
+                        const auto count=std::min(stop-raw_plane_cursor,p.pitch-column);
+                        result.append(src+row*mapped.RowPitch+column,count);
+                        raw_plane_cursor+=count;
+                    }
+                    if (raw_plane_cursor<size) return false;
+                    raw_plane_cursor=0;
+                }
+                else if (packed && p.pack_depth) append_packed_depth(result, src, mapped.RowPitch, p.pitch, p.rows);
                 else append_plane(result, src, mapped.RowPitch, p.pitch, p.rows);
             }
             p.staging.Reset();
@@ -452,14 +469,37 @@ struct packet_readbacks {
     }
 };
 
+struct packet_texture_input {
+    bool vertex;
+    UINT slot;
+    D3D11_TEXTURE2D_DESC desc;
+    DXGI_FORMAT view_format;
+};
+// These COM references are local to a single draw callback. The CPU publication
+// job retains only the descriptions. A same-shape rebind cannot pass this check.
+struct conditional_refs {
+    struct input { bool vertex; UINT slot; ComPtr<ID3D11ShaderResourceView> view; };
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11DepthStencilView> depth;
+    std::vector<input> textures;
+    size_t checked = 0;
+};
+
 struct capture_device {
     ID3D11DeviceContext *context;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext1> ctx1;
     writer out;
     packet_readbacks *pending;
-    explicit capture_device(ID3D11DeviceContext *c, packet_readbacks *readbacks = nullptr)
-        : context(c), pending(readbacks) {
+    std::vector<packet_texture_input> *private_inputs;
+    bool allow_additive;
+    conditional_refs *conditional;
+    bool measure_only = false;
+    unsigned *source_copies = nullptr;
+    explicit capture_device(ID3D11DeviceContext *c, packet_readbacks *readbacks = nullptr,
+                            std::vector<packet_texture_input> *inputs = nullptr, bool additive = false, conditional_refs *frozen = nullptr)
+        : context(c), pending(readbacks), private_inputs(inputs), allow_additive(additive), conditional(frozen) {
         c->GetDevice(&dev); c->QueryInterface(IID_PPV_ARGS(&ctx1));
     }
     void buffer(ID3D11Buffer *b,UINT first=0,UINT length=UINT_MAX) {
@@ -468,6 +508,11 @@ struct capture_device {
         length=std::min(length,d.ByteWidth-first);
         need(length && length+4<=limit-out.data.size(),"buffer_budget");
         if (pending) pending->reserve_staging(d.ByteWidth);
+        if (measure_only) {
+            out.put(uint32_t(length));
+            pending->add(out,nullptr,0,first,length,1);
+            return;
+        }
         // D3D11 forbids partial copies of constant buffers. Slice the full copy after Map.
         D3D11_BUFFER_DESC staging{};
         staging.ByteWidth = d.ByteWidth;
@@ -476,6 +521,7 @@ struct capture_device {
         ComPtr<ID3D11Buffer> temp;
         hr(dev->CreateBuffer(&staging, nullptr, &temp), "stage_buffer_failed");
         context->CopyResource(temp.Get(), b);
+        if (source_copies) ++*source_copies;
         if (pending) {
             out.put(uint32_t(length));
             pending->add(out, temp.Get(), 0, first, length, 1);
@@ -497,8 +543,13 @@ struct capture_device {
         need(d.MipLevels && total<=limit-out.data.size(),"texture_budget");
         if (pending) pending->reserve_staging(total - sizeof(d));
         d.MiscFlags=d.BindFlags=0; d.Usage=D3D11_USAGE_STAGING; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-        ComPtr<ID3D11Texture2D> tmp; hr(dev->CreateTexture2D(&d,nullptr,&tmp),"stage_texture_failed");
-        context->CopyResource(tmp.Get(),src.Get()); out.put(d);
+        ComPtr<ID3D11Texture2D> tmp;
+        if (!measure_only) {
+            hr(dev->CreateTexture2D(&d,nullptr,&tmp),"stage_texture_failed");
+            context->CopyResource(tmp.Get(),src.Get());
+            if (source_copies) ++*source_copies;
+        }
+        out.put(d);
         for (UINT i=0;i<d.MipLevels;++i) {
             UINT p,h; shape(d,i,p,h);
             if (pending) {
@@ -534,9 +585,30 @@ struct capture_device {
                     ComPtr<ID3D11ShaderResourceView> view;
                     if (vs) context->VSGetShaderResources(s,1,&view); else context->PSGetShaderResources(s,1,&view);
                     if (!view) continue;
+                    if (conditional) {
+                        need(conditional->checked<conditional->textures.size(),"conditional_input_binding_changed");
+                        const auto &ref=conditional->textures[conditional->checked++];
+                        need(ref.vertex==vs && ref.slot==s && ref.view.Get()==view.Get(),"conditional_input_binding_changed");
+                    }
                     D3D11_SHADER_RESOURCE_VIEW_DESC vd{}; view->GetDesc(&vd);
                     need(vd.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D,"requires_2d_srv");
                     ComPtr<ID3D11Resource> resource; view->GetResource(&resource);
+                    if (private_inputs) {
+                        ComPtr<ID3D11Texture2D> texture;
+                        hr(resource.As(&texture), "requires_texture2d");
+                        D3D11_TEXTURE2D_DESC desc{}; texture->GetDesc(&desc);
+                        private_inputs->push_back({vs, s, desc, vd.Format});
+                        // DEFAULT textures can receive arbitrary scene copies even if they only
+                        // have the SRV bind flag. The copy's provenance is not observable here.
+                        if (conditional) {
+                            need((desc.Usage==D3D11_USAGE_DEFAULT || desc.Usage==D3D11_USAGE_IMMUTABLE) &&
+                                 (desc.BindFlags&D3D11_BIND_SHADER_RESOURCE) && !desc.CPUAccessFlags && !desc.MiscFlags,
+                                 "unsupported_conditional_texture");
+                        } else {
+                            need(desc.Usage == D3D11_USAGE_IMMUTABLE && desc.BindFlags == D3D11_BIND_SHADER_RESOURCE &&
+                                 !desc.CPUAccessFlags && !desc.MiscFlags, "mutable_or_scene_texture_input");
+                        }
+                    }
                     need(context->GetResourceMinLOD(resource.Get())==0.f,"resource_min_lod");
                     out.put(UINT(b.Type)); out.put(s); out.put(vd); texture(resource.Get(),false);
                 } else if (b.Type==D3D_SIT_SAMPLER) {
@@ -560,6 +632,17 @@ struct capture_device {
         ComPtr<ID3D11BlendState> blend; context->OMGetBlendState(&blend,h.factors,&h.mask);
         ComPtr<ID3D11BlendState1> b1; need(blend && SUCCEEDED(blend.As(&b1)),"requires_blend1");
         b1->GetDesc1(&h.blend);
+        if (private_inputs && !conditional) {
+            const auto &b = h.blend.RenderTarget[0];
+            const bool over = b.SrcBlend == D3D11_BLEND_SRC_ALPHA && b.DestBlend == D3D11_BLEND_INV_SRC_ALPHA &&
+                (b.SrcBlendAlpha == D3D11_BLEND_ZERO || b.SrcBlendAlpha == D3D11_BLEND_ONE) &&
+                b.DestBlendAlpha == D3D11_BLEND_INV_SRC_ALPHA;
+            const bool add = allow_additive && b.SrcBlend == D3D11_BLEND_ONE && b.DestBlend == D3D11_BLEND_ONE &&
+                b.SrcBlendAlpha == D3D11_BLEND_ZERO && b.DestBlendAlpha == D3D11_BLEND_ONE;
+            need(!h.blend.AlphaToCoverageEnable && b.BlendEnable && !b.LogicOpEnable &&
+                 (over || add) && b.BlendOp == D3D11_BLEND_OP_ADD && b.BlendOpAlpha == D3D11_BLEND_OP_ADD &&
+                 b.RenderTargetWriteMask == D3D11_COLOR_WRITE_ENABLE_ALL, "unsupported_private_pair_blend");
+        }
         ComPtr<ID3D11RasterizerState> raster; context->RSGetState(&raster);
         h.raster=CD3D11_RASTERIZER_DESC2(D3D11_DEFAULT);
         if (raster) {
@@ -573,6 +656,7 @@ struct capture_device {
         out.put(h);
         ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps;
         UINT vc=0, pc=0; context->VSGetShader(&vs,nullptr,&vc); context->PSGetShader(&ps,nullptr,&pc);
+        if (conditional) need(vs.Get()==conditional->vs.Get() && ps.Get()==conditional->ps.Get(),"conditional_shader_changed");
         need(!vc && !pc,"dynamic_classes_unsupported");
         ComPtr<ID3D11InputLayout> layout; context->IAGetInputLayout(&layout);
         auto elements=layout ? metadata(layout.Get(),"input_layout_metadata") : std::string{};
@@ -580,6 +664,7 @@ struct capture_device {
         const auto pixel_code = metadata(ps.Get(), "ps_bytecode", metadata_kind::ps);
         out.blob(elements.data(),elements.size());
         shader(true,vertex_code); shader(false,pixel_code);
+        if (conditional) need(conditional->checked==conditional->textures.size(),"conditional_input_binding_changed");
         const auto used = layout_vertex_slots(elements);
         for (UINT s=0;s<used.size();++s) {
             if (!used.test(s)) continue;
@@ -594,6 +679,7 @@ struct capture_device {
             out.put(fmt); out.put(offset); buffer(ib.Get());
         }
         ComPtr<ID3D11DepthStencilView> depth; context->OMGetRenderTargets(0,nullptr,&depth);
+        if (conditional) need(conditional->depth.Get()==depth.Get(),"conditional_depth_binding_changed");
         out.put(UINT(depth!=nullptr));
         if (depth) {
             D3D11_DEPTH_STENCIL_VIEW_DESC vd{}; depth->GetDesc(&vd);

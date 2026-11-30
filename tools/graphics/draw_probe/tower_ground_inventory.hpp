@@ -61,6 +61,11 @@ int classify(const draw &row) {
     return -1;
 }
 
+bool could_match(const draw_arguments &args) {
+    return args.indexed && args.instances == 1 && !args.first_element && !args.base_vertex && !args.first_instance &&
+        std::any_of(draws.begin(), draws.end(), [&](const signature &candidate) { return candidate.indices == args.count; });
+}
+
 struct group {
     unsigned mask = 0;
     int previous = -1;

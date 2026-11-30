@@ -25,8 +25,9 @@ inline void hr(HRESULT value, const char *reason) { need(SUCCEEDED(value), reaso
 
 struct writer {
     std::string data;
+    size_t budget = limit;
     void raw(const void *p, size_t n) {
-        need(n <= limit - data.size(), "packet_byte_budget");
+        need(data.size() <= budget && n <= budget - data.size(), "packet_byte_budget");
         if (n) data.append(static_cast<const char *>(p), n);
     }
     template<class T> void put(const T &v) {

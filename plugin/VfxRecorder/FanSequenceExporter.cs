@@ -14,22 +14,26 @@ internal static class FanSequenceExporter
     private const int LogLimit = 4096;
     private static readonly TimeSpan ExportTimeout = TimeSpan.FromMinutes(15);
 
-    internal static string ToolPath(FileInfo? pluginAssembly)
+    internal static string PluginDirectory(FileInfo? pluginAssembly)
     {
         // FileInfo.FullName would expand a relative path against the game's working directory.
         if (pluginAssembly == null || !Path.IsPathFullyQualified(pluginAssembly.ToString()) ||
             !string.Equals(pluginAssembly.Extension, ".dll", StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(pluginAssembly.DirectoryName))
-            throw new InvalidOperationException("卫月未提供有效的特效录制插件 DLL 绝对路径，无法定位蓝扇 AE 整理工具。请检查卫月中的插件安装路径。");
-        return Path.Combine(pluginAssembly.DirectoryName, "FanExport", ExeName);
+            throw new InvalidOperationException("卫月未提供有效的特效录制插件 DLL 绝对路径。请检查卫月中的插件安装路径。");
+        return pluginAssembly.DirectoryName;
     }
+
+    internal static string ToolPath(FileInfo? pluginAssembly) => Path.Combine(PluginDirectory(pluginAssembly), "FanExport", ExeName);
 
     internal static string OutputPath(FanSequenceRecording recording) =>
         Path.Combine(recording.Request.Session.Directory, Path.GetFileNameWithoutExtension(recording.Request.Report) + "-AE");
 
     internal static bool SupportsPaced60(string exe) => HasCapability(exe, CapabilityFile, PacedCapability);
 
-    internal static bool HasCapability(string exe, string capabilityFile, string protocol)
+    internal static bool SupportsAutoStart(string exe) => HasCapability(exe, CapabilityFile, PacedCapability, "autoStartPreroll");
+
+    internal static bool HasCapability(string exe, string capabilityFile, string protocol, string? requiredFlag = null)
     {
         try
         {
@@ -37,7 +41,8 @@ internal static class FanSequenceExporter
             string marker = Path.Combine(Path.GetDirectoryName(exe)!, capabilityFile);
             if (!File.Exists(marker)) return false;
             using var json = JsonDocument.Parse(FanSequenceBridge.ReadFile(marker, 4096));
-            if (FanSequenceBridge.ReadString(json.RootElement, "protocol") != protocol) return false;
+            if (FanSequenceBridge.ReadString(json.RootElement, "protocol") != protocol ||
+                (requiredFlag != null && !FanSequenceBridge.ReadFlag(json.RootElement, requiredFlag))) return false;
             string? expected = FanSequenceBridge.ReadString(json.RootElement, "exeSha256");
             if (expected == null || expected.Length != 64 || !expected.All(char.IsAsciiHexDigit)) return false;
             using var executable = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -59,6 +64,8 @@ internal static class FanSequenceExporter
         if (Directory.Exists(output)) return ConfirmOutput(recording, output);
         if (!File.Exists(exe))
             throw new FileNotFoundException($"插件目录缺少蓝扇 AE 整理工具。{exe}");
+        if (recording.Request.AutoStart && !SupportsAutoStart(exe))
+            throw new InvalidOperationException("请使用支持等待蓝扇出现的新版整理工具，再点「重试整理」。");
         if (recording.Request.Paced60 && !SupportsPaced60(exe))
             throw new InvalidOperationException("当前蓝扇 AE 整理工具未验证支持 60 帧全画幅原始序列。");
 
@@ -84,6 +91,18 @@ internal static class FanSequenceExporter
 
     internal static async Task RunToolAsync(ProcessStartInfo start, string operation, CancellationToken cancellation)
     {
+        var result = await RunToolForResultAsync(start, operation, cancellation).ConfigureAwait(false);
+        if (result.ExitCode != 0)
+        {
+            string diagnostic = string.IsNullOrWhiteSpace(result.Error) ? result.Output : result.Error;
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(diagnostic)
+                ? $"{operation}工具退出，代码 {result.ExitCode}。" : diagnostic.Trim());
+        }
+    }
+
+    internal static async Task<(int ExitCode, string Output, string Error)> RunToolForResultAsync(
+        ProcessStartInfo start, string operation, CancellationToken cancellation)
+    {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(ExportTimeout);
         deadline.Token.ThrowIfCancellationRequested();
@@ -106,13 +125,7 @@ internal static class FanSequenceExporter
             cancellation.ThrowIfCancellationRequested();
             throw new TimeoutException($"{operation}超过 15 分钟。");
         }
-        if (process.ExitCode != 0)
-        {
-            string diagnostic = standardError.Result;
-            if (string.IsNullOrWhiteSpace(diagnostic)) diagnostic = standardOutput.Result;
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(diagnostic)
-                ? $"{operation}工具退出，代码 {process.ExitCode}。" : diagnostic.Trim());
-        }
+        return (process.ExitCode, standardOutput.Result, standardError.Result);
     }
 
     internal static string ConfirmOutput(FanSequenceRecording recording, string output)
@@ -142,7 +155,7 @@ internal static class FanSequenceExporter
             FanSequenceBridge.ReadString(manifest, "importer") != Importer ||
             !manifest.TryGetProperty("wholeCycle", out var cycle) || cycle.ValueKind != JsonValueKind.True ||
             !manifest.TryGetProperty("sourceFrames", out var frames) || frames.ValueKind != JsonValueKind.Array ||
-            frames.GetArrayLength() is < 3 or > FanSequenceBridge.FrameCount)
+            frames.GetArrayLength() < 3 || frames.GetArrayLength() > recording.Request.RequestedFrames)
             return false;
         byte[] bytes = FanSequenceBridge.ReadFile(recording.Request.Report, 512 * 1024);
         if (!string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), recording.IndexSha256, StringComparison.OrdinalIgnoreCase))
