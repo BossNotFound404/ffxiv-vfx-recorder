@@ -1,6 +1,7 @@
 // Standalone replay. All rendering takes place here, after the capture host exits or resumes.
 #define NOMINMAX
 #include "draw_packet_format.hpp"
+#include "stencil_state.hpp"
 #include <d3dcommon.h>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,7 @@
 #include <array>
 #include <algorithm>
 #include <optional>
+#include <sstream>
 namespace fs=std::filesystem;
 using namespace dp;
 namespace {
@@ -421,10 +423,16 @@ UINT parse_adapter_index(std::wstring_view argument) {
          "invalid_adapter_index");
     return static_cast<UINT>(std::stoul(std::wstring(argument)));
 }
+#include "stencil_replay.hpp"
 }
 int wmain(int argc,wchar_t **argv) {
     try {
         const std::wstring_view option = argc >= 2 ? argv[1] : L"";
+        if (option==L"--verify-stencil") {
+            need(argc==7,"usage: replay_draw_packet --verify-stencil packet before.rgba16f after.rgba16f post.d24s8 NEW_DIRECTORY");
+            verify_stencil(disk_path(argv[2]),disk_path(argv[3]),disk_path(argv[4]),disk_path(argv[5]),disk_path(argv[6]));
+            return 0;
+        }
         if (argc == 6 && (option == L"--alpha-witness" || option == L"--full-alpha-witness" ||
                           option == L"--full-light-controls")) {
             const auto mode = option == L"--full-light-controls" ? witness_mode::full_light :

@@ -1,0 +1,6 @@
+[Capture]
+; Set this to a writable absolute directory on this computer before using the addon.
+ReportDirectory=
+FanCast=1
+WholeTower=1
+DrawPacket=1

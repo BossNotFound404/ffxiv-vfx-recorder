@@ -8,5 +8,19 @@
   <ItemGroup>
     <Compile Include="../VfxRecorder/FanSequenceBridge.cs" Link="FanSequenceBridge.cs" />
     <Compile Include="../VfxRecorder/FanSequenceExporter.cs" Link="FanSequenceExporter.cs" />
+    <Compile Include="../VfxRecorder/TowerSequence.cs" Link="TowerSequence.cs" />
+    <Compile Include="../VfxRecorder/SavedRecording.cs" Link="SavedRecording.cs" />
+    <Compile Include="../VfxRecorder/SavedDrawReview.cs" Link="SavedDrawReview.cs" />
+    <Compile Include="../VfxRecorder/FrozenDrawControls.cs" Link="FrozenDrawControls.cs" />
+    <Compile Include="../VfxRecorder/FrozenInputsDiagnostic.cs" Link="FrozenInputsDiagnostic.cs" />
+    <Compile Include="../VfxRecorder/PresetLibrary.cs" Link="PresetLibrary.cs" />
+    <Compile Include="../VfxRecorder/PresetFrameSampler.cs" Link="PresetFrameSampler.cs" />
+    <Compile Include="../VfxRecorder/PresetPixelWitness.cs" Link="PresetPixelWitness.cs" />
+    <Compile Include="../VfxRecorder/SamePresentGroup.cs" Link="SamePresentGroup.cs" />
+    <Compile Include="../VfxRecorder/PresetBurst.cs" Link="PresetBurst.cs" />
+    <Compile Include="../VfxRecorder/PresetDrawComparison.cs" Link="PresetDrawComparison.cs" />
+    <Compile Include="../VfxRecorder/PresetDrawIdentity.cs" Link="PresetDrawIdentity.cs" />
+    <Compile Include="../VfxRecorder/RecordingReview.cs" Link="RecordingReview.cs" />
+    <Compile Include="../VfxRecorder/GenericSequence.cs" Link="GenericSequence.cs" />
   </ItemGroup>
 </Project>
