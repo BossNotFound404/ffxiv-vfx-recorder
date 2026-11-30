@@ -82,7 +82,21 @@ internal static class GenericSequenceChecks
         string[] Args(GenericSequence.ExportOptions o) => GenericSequence.ExportArguments(take, "OUT", o).ToArray();
         var defaults = Args(new());
         Require(defaults.SequenceEqual(["--index", index, "--out", "OUT", "--paced-operations", "--exr-precision", "half",
-            "--no-crop", "--after-export", "pack", "--progress", index + ".progress.json"]), "0.6 默认导出参数错误。");
+            "--no-crop", "--formats", "h264", "--after-export", "pack", "--progress", index + ".progress.json"]), "0.7 默认导出参数错误。");
+        // 0.7: formats keep a fixed order, the ffmpeg path is passed only when set.
+        var all = Args(new(Formats: ["prores", "h264", "exr"], Ffmpeg: " D:\\ff\\ffmpeg.exe "));
+        Require(all.SkipWhile(a => a != "--formats").Skip(1).First() == "exr,h264,prores" &&
+            all.SkipWhile(a => a != "--ffmpeg").Skip(1).First() == "D:\\ff\\ffmpeg.exe", "格式或 ffmpeg 参数错误。");
+        Require(!Args(new(Ffmpeg: "  ")).Contains("--ffmpeg") && Args(new(Formats: [])).Contains("h264"), "空 ffmpeg 或空格式处理错误。");
+        var entry = new GenericSequence.ExportEntry(folder, "x-generic-AE", index, 2, ["exr"], "packed");
+        var re = GenericSequence.ReexportArguments(entry, ["prores", "h264"], false, null, true).ToArray();
+        Require(re.SequenceEqual(["--index", index, "--add-formats", folder, "--formats", "h264,prores", "--exr-precision", "full",
+            "--overwrite", "--progress", Path.Combine(folder, "reexport.progress.json")]), "重新导出参数错误。");
+        Require(!new GenericSequence.ExportEntry(folder, "x", index, 2, [], "deleted").CanExport, "已删除原始数据不应可导出。");
+        using (var m = System.Text.Json.JsonDocument.Parse("{\"formats\":[\"h264\",\"bogus\",\"exr\"]}"))
+            Require(GenericSequence.Formats(m.RootElement).SequenceEqual(["h264", "exr"]), "格式列表解析错误。");
+        using (var m = System.Text.Json.JsonDocument.Parse("{}"))
+            Require(GenericSequence.Formats(m.RootElement).SequenceEqual(["exr"]), "旧导出应视为 EXR。");
         var legacy = Args(new(false, false, true, GenericSequence.AfterExport.Keep));
         Require(legacy.Contains("full") && legacy.Contains("--no-crop") && legacy.Contains("--coverage") && legacy.Contains("keep"),
             "0.5.2 兼容导出参数错误。");

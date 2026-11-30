@@ -19,6 +19,7 @@ from PIL import Image
 from pack_rt0_exr import write_rgb
 import raw_pack
 from pack_terrain_fan import ASSET, ASSET_SHA256
+import video_layers
 
 
 HEADER = struct.Struct("<8s6I")
@@ -30,6 +31,8 @@ DEFAULT_IMPORTER = "导入全屏蓝扇.jsx"
 GENERIC_IMPORTER = "导入通用特效序列.jsx"
 GENERIC_SCHEMA = "generic-native-operation-sequence-v1"
 GENERIC_KEY = re.compile(r"[0-9a-f]{16}")
+EXR_TEMPLATE = "_ae/exr-linear-off-template.aep"
+EXR_TEMPLATE_IMAGE = "_ae/exr-linear-off-template.exr"
 
 
 def integer(row, key, lower, upper):
@@ -109,7 +112,49 @@ def preview_metadata(record, frames, frequency, fps):
     }
 
 
+def exr_template_files():
+    """The AE template whose EXR item is interpreted with linear light off (0.7)."""
+    folder = Path(__file__).with_name("ae")
+    files = {EXR_TEMPLATE: folder / Path(EXR_TEMPLATE).name, EXR_TEMPLATE_IMAGE: folder / Path(EXR_TEMPLATE_IMAGE).name}
+    return {rel: path.read_bytes() for rel, path in files.items()} if all(p.is_file() for p in files.values()) else {}
+
+
+def generic_preview_files(report, times, importer):
+    """0.7 generic importer: EXR and/or H.264 / ProRes dual videos."""
+    w, h, fps = report["width"], report["height"], report["outputFps"]
+    mapping = report["timelineSourceIndices"]
+    formats = report.get("formats", ["exr"])
+    template = exr_template_files() if "exr" in formats else {}
+    config = {"width": w, "height": h, "previewFps": fps, "previewFrames": len(mapping),
+              "duration": len(mapping) / fps, "times": times, "formats": formats,
+              "exr": {"multiply": "01-multiply/multiply_000001.exr", "add": "02-add/add_000001.exr"} if "exr" in formats else None,
+              "video": {fmt: video_layers.video_paths(fmt) for fmt in formats if fmt in video_layers.VIDEO_FORMATS},
+              "exrTemplate": EXR_TEMPLATE if template else None}
+    if report["previewTiming"] == "native_schedule_slots":
+        config.update(sourceFps=report["previewGrid"]["rate"], timelineSourceIndices=mapping)
+    names = {"exr": "EXR 序列（01-multiply、02-add）", "h264": "H.264 双视频（03-video 中的 .mp4）",
+             "prores": "ProRes 4444 双视频（03-video 中的 .mov）"}
+    guide = (f"本目录包含：{'、'.join(names[f] for f in formats)}。画面 {w}×{h}，{fps} fps。\n\n"
+             f"After Effects：选「文件 › 脚本 › 运行脚本文件」，运行「{importer}」。脚本会建立合成，"
+             "并把工程设为「工作色彩空间：无、不线性化、不用 1.0 灰度系数混合」（已有工程会先询问）。"
+             "EXR 会自动设为「线性光：关」；若自动设置失败，脚本会提示手动修改。\n\n"
+             "其他软件（Premiere、DaVinci 等）使用双视频：把 multiply 放在你的画面之上并设为「正片叠底 / 相乘」，"
+             "add 放在最上层并设为「相加 / 线性减淡（添加）」。不要用「滤色」代替「相加」。\n\n"
+             "图层记录的是游戏后处理之前的颜色，按屏幕值直接合成即可，与游戏画面的观感基本一致。"
+             "视频把超过 1 的高光截断为白色，需要完整精度时请导出 EXR。\n")
+    files = {
+        "sequence.json": json.dumps(report, indent=2, allow_nan=False).encode("utf-8") + b"\n",
+        importer: Path(__file__).with_name("generic_sequence_import.jsx").read_text(encoding="utf-8-sig")
+        .replace("/*__CAPTURE_CONFIG__*/ null", json.dumps(config, ensure_ascii=False)).encode("utf-8-sig"),
+        "导入说明.txt": guide.encode("utf-8-sig"),
+    }
+    files.update(template)
+    return files
+
+
 def preview_files(report, times, importer):
+    if importer == GENERIC_IMPORTER:
+        return generic_preview_files(report, times, importer)
     w, h, fps = report["width"], report["height"], report["outputFps"]
     mapping = report["timelineSourceIndices"]
     config = {"width": w, "height": h, "previewFps": fps, "previewFrames": len(mapping),
@@ -410,15 +455,21 @@ def cycle_bounds(frames, *, first_only=False):
 
 
 def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
-           precision="half", crop=False, coverage=False, progress=None):
+           precision="half", crop=False, coverage=False, progress=None, formats=("exr",), ffmpeg=None):
     if precision not in ("half", "full"):
         raise ValueError("EXR precision must be half or full.")
+    formats = video_layers.parse_formats(",".join(formats))
+    videos = [f for f in formats if f in video_layers.VIDEO_FORMATS]
     started = time.perf_counter()
     index = index.resolve(strict=True)
     destination = destination.absolute()
     record, frequency, index_hash = inspect_index(index)
     if destination.exists() or not 1 <= fps <= 99:
         raise ValueError("Choose a new directory and an AE preview frame rate from 1 to 99.")
+    if videos and record["schema"] != GENERIC_SCHEMA:
+        raise ValueError("视频导出只用于通用录制。")
+    if videos and ffmpeg is None:
+        raise ValueError("视频导出需要 ffmpeg。")
     frames = record["frames"]
     if first is not None or last is not None:
         whole_cycle = False
@@ -435,31 +486,52 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
     w, h = record["fullTargetWidth"], record["fullTargetHeight"]
     times, timing_fields = preview_metadata(record, frames, frequency, fps)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    exr = "exr" in formats
+    # 0.7: videos play in real time, so each source frame is repeated for every
+    # preview tick that holds it (the EXR importer does the same with time remapping).
+    mapping = timing_fields["timelineSourceIndices"]
+    repeats = [0] * len(frames)
+    for source in mapping:
+        repeats[source] += 1
     with TemporaryDirectory(prefix=".fanop-", dir=destination.parent) as work:
         stage = Path(work) / "sequence"
-        for folder in ("01-multiply", "02-add") + (("coverage",) if coverage else ()):
+        stage.mkdir(parents=True)
+        for folder in (("01-multiply", "02-add") if exr else ()) + (("coverage",) if coverage else ()):
             (stage / folder).mkdir(parents=True)
         source_evidence = []
         windows = {"multiply": [], "add": []}
         stored = 0
-        for i, frame in enumerate(frames):
-            emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
-            sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
-            if record.get("samplingMode") == "paced_qpc":
-                sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
-            source_evidence.append(sample)
-            tag = f"{i+1:06}"
-            n, window = write_layer(stage / "01-multiply" / f"multiply_{tag}.exr", gain, 1.0, precision, crop)
-            stored += n
-            windows["multiply"].append(window)
-            n, window = write_layer(stage / "02-add" / f"add_{tag}.exr", emission, 0.0, precision, crop)
-            stored += n
-            windows["add"].append(window)
-            if coverage:
-                alpha = np.rint(np.clip(1 - trans, 0, 1) * 65535).astype(np.uint16)
-                Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
-            if progress:
-                progress("export", i + 1, len(frames))
+        writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage) if videos else None
+        try:
+            for i, frame in enumerate(frames):
+                emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
+                sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
+                if record.get("samplingMode") == "paced_qpc":
+                    sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
+                source_evidence.append(sample)
+                tag = f"{i+1:06}"
+                if exr:
+                    n, window = write_layer(stage / "01-multiply" / f"multiply_{tag}.exr", gain, 1.0, precision, crop)
+                    stored += n
+                    windows["multiply"].append(window)
+                    n, window = write_layer(stage / "02-add" / f"add_{tag}.exr", emission, 0.0, precision, crop)
+                    stored += n
+                    windows["add"].append(window)
+                if writers:
+                    writers.write(gain, emission, repeats[i])
+                if coverage:
+                    alpha = np.rint(np.clip(1 - trans, 0, 1) * 65535).astype(np.uint16)
+                    Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
+                if progress:
+                    progress("export", i + 1, len(frames))
+            if writers:
+                if progress:
+                    progress("video", 1, 1)
+                video_summary = writers.close(len(mapping))
+        except BaseException:
+            if writers:
+                writers.abort()
+            raise
         if hashlib.sha256(index.read_bytes()).hexdigest() != index_hash:
             raise ValueError("The source index changed during export.")
         generic = record["schema"] == GENERIC_SCHEMA
@@ -498,7 +570,16 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
                           formula="linear scene RGB (before game post) = background * Multiply + Add, measured by "
                                   "replaying the selected draws with the game's own blend state onto black and white "
                                   "plates; coverage PNG is an approximate preview (1 - mean Multiply).")
+            # 0.7: formats are chosen independently; videos hold display values
+            # clipped to [0, 1] (see video_layers.py for the locked encoder).
+            report.update(formats=formats, previewSourceTimes=times)
+            if not exr:
+                report.update(exrPrecision=None, dataWindows=None)
+            if videos:
+                report.update(video=video_summary, videoClippedPixels=writers.clipped,
+                              ffmpeg={"path": str(ffmpeg), "version": video_layers.ffmpeg_version(ffmpeg)})
         for name, data in preview_files(report, times, GENERIC_IMPORTER if generic else DEFAULT_IMPORTER).items():
+            (stage / name).parent.mkdir(parents=True, exist_ok=True)
             (stage / name).write_bytes(data)
         stage.rename(destination)
     return report

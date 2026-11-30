@@ -19,6 +19,11 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ExportCoverage { get; set; }
     public int RawAfterExport { get; set; } = 1; // 0 keep, 1 lossless archive, 2 delete
     public bool PixelChecks { get; set; }
+    // 0.7 export formats (independent) and the ffmpeg location (empty = search automatically).
+    public bool ExportH264 { get; set; } = true;
+    public bool ExportProRes { get; set; }
+    public bool ExportExr { get; set; }
+    public string FfmpegPath { get; set; } = "";
 }
 
 public sealed partial class Plugin

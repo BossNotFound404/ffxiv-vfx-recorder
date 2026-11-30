@@ -12,10 +12,13 @@ import time
 from fan_display_profile import InsufficientColorEvidence, resolve_profile
 from pack_fan_sequence import pack, read_index
 import raw_pack
+import video_layers
 
 
 PACED_EXPORT_SCHEMA = "fan-paced-operation-export-v2"
 GENERIC_EXPORT_SCHEMA = "generic-paced-operation-export-v1"
+GENERIC_NATIVE_SCHEMA = "generic-native-operation-sequence-v1"
+GENERIC_IMPORTER = "导入通用特效序列.jsx"
 PLUGIN_IMPORTER = "导入蓝扇序列.jsx"
 
 
@@ -95,8 +98,21 @@ class ProgressFile:
                 pass
 
 
+def resolve_video(formats, ffmpeg_path):
+    """Return (formats, ffmpeg, note). Without ffmpeg, videos are skipped and EXR is kept or added."""
+    videos = [f for f in formats if f in video_layers.VIDEO_FORMATS]
+    if not videos:
+        return formats, None, None
+    ffmpeg, detail = video_layers.find_ffmpeg(ffmpeg_path)
+    if ffmpeg is not None:
+        return formats, ffmpeg, None
+    kept = [f for f in formats if f not in videos] or ["exr"]
+    return kept, None, f"未导出视频：{detail}" + ("已改为导出 EXR。" if "exr" not in formats else "")
+
+
 def export_paced(index, output, first=None, last=None, approved_review=None,
-                 precision="half", crop=False, coverage=False, progress=None, raw_action=None):
+                 precision="half", crop=False, coverage=False, progress=None, raw_action=None,
+                 formats=("exr",), ffmpeg_path=None):
     from pack_fan_operations import export as export_operations
     from operation_review import verify_review
 
@@ -108,12 +124,17 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
     capture = json.loads(source)
     if capture.get("samplingMode") != "paced_qpc":
         raise ValueError("此整理模式需要原始 60 帧全画幅蓝扇录制。")
+    if capture.get("schema") != GENERIC_NATIVE_SCHEMA:
+        formats = ["exr"]  # blue-fan exports keep their 0.6 EXR layout
+    formats, ffmpeg, video_note = resolve_video(list(formats), ffmpeg_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".fan-export-") as work:
         staged = Path(work) / "sequence"
         result = export_operations(index, staged, fps=60, whole_cycle=not capture.get("manualStopMode", False),
                                    first=first, last=last, precision=precision, crop=crop, coverage=coverage,
-                                   progress=progress)
+                                   progress=progress, formats=formats, ffmpeg=ffmpeg)
+        if video_note:
+            result["videoSkipped"] = video_note
         if result["nativeIndexSha256"] != hashlib.sha256(source).hexdigest():
             raise ValueError("采集记录在导出期间发生变化。")
         verify_review(approved_review, result["nativeIndexSha256"], result["sourceFrames"])
@@ -147,6 +168,138 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
     return result
 
 
+FORMAT_PATHS = {"exr": ("01-multiply", "02-add")}
+FORMAT_PATHS.update({fmt: tuple(video_layers.video_paths(fmt).values()) for fmt in video_layers.VIDEO_FORMATS})
+
+
+def present_formats(folder, report):
+    """Formats whose files are complete in an existing generic export folder."""
+    count = len(report.get("sourceFrames", []))
+    present = []
+    for fmt, paths in FORMAT_PATHS.items():
+        if fmt == "exr":
+            ok = all(len(list((folder / rel).glob("*.exr"))) == count > 0 for rel in paths)
+        else:
+            ok = all((folder / rel).is_file() and (folder / rel).stat().st_size > 0 for rel in paths)
+        if ok:
+            present.append(fmt)
+    return present
+
+
+def raw_status(index):
+    if raw_pack.deleted_marker(index).exists():
+        return "deleted"
+    if not index.is_file():
+        return "missing"
+    if raw_pack.pack_path(index).exists():
+        return "packed"
+    capture = json.loads(index.read_bytes())
+    frames = capture.get("frames") or []
+    if frames and all((index.parent / f["file"]).is_file() for f in frames):
+        return "raw"
+    return "incomplete"
+
+
+def read_generic_export(folder):
+    report = json.loads((folder / "sequence.json").read_bytes())
+    if report.get("schema") != GENERIC_EXPORT_SCHEMA or report.get("importer") != GENERIC_IMPORTER:
+        raise ValueError("这不是通用录制的导出目录。")
+    return report
+
+
+def scan_exports(folder):
+    """List generic exports in a capture folder with their formats and raw-data state (0.7)."""
+    rows = []
+    for child in sorted(Path(folder).iterdir()):
+        if not child.is_dir() or not (child / "sequence.json").is_file():
+            continue
+        try:
+            report = read_generic_export(child)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        index = child.parent / report.get("nativeIndexFile", report.get("nativeIndex", ""))
+        try:
+            status = raw_status(index)
+        except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError):
+            status = "incomplete"
+        rows.append({"folder": str(child), "name": child.name, "index": str(index),
+                     "frames": len(report.get("sourceFrames", [])), "formats": present_formats(child, report),
+                     "raw": status, "modified": int((child / "sequence.json").stat().st_mtime)})
+    rows.sort(key=lambda row: row["modified"], reverse=True)
+    return {"exports": rows}
+
+
+def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, overwrite=False, progress=None):
+    """Export more formats from the raw data of an earlier generic recording into its folder (0.7)."""
+    from pack_fan_operations import export as export_operations, preview_files, sha256_file
+
+    index, folder = index.resolve(strict=True), folder.resolve(strict=True)
+    report = read_generic_export(folder)
+    if report.get("nativeIndexSha256") != sha256_file(index):
+        raise ValueError("原始录制记录与导出目录不符。")
+    status = raw_status(index)
+    if status not in ("raw", "packed"):
+        raise ValueError({"deleted": "这次录制的原始数据已删除，无法重新导出。",
+                          "missing": "找不到这次录制的原始记录。"}.get(status, "这次录制的原始数据不完整，无法重新导出。"))
+    present = present_formats(folder, report)
+    wanted = video_layers.parse_formats(",".join(formats))
+    existing = [f for f in wanted if f in present]
+    if existing and not overwrite:
+        raise FileExistsError("已存在：" + "、".join(existing) + "。如需重新生成，请确认覆盖。")
+    wanted, ffmpeg, note = resolve_video(wanted, ffmpeg_path)
+    if note and not [f for f in wanted if f not in present or overwrite]:
+        raise ValueError(note)
+    first, last = report["sourceRangeInclusive"]
+    with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".fan-reexport-") as work:
+        work = Path(work)
+        result = export_operations(index, work / "new", fps=report["outputFps"], whole_cycle=False,
+                                   first=first, last=last, precision=precision, crop=False, coverage=False,
+                                   progress=progress, formats=wanted, ffmpeg=ffmpeg)
+        if [f["sha256"] for f in result["sourceFrames"]] != [f["sha256"] for f in report["sourceFrames"]] or \
+                result["timelineSourceIndices"] != report["timelineSourceIndices"]:
+            raise ValueError("重新读取的原始帧与原导出不一致，未做任何修改。")
+        # Move the new files in; keep replaced ones aside until everything succeeded.
+        old, moved = work / "old", []
+        try:
+            for fmt in wanted:
+                for rel in FORMAT_PATHS[fmt]:
+                    target = folder / rel
+                    if target.exists():
+                        (old / rel).parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(target, old / rel)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(work / "new" / rel, target)
+                    moved.append(rel)
+        except OSError:
+            for rel in reversed(moved):
+                os.replace(folder / rel, work / "new" / rel)
+                if (old / rel).exists():
+                    os.replace(old / rel, folder / rel)
+            raise
+        merged = dict(report)
+        formats_now = [f for f in video_layers.ALL_FORMATS if f in set(present) | set(wanted)]
+        merged.update(formats=formats_now, previewSourceTimes=result["previewSourceTimes"])
+        if "exr" in wanted:
+            merged.update(exrPrecision=result["exrPrecision"], exrCrop=False, dataWindows=result["dataWindows"])
+        elif "exr" not in formats_now:
+            merged.update(exrPrecision=None, dataWindows=None)
+        if result.get("video"):
+            merged["video"] = {**(report.get("video") or {}), **result["video"]}
+            merged.update(videoClippedPixels=result["videoClippedPixels"], ffmpeg=result["ffmpeg"])
+        history = list(report.get("reexports", []))
+        history.append({"formats": wanted, "overwrite": overwrite, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "exportSeconds": result["performance"]["exportSeconds"]})
+        merged["reexports"] = history
+        if note:
+            merged["videoSkipped"] = note
+        for name, data in preview_files(merged, result["previewSourceTimes"], GENERIC_IMPORTER).items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            temp = folder / (name + ".tmp")
+            temp.write_bytes(data)
+            os.replace(temp, folder / name)
+    return {"folder": str(folder), "added": wanted, "formats": formats_now, "note": note}
+
+
 def main():
     # The plugin reads bounded UTF-8 diagnostics from the child process.
     for stream in (sys.stdout, sys.stderr):
@@ -160,6 +313,15 @@ def main():
     action.add_argument("--raw", choices=("pack", "unpack", "delete"),
                         help="only archive, restore or delete the raw frames of --index")
     action.add_argument("--compact-folder", type=Path, help="archive the raw frames of every finished recording here")
+    action.add_argument("--add-formats", type=Path, metavar="EXPORT_DIR",
+                        help="0.7: export --formats again from the raw data of --index into this existing export folder")
+    action.add_argument("--scan-exports", type=Path, metavar="CAPTURE_DIR",
+                        help="0.7: list generic exports with their formats and raw-data state as JSON")
+    action.add_argument("--find-ffmpeg", action="store_true", help="0.7: report the ffmpeg that would be used as JSON")
+    cli.add_argument("--formats", default="exr",
+                     help="0.7: comma-separated exr,h264,prores (generic recordings; default exr)")
+    cli.add_argument("--ffmpeg", help="0.7: ffmpeg.exe path or folder (default: search PATH and common folders)")
+    cli.add_argument("--overwrite", action="store_true", help="0.7: with --add-formats, regenerate formats that exist")
     cli.add_argument("--exr-precision", choices=("half", "full"), default="half")
     crop = cli.add_mutually_exclusive_group()
     crop.add_argument("--crop", action="store_true",
@@ -180,10 +342,35 @@ def main():
         cli.error("Review and raw-frame trim require --paced-operations.")
     if args.review and (args.approved_review or args.first is not None or args.last is not None):
         cli.error("Apply --first or --last when exporting with --out.")
-    if not args.compact_folder and args.index is None:
+    if not (args.compact_folder or args.scan_exports or args.find_ffmpeg) and args.index is None:
         cli.error("--index is required.")
+    try:
+        formats = video_layers.parse_formats(args.formats)
+    except ValueError as exc:
+        cli.error(str(exc))
+    if args.find_ffmpeg:
+        path, detail = video_layers.find_ffmpeg(args.ffmpeg)
+        print(json.dumps({"path": str(path) if path else None, "version": detail if path else None,
+                          "error": None if path else detail}, ensure_ascii=False))
+        return
+    if args.scan_exports:
+        try:
+            print(json.dumps(scan_exports(args.scan_exports), ensure_ascii=False))
+        except OSError as exc:
+            cli.exit(1, f"无法读取采集目录。{exc}\n")
+        return
     progress = ProgressFile(args.progress)
     atexit.register(progress.close)  # also runs on cli.exit()
+    if args.add_formats:
+        try:
+            summary = add_formats(args.index, args.add_formats, formats, precision=args.exr_precision,
+                                  ffmpeg_path=args.ffmpeg, overwrite=args.overwrite, progress=progress)
+        except FileExistsError as exc:
+            cli.exit(3, f"{exc}\n")
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            cli.exit(1, f"未能重新导出，原导出目录保持不变。{exc}\n")
+        print(json.dumps(summary, ensure_ascii=False))
+        return
     if args.compact_folder or args.raw:
         try:
             if args.compact_folder:
@@ -206,7 +393,8 @@ def main():
         if args.paced_operations:
             result = export_paced(args.index, args.out, args.first, args.last, args.approved_review,
                                   precision=args.exr_precision, crop=args.crop, coverage=args.coverage,
-                                  progress=progress, raw_action=None if args.after_export == "keep" else args.after_export)
+                                  progress=progress, raw_action=None if args.after_export == "keep" else args.after_export,
+                                  formats=formats, ffmpeg_path=args.ffmpeg)
         else:
             result = export(args.index, args.out, args.replay_exe or program.with_name("replay_draw_packet.exe"),
                             args.adapter_index)
@@ -216,7 +404,7 @@ def main():
         cli.exit(1, f"未能导出蓝扇序列。{exc}\n")
     if args.paced_operations:
         duration = len(result["timelineSourceIndices"]) / result["outputFps"]
-        print(f"已保存 {len(result['sourceFrames'])} 帧，时长 {duration:.3f} 秒。")
+        print(f"已保存 {len(result['sourceFrames'])} 帧，时长 {duration:.3f} 秒。" + (result.get("videoSkipped") or ""))
     else:
         print(f"已保存 {len(result['frames'])} 帧，时长 {result['timing']['durationSeconds']:.3f} 秒。")
 

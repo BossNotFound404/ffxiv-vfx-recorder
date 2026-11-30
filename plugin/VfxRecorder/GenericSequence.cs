@@ -11,6 +11,7 @@ namespace VfxRecorder;
 // Generic affine recording (0.5.0+): select the draws that a same-session
 // preset comparison found, replay them natively onto black/white/gray plates
 // for every paced 60 fps frame, and export multiply/add EXR sequences.
+// 0.7: also (or only) as H.264 / ProRes 4444 dual videos, and re-export from raw data.
 internal static class GenericSequence
 {
     internal const int MaxKeys = 16, DefaultFrames = 240, MaxFrames = 360;
@@ -144,8 +145,18 @@ internal static class GenericSequence
     // 0.6 export options. Half precision and cropping shrink the EXR layers;
     // AfterExport decides what happens to the raw frames once export succeeded.
     internal enum AfterExport { Keep, Pack, Delete }
-    internal sealed record ExportOptions(bool Half = true, bool Crop = false, bool Coverage = false, AfterExport Raw = AfterExport.Pack);
-    internal sealed record ExportResult(string Folder, long ImageBytes, double Seconds, string RawNote);
+    // 0.7: formats are chosen independently ("exr", "h264", "prores"); H.264 dual video is the default.
+    internal static readonly string[] AllFormats = ["exr", "h264", "prores"];
+    internal static string FormatName(string format) => format switch
+    {
+        "exr" => "EXR 序列", "h264" => "H.264 双视频", "prores" => "ProRes 4444 双视频", _ => format,
+    };
+    internal sealed record ExportOptions(bool Half = true, bool Crop = false, bool Coverage = false, AfterExport Raw = AfterExport.Pack,
+        string[]? Formats = null, string? Ffmpeg = null)
+    {
+        internal string[] Chosen => Formats is { Length: > 0 } f ? AllFormats.Where(x => Array.IndexOf(f, x) >= 0).ToArray() : ["h264"];
+    }
+    internal sealed record ExportResult(string Folder, long ImageBytes, double Seconds, string RawNote, string[] Formats, string? VideoNote);
     internal sealed record Progress(string Phase, int Done, int Total);
 
     internal static string ProgressPath(Take take) => take.Index + ".progress.json";
@@ -182,6 +193,8 @@ internal static class GenericSequence
         yield return "--exr-precision"; yield return options.Half ? "half" : "full";
         yield return options.Crop ? "--crop" : "--no-crop";
         if (options.Coverage) yield return "--coverage";
+        yield return "--formats"; yield return string.Join(',', options.Chosen);
+        if (!string.IsNullOrWhiteSpace(options.Ffmpeg)) { yield return "--ffmpeg"; yield return options.Ffmpeg.Trim(); }
         yield return "--after-export";
         yield return options.Raw switch { AfterExport.Pack => "pack", AfterExport.Delete => "delete", _ => "keep" };
         yield return "--progress"; yield return ProgressPath(take);
@@ -217,7 +230,99 @@ internal static class GenericSequence
             "导出目录与本次录制不符。");
         long images = m.TryGetProperty("performance", out var perf) && perf.TryGetProperty("imageBytes", out var b) &&
             b.TryGetInt64(out long value) ? value : 0;
-        return new(output, images, seconds, RawNote(m));
+        return new(output, images, seconds, RawNote(m), Formats(m), ReadString(m, "videoSkipped"));
+    }
+
+    internal static string[] Formats(JsonElement manifest) =>
+        manifest.TryGetProperty("formats", out var list) && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Select(f => f.GetString() ?? "").Where(x => Array.IndexOf(AllFormats, x) >= 0).ToArray()
+            : ["exr"];
+
+    private static ProcessStartInfo Tool(FileInfo? assembly, IEnumerable<string> args)
+    {
+        string exe = FanSequenceExporter.ToolPath(assembly);
+        Require(File.Exists(exe), "缺少全画幅整理工具 FanExport。");
+        var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe)!, UseShellExecute = false,
+            CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
+            StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8 };
+        foreach (string arg in args) start.ArgumentList.Add(arg);
+        return start;
+    }
+
+    private static string LastLine(string output) =>
+        output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? "";
+
+    // 0.7: which ffmpeg the exporter would use.
+    internal sealed record FfmpegInfo(string? Path, string? Version, string? Error);
+
+    internal static async Task<FfmpegInfo> FindFfmpegAsync(FileInfo? assembly, string? path, CancellationToken cancellation)
+    {
+        var args = new List<string> { "--find-ffmpeg" };
+        if (!string.IsNullOrWhiteSpace(path)) { args.Add("--ffmpeg"); args.Add(path.Trim()); }
+        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, args), "查找 ffmpeg", cancellation).ConfigureAwait(false);
+        if (run.ExitCode != 0) return new(null, null, (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        using var doc = JsonDocument.Parse(LastLine(run.Output));
+        var r = doc.RootElement;
+        return new(ReadString(r, "path"), ReadString(r, "version"), ReadString(r, "error"));
+    }
+
+    // 0.7: export more formats from the raw data of earlier recordings.
+    internal sealed record ExportEntry(string Folder, string Name, string Index, int Frames, string[] Formats, string Raw)
+    {
+        internal bool CanExport => Raw is "raw" or "packed";
+        internal string RawText => Raw switch
+        {
+            "raw" => "原始数据未压缩", "packed" => "原始数据已压缩", "deleted" => "原始数据已删除，无法重新导出",
+            "missing" => "找不到原始记录", _ => "原始数据不完整",
+        };
+    }
+
+    internal static async Task<ExportEntry[]> ScanExportsAsync(FileInfo? assembly, string folder, CancellationToken cancellation)
+    {
+        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, ["--scan-exports", folder]), "扫描导出", cancellation)
+            .ConfigureAwait(false);
+        if (run.ExitCode != 0)
+            throw new InvalidDataException("无法扫描导出目录。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        using var doc = JsonDocument.Parse(LastLine(run.Output));
+        return doc.RootElement.GetProperty("exports").EnumerateArray().Select(e => new ExportEntry(
+            ReadString(e, "folder") ?? "", ReadString(e, "name") ?? "", ReadString(e, "index") ?? "", ReadInt(e, "frames"),
+            e.GetProperty("formats").EnumerateArray().Select(f => f.GetString() ?? "").Where(x => Array.IndexOf(AllFormats, x) >= 0).ToArray(),
+            ReadString(e, "raw") ?? "")).ToArray();
+    }
+
+    internal sealed class FormatsExistException(string message) : Exception(message);
+
+    internal static string ReexportProgressPath(ExportEntry entry) => Path.Combine(entry.Folder, "reexport.progress.json");
+
+    internal static IEnumerable<string> ReexportArguments(ExportEntry entry, string[] formats, bool half, string? ffmpeg, bool overwrite)
+    {
+        yield return "--index"; yield return entry.Index;
+        yield return "--add-formats"; yield return entry.Folder;
+        yield return "--formats"; yield return string.Join(',', AllFormats.Where(x => Array.IndexOf(formats, x) >= 0));
+        yield return "--exr-precision"; yield return half ? "half" : "full";
+        if (!string.IsNullOrWhiteSpace(ffmpeg)) { yield return "--ffmpeg"; yield return ffmpeg.Trim(); }
+        if (overwrite) yield return "--overwrite";
+        yield return "--progress"; yield return ReexportProgressPath(entry);
+    }
+
+    internal static async Task<string> ReexportAsync(FileInfo? assembly, ExportEntry entry, string[] formats, bool half,
+        string? ffmpeg, bool overwrite, CancellationToken cancellation)
+    {
+        Require(entry.CanExport, entry.RawText + "。");
+        (int ExitCode, string Output, string Error) run;
+        try
+        {
+            run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, ReexportArguments(entry, formats, half, ffmpeg, overwrite)),
+                "重新导出", cancellation).ConfigureAwait(false);
+        }
+        finally { TryDelete(ReexportProgressPath(entry)); TryDelete(ReexportProgressPath(entry) + ".tmp"); }
+        string error = (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim();
+        if (run.ExitCode == 3) throw new FormatsExistException(error);
+        if (run.ExitCode != 0) throw new InvalidDataException(error);
+        using var doc = JsonDocument.Parse(LastLine(run.Output));
+        var r = doc.RootElement;
+        var added = r.GetProperty("added").EnumerateArray().Select(f => FormatName(f.GetString() ?? "")).ToArray();
+        return $"{entry.Name}：已导出 {string.Join("、", added)}。" + (ReadString(r, "note") ?? "");
     }
 
     private static long Long(JsonElement e, string name) =>

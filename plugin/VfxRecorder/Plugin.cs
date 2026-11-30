@@ -141,6 +141,7 @@ public sealed partial class Plugin : IDalamudPlugin
             if (ImGui.TreeNode("更多操作"))
             {
                 DrawCompactRecordings();
+                DrawReexport();
                 ImGui.Separator();
                 if (!IsBusy()) DrawSavedRecording();
                 DrawSavedDrawReview();

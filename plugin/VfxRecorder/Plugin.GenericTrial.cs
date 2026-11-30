@@ -11,7 +11,8 @@ namespace VfxRecorder;
 // recording and the EXR/raw-data size options.
 public sealed partial class Plugin
 {
-    private sealed record GenericOutput(Guid RunId, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote);
+    private sealed record GenericOutput(Guid RunId, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
+        string[] Formats, string? VideoNote);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
         internal readonly Guid RunId = runId;
@@ -40,7 +41,16 @@ public sealed partial class Plugin
     // writes full-frame layers. --no-crop stays the CLI default path as well.
     private GenericSequence.ExportOptions GenericExportOptions() => new(
         shortcutSettings.ExrHalf, false, shortcutSettings.ExportCoverage,
-        (GenericSequence.AfterExport)Math.Clamp(shortcutSettings.RawAfterExport, 0, 2));
+        (GenericSequence.AfterExport)Math.Clamp(shortcutSettings.RawAfterExport, 0, 2), ChosenFormats(), shortcutSettings.FfmpegPath);
+
+    private string[] ChosenFormats()
+    {
+        var list = new List<string>();
+        if (shortcutSettings.ExportExr) list.Add("exr");
+        if (shortcutSettings.ExportH264) list.Add("h264");
+        if (shortcutSettings.ExportProRes) list.Add("prores");
+        return list.Count > 0 ? list.ToArray() : ["h264"];
+    }
 
     private static void StepTitle(int step, string title)
     {
@@ -62,7 +72,8 @@ public sealed partial class Plugin
             var p = trial.Progress;
             string phase = p?.Phase switch
             {
-                "export" => "正在整理 EXR 序列",
+                "export" => "正在整理图层并编码",
+                "video" => "正在核对视频",
                 "compress" => "正在无损压缩原始数据",
                 "verify" => "正在逐帧核对压缩结果",
                 _ => "正在准备导出",
@@ -142,35 +153,181 @@ public sealed partial class Plugin
             StepTitle(5, "导出完成");
             string check = output.Mismatch.Length == 0 ? "灰底自检全部通过。"
                 : $"灰底自检有 {output.Mismatch.Length} 帧不符合相乘 + 相加模型（见 sequence.json 的 affineMismatchSourceFrames）。";
-            string size = output.ImageBytes > 0 ? $"EXR 共 {GenericSequence.Megabytes(output.ImageBytes)}，" : "";
-            WrappedPresetText($"已导出 {output.Frames} 帧相乘、相加 EXR 序列，{size}用时 {output.Seconds:0} 秒。{check}{output.RawNote}");
-            WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。");
+            string size = output.ImageBytes > 0 ? $"共 {GenericSequence.Megabytes(output.ImageBytes)}，" : "";
+            string formats = string.Join("、", output.Formats.Select(GenericSequence.FormatName));
+            WrappedPresetText($"已导出 {output.Frames} 帧相乘、相加图层（{formats}），{size}用时 {output.Seconds:0} 秒。{check}{output.RawNote}");
+            if (output.VideoNote is { Length: > 0 } note) WrappedPresetText(note);
+            WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。" +
+                "其他剪辑软件：把 03-video 里的 multiply 设为「正片叠底」、add 设为「相加」叠在画面上（见导入说明.txt）。");
             if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
             ImGui.SameLine();
             if (ImGui.SmallButton("复制导入脚本路径")) ImGui.SetClipboardText(Path.Combine(output.Folder, GenericSequence.Importer));
         }
     }
 
+    private Task<GenericSequence.FfmpegInfo>? ffmpegCheck;
+    private string ffmpegNotice = "";
+
     private void DrawExportOptions()
     {
         if (!ImGui.TreeNode("导出设置###genericExport")) return;
         bool changed = false;
+        bool h264 = shortcutSettings.ExportH264, prores = shortcutSettings.ExportProRes, exr = shortcutSettings.ExportExr;
         bool half = shortcutSettings.ExrHalf, coverage = shortcutSettings.ExportCoverage;
-        changed |= ImGui.Checkbox("半精度 EXR（体积约为 32 位的 1/3，相乘层误差约 1/4000）", ref half);
+        ImGui.TextUnformatted("导出格式（可多选）：");
+        changed |= ImGui.Checkbox("H.264 双视频（推荐：体积小，各种软件都能用）", ref h264);
+        changed |= ImGui.Checkbox("ProRes 4444 双视频（与 EXR 观感相同，剪辑更流畅，体积较大）", ref prores);
+        changed |= ImGui.Checkbox("EXR 序列（完整精度，体积最大）", ref exr);
+        if (!h264 && !prores && !exr) h264 = true;
+        if (exr)
+        {
+            ImGui.Indent();
+            changed |= ImGui.Checkbox("半精度 EXR（体积约为 32 位的 1/3，相乘层误差约 1/4000）", ref half);
+            ImGui.Unindent();
+        }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
+        if (h264 || prores) DrawFfmpegSetting();
         int raw = Math.Clamp(shortcutSettings.RawAfterExport, 0, 2);
         ImGui.TextUnformatted("导出成功后，原始数据：");
-        changed |= ImGui.RadioButton("无损压缩并保留（可重新导出）", ref raw, (int)GenericSequence.AfterExport.Pack);
+        changed |= ImGui.RadioButton("无损压缩并保留（可重新导出其他格式）", ref raw, (int)GenericSequence.AfterExport.Pack);
         changed |= ImGui.RadioButton("保持不压缩", ref raw, (int)GenericSequence.AfterExport.Keep);
         changed |= ImGui.RadioButton("删除（之后无法重新导出）", ref raw, (int)GenericSequence.AfterExport.Delete);
+        if (raw == (int)GenericSequence.AfterExport.Delete && !exr && !prores)
+            WrappedPresetText("注意：删除原始数据后，H.264 视频将是这次录制的唯一存档，以后无法再导出 EXR 或 ProRes。");
         if (changed)
         {
+            shortcutSettings.ExportH264 = h264;
+            shortcutSettings.ExportProRes = prores;
+            shortcutSettings.ExportExr = exr;
             shortcutSettings.ExrHalf = half;
             shortcutSettings.ExportCoverage = coverage;
             shortcutSettings.RawAfterExport = raw;
             pi.SavePluginConfig(shortcutSettings);
         }
         ImGui.TreePop();
+    }
+
+    private void DrawFfmpegSetting()
+    {
+        string path = shortcutSettings.FfmpegPath ?? "";
+        ImGui.SetNextItemWidth(320);
+        if (ImGui.InputText("ffmpeg 位置（留空自动查找）###ffmpegPath", ref path, 512))
+        {
+            shortcutSettings.FfmpegPath = path;
+            pi.SavePluginConfig(shortcutSettings);
+            ffmpegNotice = "";
+        }
+        ImGui.SameLine();
+        ImGui.BeginDisabled(ffmpegCheck is { IsCompleted: false });
+        if (ImGui.SmallButton("检测"))
+        {
+            var assembly = pi.AssemblyLocation;
+            string? chosen = shortcutSettings.FfmpegPath;
+            ffmpegNotice = "正在检测……";
+            ffmpegCheck = Task.Run(() => GenericSequence.FindFfmpegAsync(assembly, chosen, lifetime.Token));
+        }
+        ImGui.EndDisabled();
+        if (ffmpegCheck is { IsCompleted: true } done)
+        {
+            try
+            {
+                var info = done.GetAwaiter().GetResult();
+                ffmpegNotice = info.Path is { } found ? $"将使用：{found}（{info.Version}）" : info.Error ?? "没有找到 ffmpeg。";
+            }
+            catch (Exception e) { ffmpegNotice = ShortBurstFailure(e); }
+            ffmpegCheck = null;
+        }
+        if (ffmpegNotice.Length > 0) WrappedPresetText(ffmpegNotice);
+        else WrappedPresetText("找不到 ffmpeg 时会跳过视频，改为导出 EXR。");
+    }
+
+    private Task<GenericSequence.ExportEntry[]>? reexportScan;
+    private GenericSequence.ExportEntry[] reexportEntries = [];
+    private Task<string>? reexportTask;
+    private GenericSequence.ExportEntry? reexportRunning;
+    private string? reexportConfirm;
+    private string reexportNotice = "";
+    private GenericSequence.Progress? reexportProgress;
+    private long reexportReadTicks;
+
+    // 0.7: export the currently selected formats again from the raw data of earlier recordings.
+    private void DrawReexport()
+    {
+        ImGui.Separator();
+        ImGui.TextUnformatted("重新导出旧录制");
+        if (reexportTask is { } task)
+        {
+            if (!task.IsCompleted)
+            {
+                if (reexportRunning is { } running && Environment.TickCount64 - reexportReadTicks > 250)
+                {
+                    reexportReadTicks = Environment.TickCount64;
+                    reexportProgress = GenericSequence.ReadProgress(GenericSequence.ReexportProgressPath(running)) ?? reexportProgress;
+                }
+                var p = reexportProgress;
+                ImGui.ProgressBar(p is { Total: > 0 } ? Math.Clamp(p.Done / (float)p.Total, 0, 1) : 0, new System.Numerics.Vector2(-1, 0),
+                    p is { Total: > 0 } ? $"{p.Done}/{p.Total}" : "");
+                WrappedPresetText($"正在重新导出 {reexportRunning?.Name}……");
+                return;
+            }
+            try
+            {
+                reexportNotice = task.GetAwaiter().GetResult();
+                reexportScan = null; // rescan to show the new formats
+                reexportEntries = [];
+            }
+            catch (GenericSequence.FormatsExistException e) { reexportNotice = e.Message; reexportConfirm = reexportRunning?.Folder; }
+            catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : "重新导出未完成。" + ShortBurstFailure(e); }
+            reexportTask = null;
+            reexportProgress = null;
+        }
+        string[] formats = ChosenFormats();
+        WrappedPresetText($"用原始数据为以前的通用录制补充导出：{string.Join("、", formats.Select(GenericSequence.FormatName))}" +
+            "（在上方「导出设置」中选择格式）。新文件放进原导出目录，已有的格式不会被覆盖，除非确认。");
+        if (reexportNotice.Length > 0) WrappedPresetText(reexportNotice);
+        bool busy = IsBusy() || genericTrial != null || compactTask != null;
+        ImGui.BeginDisabled(busy || reexportScan is { IsCompleted: false });
+        if (ImGui.SmallButton(reexportEntries.Length == 0 ? "列出以前的录制" : "刷新列表"))
+        {
+            var assembly = pi.AssemblyLocation;
+            string folder = FanSequenceBridge.CurrentSession().Directory;
+            reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token));
+        }
+        ImGui.EndDisabled();
+        if (reexportScan is { IsCompleted: true } scan && reexportEntries.Length == 0)
+        {
+            try { reexportEntries = scan.GetAwaiter().GetResult(); if (reexportEntries.Length == 0) reexportNotice = "采集目录里没有通用录制的导出。"; }
+            catch (Exception e) { reexportNotice = ShortBurstFailure(e); reexportScan = null; }
+        }
+        ImGui.BeginDisabled(busy);
+        foreach (var entry in reexportEntries.Take(30))
+        {
+            string have = entry.Formats.Length > 0 ? string.Join("、", entry.Formats.Select(GenericSequence.FormatName)) : "无完整格式";
+            ImGui.TextUnformatted($"{entry.Name} · {entry.Frames} 帧 · 已有：{have} · {entry.RawText}");
+            if (!entry.CanExport) continue;
+            ImGui.SameLine();
+            bool confirm = reexportConfirm == entry.Folder;
+            if (ImGui.SmallButton((confirm ? "确认覆盖并导出" : "导出所选格式") + "###re" + entry.Folder))
+                StartReexport(entry, formats, overwrite: confirm);
+            if (confirm)
+            {
+                ImGui.SameLine();
+                if (ImGui.SmallButton("取消###reCancel" + entry.Folder)) { reexportConfirm = null; reexportNotice = ""; }
+            }
+        }
+        ImGui.EndDisabled();
+    }
+
+    private void StartReexport(GenericSequence.ExportEntry entry, string[] formats, bool overwrite)
+    {
+        var assembly = pi.AssemblyLocation;
+        bool half = shortcutSettings.ExrHalf;
+        string? ffmpeg = shortcutSettings.FfmpegPath;
+        reexportConfirm = null;
+        reexportNotice = "";
+        reexportRunning = entry;
+        reexportProgress = null;
+        reexportTask = Task.Run(() => GenericSequence.ReexportAsync(assembly, entry, formats, half, ffmpeg, overwrite, lifetime.Token));
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -317,7 +474,7 @@ public sealed partial class Plugin
                 next.Exporting = true;
                 var result = await GenericSequence.ExportAsync(assembly, take, options, next.Stop.Token).ConfigureAwait(false);
                 return new GenericOutput(next.RunId, result.Folder, take.Frames, take.AffineMismatchFrames,
-                    result.ImageBytes, result.Seconds, result.RawNote);
+                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote);
             });
             genericNotice = "";
             genericTrial = next;

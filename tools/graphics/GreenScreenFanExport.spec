@@ -9,6 +9,11 @@ from PyInstaller.utils.hooks import copy_metadata
 
 here = Path(SPECPATH)
 data = [(str(here / "fan_sequence_import.jsx"), "."), (str(Path(sys.base_prefix) / "LICENSE.txt"), "licenses/python")]
+# 0.7: generic importer and the AE template that carries "Interpret As Linear Light: Off".
+data.append((str(here / "generic_sequence_import.jsx"), "."))
+for name in ("exr-linear-off-template.aep", "exr-linear-off-template.exr"):
+    if (here / "ae" / name).is_file():
+        data.append((str(here / "ae" / name), "ae"))
 for dependency in ("numpy", "OpenEXR", "Pillow"):
     data += copy_metadata(dependency)
 from importlib.metadata import distribution
