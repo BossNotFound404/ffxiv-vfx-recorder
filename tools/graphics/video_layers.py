@@ -116,8 +116,10 @@ def find_ffmpeg(explicit=None):
 
 def to_rgb48(values):
     """Layer values (H, W, 3) -> little-endian 16-bit RGB bytes, clipped to [0, 1]."""
-    data = np.clip(np.asarray(values, np.float32), 0.0, 1.0)
-    return (data * 65535.0 + 0.5).astype("<u2").tobytes()
+    data = np.clip(np.asarray(values, np.float32), 0.0, 1.0)  # always a new array
+    data *= 65535.0
+    data += 0.5
+    return data.astype("<u2").tobytes()
 
 
 class LayerVideo:
@@ -198,10 +200,18 @@ class LayerVideos:
     def write(self, multiply, add, repeat):
         if repeat <= 0:
             return
+        payloads = {}
         for name, values in (("multiply", multiply), ("add", add)):
-            self.clipped[name + "Above1"] += int(np.count_nonzero(np.any(values > 1, axis=-1)))
-            self.clipped[name + "Below0"] += int(np.count_nonzero(np.any(values < 0, axis=-1)))
-        payloads = {"multiply": to_rgb48(multiply), "add": to_rgb48(add)}
+            # float32 once: numpy compares half floats without SIMD, which made 0.7.0-dev export slow.
+            # Whole-array max/min are fast; per-pixel counts only when something is out of range.
+            data = np.asarray(values, np.float32)
+            if data.max() > 1:
+                self.clipped[name + "Above1"] += int(np.count_nonzero(
+                    np.maximum(np.maximum(data[..., 0], data[..., 1]), data[..., 2]) > 1))
+            if data.min() < 0:
+                self.clipped[name + "Below0"] += int(np.count_nonzero(
+                    np.minimum(np.minimum(data[..., 0], data[..., 1]), data[..., 2]) < 0))
+            payloads[name] = to_rgb48(data)
         for (fmt, layer), writer in self.writers.items():
             writer.write(payloads[layer], repeat)
 
