@@ -27,6 +27,12 @@ internal static class GenericSequence
     internal sealed record Plan(string ComparisonPath, string ComparisonSha256, KeyInfo[] Keys)
     {
         internal string[] Defaults() => Keys.Where(k => k.Default).Select(k => k.Key).Take(MaxKeys).ToArray();
+        // 0.7.1: every candidate is listed (0.7.0 kept the first 32 and showed that as the total).
+        internal int DefaultCount => Keys.Count(k => k.Default);
+        internal string CountText => $"候选共 {Keys.Length} 组，其中完整混合 {DefaultCount} 组";
+        internal string? DefaultOverflowNotice => DefaultCount <= MaxKeys ? null :
+            $"完整混合的候选有 {DefaultCount} 组，超过每次 {MaxKeys} 组的上限，只预选了排在前面的 {MaxKeys} 组；" +
+            $"另外 {DefaultCount - MaxKeys} 组在列表中未勾选，可先取消一组再勾选需要的组。";
     }
     internal sealed record Take(FanSequenceRequest Request, string Index, string IndexSha256, int Frames,
         string[] Keys, int[] AffineMismatchFrames, string? StopReason);
@@ -85,7 +91,7 @@ internal static class GenericSequence
                 (pair.Value.Shots == 1 ? "（仅 1 张：可能是短暂部分，也可能是无关特效）" : "");
             return new KeyInfo(pair.Key, label, pair.Value.Shots, blended, mask, blended && mask == 15);
         }).OrderByDescending(k => k.Default).ThenByDescending(k => k.Blended).ThenByDescending(k => k.Shots)
-          .ThenBy(k => k.Key, StringComparer.Ordinal).Take(32).ToArray();
+          .ThenBy(k => k.Key, StringComparer.Ordinal).ToArray();
         Require(keys.Length > 0,
             "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0 以上的原生扩展，并在本次登录中重新验证。");
         return new(comparisonPath, Hash(bytes), keys);
@@ -267,9 +273,20 @@ internal static class GenericSequence
     }
 
     // 0.7: export more formats from the raw data of earlier recordings.
-    internal sealed record ExportEntry(string Folder, string Name, string Index, int Frames, string[] Formats, string Raw)
+    // 0.7.1: per-format integrity -- "found" (light check), "verified" (full
+    // check), "damaged" (needs exporting again) or "missing" -- and the backup
+    // left by a re-export whose rollback did not finish.
+    internal sealed record FormatState(string State, string Detail);
+    internal sealed record ExportEntry(string Folder, string Name, string Index, int Frames, string[] Formats, string Raw,
+        IReadOnlyDictionary<string, FormatState>? States = null, string? Interrupted = null)
     {
         internal bool CanExport => Raw is "raw" or "packed";
+        internal FormatState? StateOf(string format) => States != null && States.TryGetValue(format, out var s) ? s : null;
+        internal string[] Damaged => AllFormats.Where(f => StateOf(f)?.State == "damaged").ToArray();
+        internal string HaveText => Formats.Length == 0 ? "无完整格式" : string.Join("、", Formats.Select(f =>
+            FormatName(f) + (StateOf(f)?.State == "verified" ? "（已核验）" : "（已发现文件）")));
+        internal string? DamagedText => Damaged.Length == 0 ? null :
+            "需要重新导出：" + string.Join("；", Damaged.Select(f => $"{FormatName(f)}（{StateOf(f)!.Detail}）"));
         internal string RawText => Raw switch
         {
             "raw" => "原始数据未压缩", "packed" => "原始数据已压缩", "deleted" => "原始数据已删除，无法重新导出",
@@ -291,11 +308,37 @@ internal static class GenericSequence
             bytes = ReadFile(list, 8 * 1024 * 1024);
         }
         finally { TryDelete(list); }
+        return ParseExports(bytes);
+    }
+
+    internal static ExportEntry[] ParseExports(byte[] bytes)
+    {
         using var doc = JsonDocument.Parse(bytes);
         return doc.RootElement.GetProperty("exports").EnumerateArray().Select(e => new ExportEntry(
             ReadString(e, "folder") ?? "", ReadString(e, "name") ?? "", ReadString(e, "index") ?? "", ReadInt(e, "frames"),
             e.GetProperty("formats").EnumerateArray().Select(f => f.GetString() ?? "").Where(x => Array.IndexOf(AllFormats, x) >= 0).ToArray(),
-            ReadString(e, "raw") ?? "")).ToArray();
+            ReadString(e, "raw") ?? "", ReadStates(e), ReadString(e, "interrupted"))).ToArray();
+    }
+
+    private static Dictionary<string, FormatState>? ReadStates(JsonElement e)
+    {
+        if (!e.TryGetProperty("formatStates", out var states) || states.ValueKind != JsonValueKind.Object) return null;
+        return states.EnumerateObject().Where(p => Array.IndexOf(AllFormats, p.Name) >= 0 && p.Value.ValueKind == JsonValueKind.Object)
+            .ToDictionary(p => p.Name, p => new FormatState(ReadString(p.Value, "state") ?? "", ReadString(p.Value, "detail") ?? ""));
+    }
+
+    // 0.7.1: full integrity check of one export (SHA-256, or decoding for exports written before 0.7.1).
+    internal static async Task<ExportEntry> VerifyExportAsync(FileInfo? assembly, ExportEntry entry, string? ffmpeg, CancellationToken cancellation)
+    {
+        var args = new List<string> { "--verify-export", entry.Folder };
+        if (!string.IsNullOrWhiteSpace(ffmpeg)) { args.Add("--ffmpeg"); args.Add(ffmpeg.Trim()); }
+        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, args), "核验导出", cancellation).ConfigureAwait(false);
+        if (run.ExitCode != 0)
+            throw new InvalidDataException("无法核验。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        using var doc = JsonDocument.Parse(LastLine(run.Output));
+        var states = ReadStates(doc.RootElement) ?? throw new InvalidDataException("核验结果缺少格式状态。");
+        string[] formats = AllFormats.Where(f => states.TryGetValue(f, out var st) && st.State is "found" or "verified").ToArray();
+        return entry with { States = states, Formats = formats };
     }
 
     internal sealed class FormatsExistException(string message) : Exception(message);

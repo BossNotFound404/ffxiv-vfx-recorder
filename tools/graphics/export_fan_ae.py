@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
@@ -12,6 +13,7 @@ import time
 from fan_display_profile import InsufficientColorEvidence, resolve_profile
 from pack_fan_sequence import pack, read_index
 from pack_fan_operations import move_with_retry
+import export_integrity
 import raw_pack
 import video_layers
 
@@ -174,17 +176,111 @@ FORMAT_PATHS.update({fmt: tuple(video_layers.video_paths(fmt).values()) for fmt 
 
 
 def present_formats(folder, report):
-    """Formats whose files are complete in an existing generic export folder."""
-    count = len(report.get("sourceFrames", []))
-    present = []
-    for fmt, paths in FORMAT_PATHS.items():
-        if fmt == "exr":
-            ok = all(len(list((folder / rel).glob("*.exr"))) == count > 0 for rel in paths)
-        else:
-            ok = all((folder / rel).is_file() and (folder / rel).stat().st_size > 0 for rel in paths)
-        if ok:
-            present.append(fmt)
-    return present
+    """Formats whose files pass the light integrity check (0.7.1: names, headers, box structure, sizes)."""
+    return [fmt for fmt, row in export_integrity.check_all(folder, report).items() if row["state"] in ("found", "verified")]
+
+
+BACKUP_PREFIX = ".fan-reexport-backup-"
+
+
+class RollbackFailed(RuntimeError):
+    """A re-export failed and the old files could not all be put back; they are kept in .backup."""
+
+    def __init__(self, message, backup):
+        super().__init__(message)
+        self.backup = backup
+
+
+def _digests(folder, rels):
+    """{relative POSIX path: sha256} of every file at or under the given relative paths."""
+    out = {}
+    for rel in rels:
+        path = folder / rel
+        files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path] if path.is_file() else []
+        for f in files:
+            out[f.relative_to(folder).as_posix()] = export_integrity.sha256_file(f)
+    return out
+
+
+def _write_journal(backup, journal):
+    temp = backup / "journal.json.tmp"
+    temp.write_text(json.dumps(journal, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temp, backup / "journal.json")
+
+
+def replace_items(folder, staged, items):
+    """Replace folder/<item> by staged/<item> for every item, all or nothing (0.7.1).
+
+    Old items are moved into a backup folder next to the export (not a
+    temporary folder: it must survive a failed rollback). A journal records
+    every step. On failure the new items are removed and the old ones moved
+    back, and the result is compared with the SHA-256 taken before; if that
+    is impossible the backup stays and RollbackFailed names it.
+    Returns the backup path if it could not be removed after success, else None.
+    """
+    backup = folder.parent / f"{BACKUP_PREFIX}{folder.name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    backup.mkdir()
+    journal = {"schema": "reexport-journal/1", "folder": folder.name, "items": list(items),
+               "before": _digests(folder, items), "backedUp": [], "installed": [], "state": "replacing"}
+    _write_journal(backup, journal)
+    try:
+        for rel in items:
+            if (folder / rel).exists():
+                (backup / rel).parent.mkdir(parents=True, exist_ok=True)
+                move_with_retry(folder / rel, backup / rel)
+                journal["backedUp"].append(rel)
+                _write_journal(backup, journal)
+        for rel in items:
+            if not (staged / rel).exists():
+                continue
+            (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+            move_with_retry(staged / rel, folder / rel)
+            journal["installed"].append(rel)
+            _write_journal(backup, journal)
+    except BaseException as exc:
+        try:
+            discard = backup / ".failed-new"
+            for rel in reversed(journal["installed"]):
+                (discard / rel).parent.mkdir(parents=True, exist_ok=True)
+                move_with_retry(folder / rel, discard / rel)
+            for rel in reversed(journal["backedUp"]):
+                (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                move_with_retry(backup / rel, folder / rel)
+            if _digests(folder, items) != journal["before"]:
+                raise RuntimeError("恢复后的文件与补导出前的摘要不一致。")
+        except BaseException as failure:
+            journal.update(state="rollback-failed", error=f"{type(exc).__name__}: {exc}",
+                           rollbackError=f"{type(failure).__name__}: {failure}")
+            try:
+                _write_journal(backup, journal)
+            except OSError:
+                pass
+            raise RollbackFailed(f"补导出失败，自动恢复也没有完成。原来的素材保存在：{backup}"
+                                 f"（journal.json 记录了每一步）。原因：{exc}；恢复时：{failure}", backup) from exc
+        shutil.rmtree(backup, ignore_errors=True)
+        raise
+    journal["state"] = "committed"
+    _write_journal(backup, journal)
+    try:
+        shutil.rmtree(backup)
+    except OSError:
+        return backup
+    return None
+
+
+def interrupted_reexports(capture_folder):
+    """{export folder name: backup path} for re-exports whose rollback did not finish."""
+    found = {}
+    for child in Path(capture_folder).iterdir():
+        if not (child.is_dir() and child.name.startswith(BACKUP_PREFIX)):
+            continue
+        try:
+            journal = json.loads((child / "journal.json").read_bytes())
+        except (OSError, ValueError):
+            continue
+        if journal.get("state") != "committed" and isinstance(journal.get("folder"), str):
+            found[journal["folder"]] = str(child)
+    return found
 
 
 def raw_status(index):
@@ -209,8 +305,14 @@ def read_generic_export(folder):
 
 
 def scan_exports(folder):
-    """List generic exports in a capture folder with their formats and raw-data state (0.7)."""
+    """List generic exports in a capture folder with their formats and raw-data state (0.7).
+
+    0.7.1: "formats" lists only formats passing the light integrity check;
+    "formatStates" gives found / verified / damaged / missing with a reason;
+    "interrupted" names the backup of a re-export whose rollback did not finish.
+    """
     rows = []
+    pending = interrupted_reexports(folder)
     for child in sorted(Path(folder).iterdir()):
         if not child.is_dir() or not (child / "sequence.json").is_file():
             continue
@@ -223,11 +325,25 @@ def scan_exports(folder):
             status = raw_status(index)
         except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError):
             status = "incomplete"
+        try:
+            states = export_integrity.check_all(child, report)
+        except OSError as exc:
+            states = {fmt: {"state": "damaged", "detail": f"无法读取：{exc}"} for fmt in video_layers.ALL_FORMATS}
         rows.append({"folder": str(child), "name": child.name, "index": str(index),
-                     "frames": len(report.get("sourceFrames", [])), "formats": present_formats(child, report),
+                     "frames": len(report.get("sourceFrames", [])),
+                     "formats": [f for f, r in states.items() if r["state"] in ("found", "verified")],
+                     "formatStates": states, "interrupted": pending.get(child.name),
                      "raw": status, "modified": int((child / "sequence.json").stat().st_mtime)})
     rows.sort(key=lambda row: row["modified"], reverse=True)
     return {"exports": rows}
+
+
+def verify_export(folder, ffmpeg_path=None):
+    """0.7.1: full integrity check of one generic export (SHA-256, or decoding for older exports)."""
+    folder = Path(folder).resolve(strict=True)
+    report = read_generic_export(folder)
+    ffmpeg, _ = video_layers.find_ffmpeg(ffmpeg_path)
+    return {"folder": str(folder), "formatStates": export_integrity.check_all(folder, report, full=True, ffmpeg=ffmpeg)}
 
 
 def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, overwrite=False, progress=None):
@@ -259,24 +375,6 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
         if [f["sha256"] for f in result["sourceFrames"]] != [f["sha256"] for f in report["sourceFrames"]] or \
                 result["timelineSourceIndices"] != report["timelineSourceIndices"]:
             raise ValueError("重新读取的原始帧与原导出不一致，未做任何修改。")
-        # Move the new files in; keep replaced ones aside until everything succeeded.
-        old, moved = work / "old", []
-        try:
-            for fmt in wanted:
-                for rel in FORMAT_PATHS[fmt]:
-                    target = folder / rel
-                    if target.exists():
-                        (old / rel).parent.mkdir(parents=True, exist_ok=True)
-                        move_with_retry(target, old / rel)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    move_with_retry(work / "new" / rel, target)
-                    moved.append(rel)
-        except OSError:
-            for rel in reversed(moved):
-                move_with_retry(folder / rel, work / "new" / rel)
-                if (old / rel).exists():
-                    move_with_retry(old / rel, folder / rel)
-            raise
         merged = dict(report)
         formats_now = [f for f in video_layers.ALL_FORMATS if f in set(present) | set(wanted)]
         merged.update(formats=formats_now, previewSourceTimes=result["previewSourceTimes"])
@@ -287,17 +385,26 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
         if result.get("video"):
             merged["video"] = {**(report.get("video") or {}), **result["video"]}
             merged.update(videoClippedPixels=result["videoClippedPixels"], ffmpeg=result["ffmpeg"])
+        merged["integrity"] = export_integrity.merge(report.get("integrity"), result.get("integrity"), wanted,
+                                                     len(report["sourceFrames"]))
         history = list(report.get("reexports", []))
         history.append({"formats": wanted, "overwrite": overwrite, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "exportSeconds": result["performance"]["exportSeconds"]})
         merged["reexports"] = history
         if note:
             merged["videoSkipped"] = note
-        for name, data in preview_files(merged, result["previewSourceTimes"], GENERIC_IMPORTER).items():
-            (folder / name).parent.mkdir(parents=True, exist_ok=True)
-            temp = folder / (name + ".tmp")
-            temp.write_bytes(data)
-            move_with_retry(temp, folder / name, replace=True)
+        # 0.7.1: the manifest, importer and guide are staged next to the new
+        # layers and replaced together with them, all or nothing.
+        staged = work / "new"
+        names = list(preview_files(merged, result["previewSourceTimes"], GENERIC_IMPORTER).items())
+        for name, data in names:
+            (staged / name).parent.mkdir(parents=True, exist_ok=True)
+            (staged / name).write_bytes(data)
+        layers = [rel for fmt in wanted for rel in FORMAT_PATHS[fmt]]
+        items = layers + [name for name, _ in names if name not in layers]
+        leftover = replace_items(folder, staged, items)
+        if leftover:
+            note = (note + " " if note else "") + f"补导出已完成，但备份目录未能删除，可手动删除：{leftover}"
     return {"folder": str(folder), "added": wanted, "formats": formats_now, "note": note}
 
 
@@ -319,6 +426,8 @@ def main():
     action.add_argument("--scan-exports", type=Path, metavar="CAPTURE_DIR",
                         help="0.7: list generic exports with their formats and raw-data state as JSON")
     action.add_argument("--find-ffmpeg", action="store_true", help="0.7: report the ffmpeg that would be used as JSON")
+    action.add_argument("--verify-export", type=Path, metavar="EXPORT_DIR",
+                        help="0.7.1: full integrity check of one generic export folder as JSON")
     cli.add_argument("--formats", default="exr",
                      help="0.7: comma-separated exr,h264,prores (generic recordings; default exr)")
     cli.add_argument("--ffmpeg", help="0.7: ffmpeg.exe path or folder (default: search PATH and common folders)")
@@ -344,7 +453,7 @@ def main():
         cli.error("Review and raw-frame trim require --paced-operations.")
     if args.review and (args.approved_review or args.first is not None or args.last is not None):
         cli.error("Apply --first or --last when exporting with --out.")
-    if not (args.compact_folder or args.scan_exports or args.find_ffmpeg) and args.index is None:
+    if not (args.compact_folder or args.scan_exports or args.find_ffmpeg or args.verify_export) and args.index is None:
         cli.error("--index is required.")
     try:
         formats = video_layers.parse_formats(args.formats)
@@ -354,6 +463,12 @@ def main():
         path, detail = video_layers.find_ffmpeg(args.ffmpeg)
         print(json.dumps({"path": str(path) if path else None, "version": detail if path else None,
                           "error": None if path else detail}, ensure_ascii=False))
+        return
+    if args.verify_export:
+        try:
+            print(json.dumps(verify_export(args.verify_export, args.ffmpeg), ensure_ascii=False))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            cli.exit(1, f"无法核验这个导出目录。{exc}\n")
         return
     if args.scan_exports:
         try:
@@ -375,8 +490,10 @@ def main():
                                   ffmpeg_path=args.ffmpeg, overwrite=args.overwrite, progress=progress)
         except FileExistsError as exc:
             cli.exit(3, f"{exc}\n")
+        except RollbackFailed as exc:
+            cli.exit(4, f"{exc}\n")
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            cli.exit(1, f"未能重新导出，原导出目录保持不变。{exc}\n")
+            cli.exit(1, f"未能重新导出，原导出目录已恢复为补导出之前的状态。{exc}\n")
         print(json.dumps(summary, ensure_ascii=False))
         return
     if args.compact_folder or args.raw:

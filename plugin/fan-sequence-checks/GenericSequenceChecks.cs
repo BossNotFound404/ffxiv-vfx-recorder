@@ -115,6 +115,76 @@ internal static class GenericSequenceChecks
             "压缩结果说明错误。");
         Require(Note("{\"rawArchive\":{\"error\":\"disk\"}}").Contains("原文件保持不变"), "压缩失败说明错误。");
         Require(Note("{\"rawArchive\":{\"deleted\":true,\"freedBytes\":1048576}}").Contains("无法再重新导出"), "删除说明错误。");
+
+        ManyCandidates(directory);
+        ExportListStates();
+    }
+
+    // 0.7.1: 0.7.0 kept the first 32 candidates and showed that as the total.
+    // 45 complete blends (one of them a short glow seen in a single sample,
+    // sorted after the 40 steady ones) plus 6 relit passes: all must be listed.
+    private static void ManyCandidates(string directory)
+    {
+        string folder = Path.Combine(directory, "generic-many");
+        Directory.CreateDirectory(folder);
+        var session = new FanProbeSession(4343, new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc), folder);
+        static string Key(int i) => (0x1000000000000000UL + (ulong)i).ToString("x16");
+        const string glow = "9999999999999999";
+        JsonObject Row(int n, string key, bool blend, int mask) => new()
+        {
+            ["type"] = "draw_indexed", ["sequence"] = n, ["drawOrdinal"] = n, ["elementCount"] = 6,
+            ["blendEnabled"] = blend, ["srcBlend"] = 5, ["dstBlend"] = 6, ["blendOp"] = 1, ["writeMask"] = mask, ["genericDrawKey"] = key,
+        };
+        void Report(int shot, IEnumerable<JsonObject> rows) => File.WriteAllText(
+            Path.Combine(folder, session.Stem + (shot == 1 ? "" : $"-shot-{shot}") + ".json"),
+            new JsonObject { ["hostExecutable"] = FanProbeSession.Host, ["processId"] = session.ProcessId,
+                ["sessionShot"] = shot, ["events"] = new JsonArray(rows.Select(r => (JsonNode)r).ToArray()) }.ToJsonString());
+        var steady = Enumerable.Range(0, 44).Select(Key).ToArray();
+        var relit = Enumerable.Range(100, 6).Select(Key).ToArray();
+        Report(2, []);
+        foreach (int shot in new[] { 5, 6, 7 })
+        {
+            var rows = steady.Select((k, i) => Row(i, k, true, 15)).Concat(relit.Select((k, i) => Row(200 + i, k, true, 7))).ToList();
+            if (shot == 6) rows.Add(Row(300, glow, true, 15));
+            Report(shot, rows);
+        }
+        string comparison = Path.Combine(folder, "comparison.json");
+        File.WriteAllText(comparison, new JsonObject
+        {
+            ["session"] = session.Stem,
+            ["empty"] = new JsonArray(new JsonObject { ["shotNumber"] = 2 }),
+            ["playing"] = new JsonArray(new JsonObject { ["shotNumber"] = 5 }, new JsonObject { ["shotNumber"] = 6 },
+                new JsonObject { ["shotNumber"] = 7 }),
+        }.ToJsonString());
+        var plan = GenericSequence.Collect(comparison, session);
+        int at = Array.FindIndex(plan.Keys, k => k.Key == glow);
+        Require(plan.Keys.Length == 51, $"应列出全部 51 组候选，实际 {plan.Keys.Length}。");
+        Require(at >= 33, $"测试前提：短暂发光应排在第 33 位之后（实际第 {at + 1} 位）。");
+        Require(plan.Keys[at].Default && plan.Keys[at].Label.Contains("仅 1 张"), "短暂发光应是可识别的完整混合候选。");
+        Require(plan.CountText.Contains("51") && plan.CountText.Contains("45"), "候选计数应显示真实总数：" + plan.CountText);
+        Require(plan.Defaults().Length == GenericSequence.MaxKeys && !plan.Defaults().Contains(glow), "默认仍只预选 16 组。");
+        Require(plan.DefaultOverflowNotice is { } n && n.Contains("45") && n.Contains("29"), "超过 16 组时应说明有多少组未预选。");
+    }
+
+    // 0.7.1: the scan list carries per-format integrity and interrupted re-exports;
+    // lists written by 0.7.0 (no states) still parse.
+    private static void ExportListStates()
+    {
+        const string list = """
+            {"exports":[{"folder":"F","name":"a-generic-AE","index":"I","frames":3,"formats":["exr"],"raw":"packed",
+              "formatStates":{"exr":{"state":"verified","detail":"SHA-256 与记录一致"},
+                              "h264":{"state":"damaged","detail":"03-video/add.mp4：文件被截断"},
+                              "prores":{"state":"missing","detail":""}},
+              "interrupted":"D:/cap/.fan-reexport-backup-a"},
+             {"folder":"G","name":"old-generic-AE","index":"J","frames":2,"formats":["h264"],"raw":"raw"}]}
+            """;
+        var rows = GenericSequence.ParseExports(System.Text.Encoding.UTF8.GetBytes(list));
+        Require(rows.Length == 2, "导出列表解析错误。");
+        Require(rows[0].HaveText == GenericSequence.FormatName("exr") + "（已核验）" && rows[0].Damaged.SequenceEqual(["h264"]) &&
+            rows[0].DamagedText!.Contains("截断") && rows[0].Interrupted == "D:/cap/.fan-reexport-backup-a",
+            "格式状态或中断备份解析错误：" + rows[0].HaveText + " / " + rows[0].DamagedText + " / " + rows[0].Interrupted);
+        Require(rows[1].States == null && rows[1].HaveText.Contains("已发现文件") && rows[1].DamagedText == null && rows[1].Interrupted == null,
+            "0.7.0 的列表格式应仍可解析。");
     }
 
     private static void Expect(Action action, string fragment)

@@ -118,21 +118,35 @@ public sealed partial class Plugin
             plan = genericPlan.Value;
         }
         var candidates = plan.Plan.Keys;
-        StepTitle(3, $"选择要录的绘制（已选 {genericChecked.Count} / 候选 {candidates.Length}）");
+        StepTitle(3, $"选择要录的绘制（已选 {genericChecked.Count} / {GenericSequence.MaxKeys}；{plan.Plan.CountText}）");
         WrappedPresetText("默认勾选所有完整混合的绘制，包括只在 1 张样本里出现的短暂部分。在实际场景中测试时，若其中混入了别的特效（例如他人技能），请取消勾选。" +
             "不混合或只写部分颜色通道的多半是特效灯光重新照亮的场景，默认不勾，勾上会把原地面带进图层。最多 16 个。");
-        if (ImGui.TreeNode($"查看或修改候选（已选 {genericChecked.Count}）###genericKeys"))
+        if (plan.Plan.DefaultOverflowNotice is { } overflow) WrappedPresetText(overflow);
+        if (ImGui.TreeNode($"查看或修改全部 {candidates.Length} 组候选（已选 {genericChecked.Count}）###genericKeys"))
         {
-            foreach (var key in candidates)
+            // 0.7.1: every candidate is listed; long lists scroll inside the panel.
+            bool scroll = candidates.Length > 20;
+            if (scroll) ImGui.BeginChild("##genericKeyList", new System.Numerics.Vector2(-1, ImGui.GetTextLineHeightWithSpacing() * 16), true, ImGuiWindowFlags.None);
+            foreach (var (title, group) in new[]
             {
-                bool on = genericChecked.Contains(key.Key);
-                ImGui.BeginDisabled(!on && genericChecked.Count >= GenericSequence.MaxKeys);
-                if (ImGui.Checkbox(key.Label + "###" + key.Key, ref on))
+                ("完整混合（默认勾选）", candidates.Where(k => k.Default).ToArray()),
+                ("其他（不混合或只写部分通道，默认不勾）", candidates.Where(k => !k.Default).ToArray()),
+            })
+            {
+                if (group.Length == 0) continue;
+                ImGui.TextDisabled($"{title}：{group.Length} 组");
+                foreach (var key in group)
                 {
-                    if (on) genericChecked.Add(key.Key); else genericChecked.Remove(key.Key);
+                    bool on = genericChecked.Contains(key.Key);
+                    ImGui.BeginDisabled(!on && genericChecked.Count >= GenericSequence.MaxKeys);
+                    if (ImGui.Checkbox(key.Label + "###" + key.Key, ref on))
+                    {
+                        if (on) genericChecked.Add(key.Key); else genericChecked.Remove(key.Key);
+                    }
+                    ImGui.EndDisabled();
                 }
-                ImGui.EndDisabled();
             }
+            if (scroll) ImGui.EndChild();
             if (ImGui.SmallButton("恢复默认勾选")) genericChecked = plan.Plan.Defaults().ToHashSet();
             ImGui.TreePop();
         }
@@ -249,6 +263,9 @@ public sealed partial class Plugin
     private string reexportNotice = "";
     private GenericSequence.Progress? reexportProgress;
     private long reexportReadTicks;
+    private Task<GenericSequence.ExportEntry>? verifyTask;
+    private string? verifyFolder;
+    private const int ReexportListLimit = 30;
 
     // 0.7: export the currently selected formats again from the raw data of earlier recordings.
     private void DrawReexport()
@@ -299,11 +316,37 @@ public sealed partial class Plugin
             try { reexportEntries = scan.GetAwaiter().GetResult(); if (reexportEntries.Length == 0) reexportNotice = "采集目录里没有通用录制的导出。"; }
             catch (Exception e) { reexportNotice = ShortBurstFailure(e); reexportScan = null; }
         }
-        ImGui.BeginDisabled(busy);
-        foreach (var entry in reexportEntries.Take(30))
+        if (verifyTask is { IsCompleted: true } verified)
         {
-            string have = entry.Formats.Length > 0 ? string.Join("、", entry.Formats.Select(GenericSequence.FormatName)) : "无完整格式";
-            ImGui.TextUnformatted($"{entry.Name} · {entry.Frames} 帧 · 已有：{have} · {entry.RawText}");
+            try
+            {
+                var updated = verified.GetAwaiter().GetResult();
+                reexportEntries = reexportEntries.Select(e => e.Folder == updated.Folder ? updated : e).ToArray();
+                reexportNotice = $"{updated.Name}：核验完成。" + (updated.DamagedText ?? "所列格式完整。");
+            }
+            catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : "核验未完成。" + ShortBurstFailure(e); }
+            verifyTask = null;
+            verifyFolder = null;
+        }
+        ImGui.BeginDisabled(busy || verifyTask != null);
+        if (reexportEntries.Length > ReexportListLimit)
+            WrappedPresetText($"共 {reexportEntries.Length} 条录制，这里只列出最近的 {ReexportListLimit} 条。");
+        foreach (var entry in reexportEntries.Take(ReexportListLimit))
+        {
+            ImGui.TextUnformatted($"{entry.Name} · {entry.Frames} 帧 · 已有：{entry.HaveText} · {entry.RawText}");
+            if (entry.DamagedText is { } damaged) WrappedPresetText(damaged);
+            if (entry.Interrupted is { } backup)
+                WrappedPresetText($"上次补导出没有完成，自动恢复也未成功。原来的素材保存在：{backup}（其中 journal.json 记录了每一步）。" +
+                    "请先把其中的文件放回导出目录或确认不再需要，再删除这个备份目录。");
+            ImGui.SameLine();
+            if (ImGui.SmallButton((verifyFolder == entry.Folder ? "核验中……" : "核验") + "###verify" + entry.Folder))
+            {
+                var assembly = pi.AssemblyLocation;
+                string? ffmpeg = shortcutSettings.FfmpegPath;
+                verifyFolder = entry.Folder;
+                reexportNotice = "";
+                verifyTask = Task.Run(() => GenericSequence.VerifyExportAsync(assembly, entry, ffmpeg, lifetime.Token));
+            }
             if (!entry.CanExport) continue;
             ImGui.SameLine();
             bool confirm = reexportConfirm == entry.Folder;

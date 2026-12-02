@@ -17,6 +17,7 @@ import OpenEXR
 from PIL import Image
 
 from pack_rt0_exr import write_rgb
+import export_integrity
 import raw_pack
 from pack_terrain_fan import ASSET, ASSET_SHA256
 import video_layers
@@ -595,6 +596,9 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
             if videos:
                 report.update(video=video_summary, videoClippedPixels=writers.clipped,
                               ffmpeg={"path": str(ffmpeg), "version": video_layers.ffmpeg_version(ffmpeg)})
+            # 0.7.1: name, size and SHA-256 of every layer file, so a later scan
+            # can tell a complete export from a damaged one.
+            report["integrity"] = export_integrity.record(stage, formats, len(frames))
         for name, data in preview_files(report, times, GENERIC_IMPORTER if generic else DEFAULT_IMPORTER).items():
             (stage / name).parent.mkdir(parents=True, exist_ok=True)
             (stage / name).write_bytes(data)
