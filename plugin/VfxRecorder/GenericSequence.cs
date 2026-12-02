@@ -277,10 +277,24 @@ internal static class GenericSequence
     // check), "damaged" (needs exporting again) or "missing" -- and the backup
     // left by a re-export whose rollback did not finish.
     internal sealed record FormatState(string State, string Detail);
+    // 0.7.1 review (R2): an entry can come from a re-export journal alone, when
+    // the export folder or its sequence.json is gone or unreadable ("Manifest").
+    // Such an entry, and any entry with a pending backup, cannot be exported again.
     internal sealed record ExportEntry(string Folder, string Name, string Index, int Frames, string[] Formats, string Raw,
-        IReadOnlyDictionary<string, FormatState>? States = null, string? Interrupted = null)
+        IReadOnlyDictionary<string, FormatState>? States = null, string? Interrupted = null,
+        string Manifest = "ok", int BackupCount = 0, string? Next = null)
     {
-        internal bool CanExport => Raw is "raw" or "packed";
+        internal bool ManifestReadable => Manifest == "ok";
+        internal bool CanExport => Raw is "raw" or "packed" && Interrupted == null && ManifestReadable;
+        internal string FramesText => Frames > 0 ? $"{Frames} 帧" : "帧数未知";
+        internal string? ManifestText => Manifest switch
+        {
+            "ok" => null, "missing" => "导出清单 sequence.json 不存在", "unreadable" => "导出清单 sequence.json 无法读取",
+            "folder-missing" => "导出目录不存在", _ => "导出清单状态未知",
+        };
+        internal string? PendingText => Interrupted == null ? null : Next ??
+            $"上次补导出没有完成，原来的素材保存在：{Interrupted}" + (BackupCount > 1 ? $"（另有 {BackupCount - 1} 个较早的备份目录）" : "") +
+            "。请先把备份中的文件放回导出目录，或确认不再需要，再删除备份目录；之后才能再次补导出。";
         internal FormatState? StateOf(string format) => States != null && States.TryGetValue(format, out var s) ? s : null;
         internal string[] Damaged => AllFormats.Where(f => StateOf(f)?.State == "damaged").ToArray();
         internal string HaveText => Formats.Length == 0 ? "无完整格式" : string.Join("、", Formats.Select(f =>
@@ -290,7 +304,7 @@ internal static class GenericSequence
         internal string RawText => Raw switch
         {
             "raw" => "原始数据未压缩", "packed" => "原始数据已压缩", "deleted" => "原始数据已删除，无法重新导出",
-            "missing" => "找不到原始记录", _ => "原始数据不完整",
+            "missing" => "找不到原始记录", "unknown" => "原始数据状态未知", _ => "原始数据不完整",
         };
     }
 
@@ -317,8 +331,13 @@ internal static class GenericSequence
         return doc.RootElement.GetProperty("exports").EnumerateArray().Select(e => new ExportEntry(
             ReadString(e, "folder") ?? "", ReadString(e, "name") ?? "", ReadString(e, "index") ?? "", ReadInt(e, "frames"),
             e.GetProperty("formats").EnumerateArray().Select(f => f.GetString() ?? "").Where(x => Array.IndexOf(AllFormats, x) >= 0).ToArray(),
-            ReadString(e, "raw") ?? "", ReadStates(e), ReadString(e, "interrupted"))).ToArray();
+            ReadString(e, "raw") ?? "", ReadStates(e), ReadString(e, "interrupted"),
+            ReadString(e, "manifest") ?? "ok", BackupCount(e), ReadString(e, "next"))).ToArray();
     }
+
+    private static int BackupCount(JsonElement e) =>
+        e.TryGetProperty("interruptedBackups", out var list) && list.ValueKind == JsonValueKind.Array ? list.GetArrayLength() :
+        ReadString(e, "interrupted") != null ? 1 : 0;
 
     private static Dictionary<string, FormatState>? ReadStates(JsonElement e)
     {
@@ -330,6 +349,7 @@ internal static class GenericSequence
     // 0.7.1: full integrity check of one export (SHA-256, or decoding for exports written before 0.7.1).
     internal static async Task<ExportEntry> VerifyExportAsync(FileInfo? assembly, ExportEntry entry, string? ffmpeg, CancellationToken cancellation)
     {
+        Require(entry.ManifestReadable, (entry.ManifestText ?? "") + "，无法核验。");
         var args = new List<string> { "--verify-export", entry.Folder };
         if (!string.IsNullOrWhiteSpace(ffmpeg)) { args.Add("--ffmpeg"); args.Add(ffmpeg.Trim()); }
         var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, args), "核验导出", cancellation).ConfigureAwait(false);
@@ -359,6 +379,8 @@ internal static class GenericSequence
     internal static async Task<string> ReexportAsync(FileInfo? assembly, ExportEntry entry, string[] formats, bool half,
         string? ffmpeg, bool overwrite, CancellationToken cancellation)
     {
+        Require(entry.PendingText == null, entry.PendingText ?? "");
+        Require(entry.ManifestReadable, (entry.ManifestText ?? "") + "。");
         Require(entry.CanExport, entry.RawText + "。");
         (int ExitCode, string Output, string Error) run;
         try

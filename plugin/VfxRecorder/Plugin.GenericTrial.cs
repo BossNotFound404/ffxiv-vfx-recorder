@@ -333,11 +333,13 @@ public sealed partial class Plugin
             WrappedPresetText($"共 {reexportEntries.Length} 条录制，这里只列出最近的 {ReexportListLimit} 条。");
         foreach (var entry in reexportEntries.Take(ReexportListLimit))
         {
-            ImGui.TextUnformatted($"{entry.Name} · {entry.Frames} 帧 · 已有：{entry.HaveText} · {entry.RawText}");
+            ImGui.TextUnformatted(entry.ManifestText is { } manifest
+                ? $"{entry.Name} · {manifest} · {entry.FramesText} · 等待恢复"
+                : $"{entry.Name} · {entry.FramesText} · 已有：{entry.HaveText} · {entry.RawText}");
             if (entry.DamagedText is { } damaged) WrappedPresetText(damaged);
-            if (entry.Interrupted is { } backup)
-                WrappedPresetText($"上次补导出没有完成，自动恢复也未成功。原来的素材保存在：{backup}（其中 journal.json 记录了每一步）。" +
-                    "请先把其中的文件放回导出目录或确认不再需要，再删除这个备份目录。");
+            if (entry.PendingText is { } pending)
+                WrappedPresetText(pending + "（备份目录中的 journal.json 记录了每一步。）");
+            if (!entry.ManifestReadable) continue;
             ImGui.SameLine();
             if (ImGui.SmallButton((verifyFolder == entry.Folder ? "核验中……" : "核验") + "###verify" + entry.Folder))
             {

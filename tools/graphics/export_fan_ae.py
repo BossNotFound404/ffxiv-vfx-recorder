@@ -191,6 +191,14 @@ class RollbackFailed(RuntimeError):
         self.backup = backup
 
 
+class PendingRecovery(RuntimeError):
+    """0.7.1: an earlier re-export of this folder left a backup that still has to be dealt with."""
+
+    def __init__(self, message, backup):
+        super().__init__(message)
+        self.backup = backup
+
+
 def _digests(folder, rels):
     """{relative POSIX path: sha256} of every file at or under the given relative paths."""
     out = {}
@@ -222,7 +230,11 @@ def replace_items(folder, staged, items):
     backup.mkdir()
     journal = {"schema": "reexport-journal/1", "folder": folder.name, "items": list(items),
                "before": _digests(folder, items), "backedUp": [], "installed": [], "state": "replacing"}
-    _write_journal(backup, journal)
+    try:
+        _write_journal(backup, journal)
+    except BaseException:
+        shutil.rmtree(backup, ignore_errors=True)  # nothing has been moved yet
+        raise
     try:
         for rel in items:
             if (folder / rel).exists():
@@ -237,6 +249,11 @@ def replace_items(folder, staged, items):
             move_with_retry(staged / rel, folder / rel)
             journal["installed"].append(rel)
             _write_journal(backup, journal)
+        # R1: the commit mark is part of the transaction. If it cannot be
+        # written, the new files are taken out again and the old ones restored,
+        # so a reported failure always means "nothing changed".
+        journal["state"] = "committed"
+        _write_journal(backup, journal)
     except BaseException as exc:
         try:
             discard = backup / ".failed-new"
@@ -257,10 +274,13 @@ def replace_items(folder, staged, items):
                 pass
             raise RollbackFailed(f"补导出失败，自动恢复也没有完成。原来的素材保存在：{backup}"
                                  f"（journal.json 记录了每一步）。原因：{exc}；恢复时：{failure}", backup) from exc
+        journal["state"] = "rolled-back"
+        try:
+            _write_journal(backup, journal)
+        except OSError:
+            pass
         shutil.rmtree(backup, ignore_errors=True)
         raise
-    journal["state"] = "committed"
-    _write_journal(backup, journal)
     try:
         shutil.rmtree(backup)
     except OSError:
@@ -268,19 +288,38 @@ def replace_items(folder, staged, items):
     return None
 
 
+FINISHED_JOURNAL_STATES = ("committed", "rolled-back")
+
+
 def interrupted_reexports(capture_folder):
-    """{export folder name: backup path} for re-exports whose rollback did not finish."""
+    """{export folder name: [backup paths, newest first]} for re-exports that did not finish cleanly.
+
+    A journal still "replacing" means the process stopped mid-way (or, before
+    R1, that the commit mark could not be written); "rollback-failed" means the
+    automatic restore did not finish. Several backups of one folder are merged.
+    """
     found = {}
     for child in Path(capture_folder).iterdir():
         if not (child.is_dir() and child.name.startswith(BACKUP_PREFIX)):
             continue
         try:
             journal = json.loads((child / "journal.json").read_bytes())
-        except (OSError, ValueError):
+            name, state = journal.get("folder"), journal.get("state")
+        except (OSError, ValueError, AttributeError):
             continue
-        if journal.get("state") != "committed" and isinstance(journal.get("folder"), str):
-            found[journal["folder"]] = str(child)
-    return found
+        # Only a plain folder name next to the backup counts (no separators or "..").
+        if not isinstance(name, str) or not name or name in (".", "..") or Path(name).name != name or "\\" in name:
+            continue
+        if state in FINISHED_JOURNAL_STATES:
+            continue
+        found.setdefault(name, []).append((child.stat().st_mtime, str(child)))
+    return {name: [path for _, path in sorted(rows, reverse=True)] for name, rows in found.items()}
+
+
+def pending_recovery_text(backups):
+    more = f"（另有 {len(backups) - 1} 个较早的备份目录）" if len(backups) > 1 else ""
+    return (f"上次补导出没有完成，原来的素材保存在：{backups[0]}{more}。"
+            "请先把备份中的文件放回导出目录，或确认不再需要，再删除备份目录；之后才能再次补导出。")
 
 
 def raw_status(index):
@@ -313,12 +352,20 @@ def scan_exports(folder):
     """
     rows = []
     pending = interrupted_reexports(folder)
+    listed = set()
     for child in sorted(Path(folder).iterdir()):
-        if not child.is_dir() or not (child / "sequence.json").is_file():
+        if not child.is_dir() or child.name.startswith("."):
             continue
         try:
             report = read_generic_export(child)
         except (OSError, ValueError, json.JSONDecodeError):
+            report = None
+        if report is None:
+            # R2: a pending recovery is listed even when its manifest is gone or unreadable.
+            if child.name in pending:
+                problem = "missing" if not (child / "sequence.json").is_file() else "unreadable"
+                rows.append(pending_row(folder, child.name, pending[child.name], problem))
+                listed.add(child.name)
             continue
         index = child.parent / report.get("nativeIndexFile", report.get("nativeIndex", ""))
         try:
@@ -332,10 +379,26 @@ def scan_exports(folder):
         rows.append({"folder": str(child), "name": child.name, "index": str(index),
                      "frames": len(report.get("sourceFrames", [])),
                      "formats": [f for f, r in states.items() if r["state"] in ("found", "verified")],
-                     "formatStates": states, "interrupted": pending.get(child.name),
+                     "formatStates": states, "interrupted": (pending.get(child.name) or [None])[0],
+                     "interruptedBackups": pending.get(child.name, []), "manifest": "ok",
                      "raw": status, "modified": int((child / "sequence.json").stat().st_mtime)})
+        listed.add(child.name)
+    for name, backups in pending.items():
+        if name not in listed:  # the export folder itself is gone
+            rows.append(pending_row(folder, name, backups, "folder-missing"))
     rows.sort(key=lambda row: row["modified"], reverse=True)
     return {"exports": rows}
+
+
+def pending_row(capture_folder, name, backups, problem):
+    """R2: a scan row built from the re-export journal alone; frames and formats are unknown."""
+    try:
+        modified = int(Path(backups[0]).stat().st_mtime)
+    except OSError:
+        modified = 0
+    return {"folder": str(Path(capture_folder) / name), "name": name, "index": "", "frames": None,
+            "formats": [], "formatStates": {}, "interrupted": backups[0], "interruptedBackups": backups,
+            "manifest": problem, "raw": "unknown", "modified": modified, "next": pending_recovery_text(backups)}
 
 
 def verify_export(folder, ffmpeg_path=None):
@@ -351,6 +414,9 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
     from pack_fan_operations import export as export_operations, preview_files, sha256_file
 
     index, folder = index.resolve(strict=True), folder.resolve(strict=True)
+    backups = interrupted_reexports(folder.parent).get(folder.name)
+    if backups:
+        raise PendingRecovery(pending_recovery_text(backups), backups[0])
     report = read_generic_export(folder)
     if report.get("nativeIndexSha256") != sha256_file(index):
         raise ValueError("原始录制记录与导出目录不符。")
@@ -490,7 +556,7 @@ def main():
                                   ffmpeg_path=args.ffmpeg, overwrite=args.overwrite, progress=progress)
         except FileExistsError as exc:
             cli.exit(3, f"{exc}\n")
-        except RollbackFailed as exc:
+        except (RollbackFailed, PendingRecovery) as exc:
             cli.exit(4, f"{exc}\n")
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             cli.exit(1, f"未能重新导出，原导出目录已恢复为补导出之前的状态。{exc}\n")

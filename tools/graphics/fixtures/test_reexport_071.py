@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 import export_fan_ae
-from export_fan_ae import BACKUP_PREFIX, RollbackFailed, add_formats, export_paced, scan_exports, verify_export
+from export_fan_ae import (BACKUP_PREFIX, PendingRecovery, RollbackFailed, add_formats, export_paced, scan_exports,
+                           verify_export)
 import export_integrity
 from test_fan_operations import FanOperationTests
 from test_video_07 import FFMPEG, Release07Tests
@@ -135,6 +136,187 @@ class TransactionalReexportTests(unittest.TestCase):
             self.assertEqual(((self.out / rel).stat().st_size, export_integrity.sha256_file(self.out / rel)), (size, sha), rel)
         self.assertEqual(verify_export(self.out)["formatStates"]["h264"]["state"], "verified")
         self.assertFalse([p for p in self.root.iterdir() if p.name.startswith(".fan-reexport-")])
+
+
+def failing_commit_write():
+    """_write_journal that raises only when writing the final "committed" mark (Codex R1)."""
+    original = export_fan_ae._write_journal
+
+    def write(backup, journal):
+        if journal.get("state") == "committed":
+            raise OSError(28, "No space left on device (injected)")
+        return original(backup, journal)
+    return mock.patch.object(export_fan_ae, "_write_journal", write)
+
+
+def restoring(name):
+    """Matches moving the old item `name` from the backup back into the export folder."""
+    return lambda source, target: BACKUP_PREFIX in str(source) and source.name == name and target.parent.name == "x-generic-AE"
+
+
+@unittest.skipIf(FFMPEG is None, "ffmpeg is not installed")
+class RecoveryPathTests(unittest.TestCase):
+    """0.7.1 review (Codex R1/R2): commit-mark failure, pending recoveries without a manifest, re-export blocking."""
+    width, height = 32, 18
+    setUp = FanOperationTests.setUp
+    write_index = FanOperationTests.write_index
+    edge_tile = FanOperationTests.edge_tile
+    write_frame = FanOperationTests.write_frame
+    decode = FanOperationTests.decode
+    make_paced = FanOperationTests.make_paced
+    generic = Release07Tests.generic
+    complete_export = TransactionalReexportTests.complete_export
+    assert_restored = TransactionalReexportTests.assert_restored
+    overwrite = TransactionalReexportTests.overwrite
+
+    def run_cli(self, *args):
+        import sys
+        with mock.patch.object(sys, "argv", ["x", *map(str, args)]), mock.patch("sys.stderr") as err, \
+                mock.patch("sys.stdout") as out:
+            try:
+                export_fan_ae.main()
+                code = 0
+            except SystemExit as exc:
+                code = exc.code
+        return code, "".join(c.args[0] for c in err.write.call_args_list), "".join(c.args[0] for c in out.write.call_args_list)
+
+    def scan_cli(self):
+        target = self.root.parent / f"{self.root.name}-scan.json"
+        code, _, _ = self.run_cli("--scan-exports", self.root, "--json-out", target)
+        self.assertEqual(code, 0)
+        try:
+            return json.loads(target.read_text(encoding="utf-8"))["exports"]
+        finally:
+            target.unlink()
+
+    def leave_failed_rollback(self):
+        """Commit mark fails and restoring the old 01-multiply fails too: a pending recovery."""
+        self.complete_export()
+        with failing_commit_write(), failing_move(restoring("01-multiply")), self.assertRaises(RollbackFailed) as caught:
+            self.overwrite()
+        return Path(caught.exception.backup)
+
+    def recover_by_hand(self, backup):
+        shutil.move(str(backup / "01-multiply"), str(self.out / "01-multiply"))
+        shutil.rmtree(backup)
+
+    # R1 ------------------------------------------------------------------
+    def test_r1_commit_mark_fails_then_restored(self):
+        self.complete_export()
+        with failing_commit_write(), self.assertRaises(OSError):
+            self.overwrite()
+        self.assert_restored()
+        row = scan_exports(self.root)["exports"][0]
+        self.assertIsNone(row["interrupted"])
+        self.overwrite()  # the same folder still works
+        self.assertEqual(verify_export(self.out)["formatStates"]["h264"]["state"], "verified")
+
+    def test_r1_commit_mark_fails_cli_reports_restored(self):
+        self.complete_export()
+        with failing_commit_write():
+            code, err, _ = self.run_cli("--index", self.index, "--add-formats", self.out, "--formats", "exr,h264", "--overwrite")
+        self.assertEqual(code, 1)
+        self.assertIn("已恢复为补导出之前的状态", err)
+        self.assert_restored()
+
+    def test_r1_commit_mark_fails_and_restore_fails(self):
+        backup = self.leave_failed_rollback()
+        self.assertTrue(backup.is_dir())
+        journal = json.loads((backup / "journal.json").read_text(encoding="utf-8"))
+        self.assertEqual(journal["state"], "rollback-failed")
+        self.assertIn("OSError", journal["error"])
+        # the old layer is kept in the backup, byte for byte
+        old = {k: v for k, v in self.before.items() if k.startswith("01-multiply/")}
+        self.assertEqual({k: v for k, v in snapshot(backup).items() if k.startswith("01-multiply/")}, old)
+        rows = self.scan_cli()
+        self.assertEqual([r["interrupted"] for r in rows], [str(backup)])
+        # everything else is the old export again
+        rest = {k: v for k, v in self.before.items() if not k.startswith("01-multiply/")}
+        self.assertEqual({k: v for k, v in snapshot(self.out).items() if not k.startswith("01-multiply/")}, rest)
+        self.recover_by_hand(backup)
+        self.assertEqual(snapshot(self.out), self.before)
+        self.overwrite()
+        self.assertIsNone(scan_exports(self.root)["exports"][0]["interrupted"])
+
+    def test_first_journal_write_fails_leaves_nothing(self):
+        self.complete_export()
+        original = export_fan_ae._write_journal
+
+        def write(backup, journal):
+            if not journal["backedUp"] and journal["state"] == "replacing":
+                raise OSError(28, "No space left on device (injected)")
+            return original(backup, journal)
+        with mock.patch.object(export_fan_ae, "_write_journal", write), self.assertRaises(OSError):
+            self.overwrite()
+        self.assert_restored()
+
+    # re-export blocking --------------------------------------------------
+    def test_pending_recovery_blocks_reexport_function_and_cli(self):
+        backup = self.leave_failed_rollback()
+        after_failure = snapshot(self.out)
+        with self.assertRaises(PendingRecovery) as caught:
+            self.overwrite()
+        self.assertIn(str(backup), str(caught.exception))
+        code, err, _ = self.run_cli("--index", self.index, "--add-formats", self.out, "--formats", "prores")
+        self.assertEqual(code, 4)
+        self.assertIn(str(backup), err)
+        self.assertEqual(snapshot(self.out), after_failure)
+        self.assertTrue(backup.is_dir())
+
+    # R2 ------------------------------------------------------------------
+    def test_r2_pending_listed_without_or_with_broken_manifest(self):
+        for problem in ("missing", "unreadable"):
+            with self.subTest(problem=problem):
+                if hasattr(self, "out"):
+                    self.setUp()
+                backup = self.leave_failed_rollback()
+                manifest = self.out / "sequence.json"
+                if problem == "missing":
+                    manifest.unlink()
+                else:
+                    manifest.write_bytes(b"{not json")
+                rows = self.scan_cli()
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                self.assertEqual((row["name"], row["interrupted"], row["manifest"], row["frames"], row["formats"]),
+                                 ("x-generic-AE", str(backup), problem, None, []))
+                self.assertIn(str(backup), row["next"])
+                code, err, _ = self.run_cli("--index", self.index, "--add-formats", self.out, "--formats", "h264")
+                self.assertEqual(code, 4)
+                self.assertIn(str(backup), err)
+
+    def write_journal(self, name, folder, state):
+        backup = self.root / f"{BACKUP_PREFIX}{name}"
+        backup.mkdir()
+        (backup / "journal.json").write_text(json.dumps({"schema": "reexport-journal/1", "folder": folder,
+                                                         "state": state}), encoding="utf-8")
+        return backup
+
+    def test_r2_duplicates_merged_and_missing_folder_listed(self):
+        self.complete_export()
+        older = self.write_journal("a", "x-generic-AE", "replacing")
+        newer = self.write_journal("b", "x-generic-AE", "rollback-failed")
+        import os
+        os.utime(older, (1_000_000, 1_000_000))
+        gone = self.write_journal("c", "gone-generic-AE", "replacing")
+        for state in ("committed", "rolled-back"):
+            self.write_journal("d-" + state, "x-generic-AE", state)
+        self.write_journal("e", "../escape", "replacing")
+        self.write_journal("f", "a\\b", "replacing")
+        rows = {r["name"]: r for r in self.scan_cli()}
+        self.assertEqual(sorted(rows), ["gone-generic-AE", "x-generic-AE"])
+        self.assertEqual(rows["x-generic-AE"]["interruptedBackups"], [str(newer), str(older)])
+        self.assertEqual(rows["x-generic-AE"]["interrupted"], str(newer))
+        self.assertEqual(rows["x-generic-AE"]["manifest"], "ok")
+        self.assertEqual((rows["gone-generic-AE"]["manifest"], rows["gone-generic-AE"]["interrupted"]),
+                         ("folder-missing", str(gone)))
+        self.assertIn("另有 1 个", export_fan_ae.pending_recovery_text(rows["x-generic-AE"]["interruptedBackups"]))
+        # the user deals with the backups: normal scanning and re-export again
+        for b in (older, newer, gone):
+            shutil.rmtree(b)
+        row = scan_exports(self.root)["exports"][0]
+        self.assertEqual((row["interrupted"], row["formats"]), (None, ["exr", "h264"]))
+        self.overwrite()
 
 
 @unittest.skipIf(FFMPEG is None, "ffmpeg is not installed")

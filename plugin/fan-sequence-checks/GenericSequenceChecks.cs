@@ -176,10 +176,26 @@ internal static class GenericSequenceChecks
                               "h264":{"state":"damaged","detail":"03-video/add.mp4：文件被截断"},
                               "prores":{"state":"missing","detail":""}},
               "interrupted":"D:/cap/.fan-reexport-backup-a"},
-             {"folder":"G","name":"old-generic-AE","index":"J","frames":2,"formats":["h264"],"raw":"raw"}]}
+             {"folder":"G","name":"old-generic-AE","index":"J","frames":2,"formats":["h264"],"raw":"raw"},
+             {"folder":"H","name":"b-generic-AE","index":"","frames":null,"formats":[],"formatStates":{},"raw":"unknown",
+              "interrupted":"D:/cap/.fan-reexport-backup-b2","interruptedBackups":["D:/cap/.fan-reexport-backup-b2","D:/cap/.fan-reexport-backup-b1"],
+              "manifest":"missing","next":"上次补导出没有完成，原来的素材保存在：D:/cap/.fan-reexport-backup-b2（另有 1 个较早的备份目录）。"}]}
             """;
         var rows = GenericSequence.ParseExports(System.Text.Encoding.UTF8.GetBytes(list));
-        Require(rows.Length == 2, "导出列表解析错误。");
+        Require(rows.Length == 3, "导出列表解析错误。");
+        // 0.7.1 review: a pending backup blocks re-export; an entry from the journal alone is listed with unknown frames.
+        Require(!rows[0].CanExport && rows[0].PendingText!.Contains("D:/cap/.fan-reexport-backup-a") && rows[1].CanExport,
+            "有待恢复备份的录制不应允许再次补导出。");
+        Require(rows[2].Frames < 0 && rows[2].FramesText == "帧数未知" && !rows[2].ManifestReadable && !rows[2].CanExport &&
+            rows[2].ManifestText!.Contains("不存在") && rows[2].BackupCount == 2 && rows[2].PendingText!.Contains("另有 1 个"),
+            "仅凭补导出日志列出的条目解析错误：" + rows[2].FramesText + " / " + rows[2].ManifestText + " / " + rows[2].PendingText);
+        foreach (var blocked in new[] { rows[0], rows[2] })
+        {
+            bool refused = false;
+            try { GenericSequence.ReexportAsync(null, blocked, ["h264"], true, null, false, System.Threading.CancellationToken.None).GetAwaiter().GetResult(); }
+            catch (InvalidDataException e) { refused = e.Message.Contains("备份"); }
+            Require(refused, "界面不应为待恢复的录制启动补导出：" + blocked.Name);
+        }
         Require(rows[0].HaveText == GenericSequence.FormatName("exr") + "（已核验）" && rows[0].Damaged.SequenceEqual(["h264"]) &&
             rows[0].DamagedText!.Contains("截断") && rows[0].Interrupted == "D:/cap/.fan-reexport-backup-a",
             "格式状态或中断备份解析错误：" + rows[0].HaveText + " / " + rows[0].DamagedText + " / " + rows[0].Interrupted);
