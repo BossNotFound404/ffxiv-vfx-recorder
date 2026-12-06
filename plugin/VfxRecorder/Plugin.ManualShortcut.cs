@@ -24,6 +24,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ExportProRes { get; set; }
     public bool ExportExr { get; set; }
     public string FfmpegPath { get; set; } = "";
+    // 0.8.0-dev: also save the same-frame reference of the game's RT0 (manual takes only).
+    public bool ReferenceCapture { get; set; }
 }
 
 public sealed partial class Plugin

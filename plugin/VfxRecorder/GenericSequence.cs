@@ -121,8 +121,10 @@ internal static class GenericSequence
             await Task.Delay(PollDelay, cancellation).ConfigureAwait(false);
         }
         Require(Supported(ready.Value.Notice), "当前采集扩展不支持通用试录。请安装 0.5.0 以上的原生扩展并重启游戏。");
-        var request = ready.Value.Request with { ManualStop = true, RequestedFrames = frames, Paced60 = true };
-        string command = request.Token + FormattableString.Invariant($":generic-manual60:{frames}:") + string.Join(',', keys);
+        var request = ready.Value.Request with { ManualStop = true, RequestedFrames = frames, Paced60 = true,
+            Reference = WantsReference(ready.Value.Notice, true) };
+        string command = request.Token + FormattableString.Invariant($":generic-manual60:{frames}:") + string.Join(',', keys) +
+            (request.Reference ? ":ref" : "");
         WriteArmFile(request, command, false);
         started();
         await AwaitReportFileAsync(request, CaptureTimeout, cancellation, null, null, stopRequested).ConfigureAwait(false);

@@ -118,6 +118,25 @@ internal static class GenericSequenceChecks
 
         ManyCandidates(directory);
         ExportListStates();
+        ReferenceRequestFlag();
+    }
+
+    // 0.8.0-dev: ":ref" only for manual takes, only when asked and advertised.
+    private static void ReferenceRequestFlag()
+    {
+        using var supported = System.Text.Json.JsonDocument.Parse("{\"referenceSupported\":true}");
+        using var old = System.Text.Json.JsonDocument.Parse("{}");
+        bool saved = FanSequenceBridge.ReferenceRequested;
+        try
+        {
+            FanSequenceBridge.ReferenceRequested = true;
+            Require(FanSequenceBridge.WantsReference(supported.RootElement, true), "开启参考后，手动录制应请求参考。");
+            Require(!FanSequenceBridge.WantsReference(supported.RootElement, false), "非手动录制不应请求参考。");
+            Require(!FanSequenceBridge.WantsReference(old.RootElement, true), "旧扩展未声明支持时不应请求参考。");
+            FanSequenceBridge.ReferenceRequested = false;
+            Require(!FanSequenceBridge.WantsReference(supported.RootElement, true), "未开启参考时不应请求参考。");
+        }
+        finally { FanSequenceBridge.ReferenceRequested = saved; }
     }
 
     // 0.7.1: 0.7.0 kept the first 32 candidates and showed that as the total.

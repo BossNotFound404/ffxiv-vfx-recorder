@@ -1,7 +1,9 @@
 """Lossless archive for the per-frame native payloads of one recording (0.6).
 
-A recording index ``X.json`` names frame files ``X.json.frame-N.fanop``. After a
-successful export they can be folded into ``X.json.fanpack``:
+A recording index ``X.json`` names frame files ``X.json.frame-N.fanop`` and, for a
+0.8.0-dev take with the same-frame reference, ``X.json.frame-N.fanref`` for the
+frames whose reference was captured. After a successful export all of them can
+be folded into ``X.json.fanpack``:
 
     b"FANPACK1" | compressed frames ... | table JSON | u64 table offset | u64 table length | b"FANPKEND"
 
@@ -36,7 +38,7 @@ CODEC = "shuffle2-deflate1"
 DELETED_SCHEMA = "fanop-raw-deleted-v1"
 RECORDING_SCHEMAS = ("generic-native-operation-sequence-v1", "fan-native-operation-sequence-v2",
                      "tower-native-operation-sequence-v1")
-FRAME = re.compile(r"(?P<index>.+\.json)\.frame-(?P<n>\d+)\.fanop")
+FRAME = re.compile(r"(?P<index>.+\.json)\.frame-(?P<n>\d+)\.(?:fanop|fanref)")
 HEADER_BYTES = 32
 
 
@@ -161,6 +163,12 @@ def _frames(index):
         if frame.get("file") != name or type(frame.get("bytes")) is not int or frame["bytes"] < HEADER_BYTES:
             raise ValueError(f"Unexpected frame entry {i} in {index.name}")
         names.append((name, frame["bytes"]))
+        if "referenceFile" in frame:
+            # 0.8.0-dev: the same-frame reference shares the frame's number.
+            ref = f"{index.name}.frame-{i}.fanref"
+            if frame["referenceFile"] != ref or type(frame.get("referenceBytes")) is not int or frame["referenceBytes"] < HEADER_BYTES:
+                raise ValueError(f"Unexpected reference entry {i} in {index.name}")
+            names.append((ref, frame["referenceBytes"]))
     return names, hashlib.sha256(raw).hexdigest()
 
 

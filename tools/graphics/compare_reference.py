@@ -23,10 +23,17 @@ Pixel classes (location only):
   extra     the layers change the pixel, the game left it untouched     (图层多出的改动)
   mismatch  both change it, by different amounts                       (数值不一致)
 
-Input for now is a directory of frame-NNNNNN.npz files (see `load_npz`); the
-.fanref reader for real recordings comes with the native capture (S4).
+Input: a recording index whose take asked for the reference (`--index`, reads
+.fanop/.fanref files or the .fanpack archive), or a directory of
+frame-NNNNNN.npz files (`--npz-dir`, see `load_npz`). Every reported frame
+keeps the recording's frame index and Present number. A frame whose
+reference was dropped (queue limit, disk reserve, ...) is "reference missing"
+with the recorder's reason, a frame without selected draws "no reference",
+and a frame whose target changed "not comparable"; all three are counted
+apart from compared frames.
 
-    python -X utf8 compare_reference.py --npz-dir DIR --out REPORT_DIR [--focus 45,46]
+    python -X utf8 compare_reference.py --index X.json --out REPORT_DIR [--focus 45,46]
+    python -X utf8 compare_reference.py --npz-dir DIR --out REPORT_DIR
 """
 import argparse
 from dataclasses import dataclass, field
@@ -52,6 +59,8 @@ class FrameInput:
     reason: str = ""                     # why not comparable
     affine_mismatch: bool = False        # recorder's gray-plate check disagreed this frame
     exported: tuple | None = None        # (gain, emission) as decoded from the exported files, optional
+    present: int | None = None           # the recording's Present number, for tracing
+    missing: str = ""                    # the reference was dropped: the recorder's reason
 
 
 @dataclass
@@ -126,7 +135,7 @@ def _summary(masks, error, active):
 
 
 def compare_frame(frame: FrameInput, tol=Tolerance()):
-    row = {"index": frame.index, "references": {}, "affineMismatch": frame.affine_mismatch}
+    row = {"index": frame.index, "present": frame.present, "references": {}, "affineMismatch": frame.affine_mismatch}
     if not frame.comparable:
         row.update(status="incomparable", reason=frame.reason or "参考画面不是来自同一有效目标", verdict="不可比")
         return row
@@ -143,7 +152,9 @@ def compare_frame(frame: FrameInput, tol=Tolerance()):
             result["exported"] = exported
         row["references"][kind] = result
     if not row["references"]:
-        row["status"] = "no_reference"
+        row["status"] = "reference_missing" if frame.missing else "no_reference"
+        if frame.missing:
+            row["reason"] = frame.missing
     else:
         row["status"] = "compared"
     row["verdict"] = verdict(row)
@@ -154,6 +165,8 @@ def verdict(row):
     refs = row["references"]
     if row["status"] == "incomparable":
         return "不可比"
+    if row["status"] == "reference_missing":
+        return f"缺参考（{row['reason']}）"
     if not refs:
         return "无参考（此帧没有选中的绘制，也没有阶段参考）"
     if any(r["badPixels"] for r in refs.values()):
@@ -224,7 +237,10 @@ def compare_sequence(frames, tol=Tolerance(), focus=()):
         "frames": len(rows),
         "compared": len(compared),
         "noReference": [r["index"] for r in rows if r["status"] == "no_reference"],
-        "incomparable": [{"index": r["index"], "reason": r["reason"]} for r in rows if r["status"] == "incomparable"],
+        "referenceMissing": [{"index": r["index"], "present": r["present"], "reason": r["reason"]}
+                             for r in rows if r["status"] == "reference_missing"],
+        "incomparable": [{"index": r["index"], "present": r["present"], "reason": r["reason"]}
+                         for r in rows if r["status"] == "incomparable"],
         "withStageReference": len(with_stage),
         "framesWithDifferences": [r["index"] for r in flagged],
         "worst": [r["index"] for r in sorted(flagged, key=severity, reverse=True)[:5]],
@@ -255,6 +271,11 @@ def blind_spots(rows):
     if none:
         gaps.append({"what": "无参考帧", "frames": none,
                      "detail": "这些帧没有选中的绘制，也没有阶段参考；此时出现的特效无法核对"})
+    dropped = [r["index"] for r in rows if r["status"] == "reference_missing"]
+    if dropped:
+        reasons = sorted({r["reason"] for r in rows if r["status"] == "reference_missing"})
+        gaps.append({"what": "缺参考帧", "frames": dropped,
+                     "detail": "录制时为保主素材主动跳过了这些帧的参考（" + "、".join(reasons) + "）"})
     return gaps
 
 
@@ -279,6 +300,14 @@ def triptych(frame, kind, path, tol=Tolerance()):
     masks, error, _, recomposed = classify(before, after, frame.gain, frame.emission, tol)
     bad = masks["missing"] | masks["extra"] | masks["mismatch"]
     scale = max(float(error[bad].max()) if bad.any() else tol.absolute * 8, tol.absolute * 8)
+    box = None
+    if max(after.shape[:2]) > 512 and bad.any():
+        # Large frames: show the region around the differences (64 px margin).
+        x0, y0, x1, y1 = bbox(bad)
+        h, w = after.shape[:2]
+        box = [max(0, x0 - 64), max(0, y0 - 64), min(w, x1 + 64), min(h, y1 + 64)]
+        sl = (slice(box[1], box[3]), slice(box[0], box[2]))
+        after, recomposed, error = after[sl], recomposed[sl], error[sl]
     strip = np.concatenate([to_display(after), to_display(recomposed), heat(error, scale)], axis=1)
     Image.fromarray(strip).save(path)
     return scale
@@ -308,7 +337,7 @@ def write_report(frames, summary, rows, out, tol=Tolerance()):
             scale = triptych(by_index[index], kind, out / name, tol)
             parts = [f"{CLASS_ZH[c]} {result['classes'][c]['pixels']} 像素（范围 {result['classes'][c]['bbox']}）"
                      for c in CLASSES if result["classes"][c]["pixels"]]
-            lines += [f"### 第 {index} 帧 · {KIND_ZH[kind]}", "",
+            lines += [f"### 第 {index} 帧（Present {row['present']}） · {KIND_ZH[kind]}", "",
                       f"差异像素 {result['badPixels']}，最大误差 {result['maxError']:.4f}（线性）；" + "；".join(parts) + "。",
                       "原因：" + "；".join(f"{c['cause']}（{c['evidence']}）" for c in row["causes"] if c["reference"] == kind),
                       f"热度图满量程 {scale:.4f}。", "", f"![]({name})", ""]
@@ -319,7 +348,7 @@ def write_report(frames, summary, rows, out, tol=Tolerance()):
     if not summary["blindSpots"]:
         lines += ["- 无。"]
     for item in summary["incomparable"]:
-        lines += [f"- **不可比**：第 {item['index']} 帧，{item['reason']}。"]
+        lines += [f"- **不可比**：第 {item['index']} 帧（Present {item['present']}），{item['reason']}。"]
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -336,6 +365,99 @@ def _ranges(values):
 
 
 # --- input ----------------------------------------------------------------
+
+class IndexFrame:
+    """One frame of a recording index, decoded lazily (full-target arrays are large)."""
+
+    def __init__(self, folder, row, width, height):
+        self.folder, self.row, self.width, self.height = folder, row, width, height
+        self.index, self.present = row["index"], row.get("present")
+        status = row.get("referenceStatus", "")
+        self.comparable = status != "incomparable"
+        self.reason = row.get("referenceReason", "")
+        self.missing = (row.get("referenceReason") or status) if status in ("skipped", "write_failed") else ""
+        self.affine_mismatch = bool(row.get("affineMismatch", False))
+        self.exported = None
+        self.stage = None
+        self._captured = status == "captured" and "referenceFile" in row
+
+    @property
+    def gain(self):
+        return _lazy(("layers", self.folder, self.index), self._layers)[0]
+
+    @property
+    def emission(self):
+        return _lazy(("layers", self.folder, self.index), self._layers)[1]
+
+    @property
+    def interval(self):
+        if not self._captured:
+            return None
+        return _lazy(("reference", self.folder, self.index), self._reference)
+
+    def _layers(self):
+        import pack_fan_operations
+        emission, gain, _, _ = pack_fan_operations.decode_frame(self.folder / self.row["file"], self.row,
+                                                                self.width, self.height)
+        return gain.astype(np.float32), emission.astype(np.float32)
+
+    def _reference(self):
+        import raw_pack
+        data = raw_pack.frame_bytes(self.folder / self.row["referenceFile"])
+        return decode_fanref(data, self.width, self.height, self.row)
+
+
+_CACHE = {}
+_ORDER = []
+
+
+def _lazy(key, load, keep=8):
+    if key not in _CACHE:
+        _CACHE[key] = load()
+        _ORDER.append(key)
+        while len(_ORDER) > keep:
+            _CACHE.pop(_ORDER.pop(0), None)
+    return _CACHE[key]
+
+
+REF_MAGIC, REF_EDGE = b"FANREF01", 16
+REF_TILE = 4 + REF_EDGE * REF_EDGE * 12
+
+
+def decode_fanref(data, width, height, row=None):
+    """FANREF01 tiles -> (before, after); untouched tiles are 0 in both (no change there)."""
+    import struct
+    if data[:8] != REF_MAGIC:
+        raise ValueError("not a .fanref payload")
+    w, h, edge, tiles, index, present = struct.unpack_from("<6I", data, 8)
+    if (w, h, edge) != (width, height, REF_EDGE) or len(data) != 32 + tiles * REF_TILE:
+        raise ValueError("the .fanref geometry disagrees with the recording")
+    if row is not None and (index != row["index"] or present != row.get("present")):
+        raise ValueError(f"the .fanref of frame {row['index']} belongs to frame {index} (Present {present})")
+    tiles_x, tiles_y = -(-w // edge), -(-h // edge)
+    before = np.zeros((tiles_y * edge, tiles_x * edge, 3), np.float32)
+    after = np.zeros_like(before)
+    if tiles:
+        records = np.frombuffer(data, np.dtype([("id", "<u4"), ("rgb", "<f2", (edge, edge, 6))]), tiles, 32)
+        ids = records["id"]
+        if np.any(ids >= tiles_x * tiles_y) or len(np.unique(ids)) != len(ids):
+            raise ValueError("invalid tile ids in the .fanref")
+        rgb = records["rgb"].astype(np.float32)
+        b = before.reshape(tiles_y, edge, tiles_x, edge, 3).swapaxes(1, 2)
+        a = after.reshape(tiles_y, edge, tiles_x, edge, 3).swapaxes(1, 2)
+        b[ids // tiles_x, ids % tiles_x] = rgb[..., :3]
+        a[ids // tiles_x, ids % tiles_x] = rgb[..., 3:]
+    return before[:h, :w], after[:h, :w]
+
+
+def load_index(path):
+    path = Path(path)
+    record = json.loads(path.read_bytes())
+    if record.get("referenceMode") != "selected_interval":
+        raise ValueError("this recording was made without the same-frame reference")
+    w, h = record["fullTargetWidth"], record["fullTargetHeight"]
+    return [IndexFrame(path.parent, row, w, h) for row in record["frames"]]
+
 
 def load_npz(path):
     with np.load(path) as data:
@@ -365,18 +487,23 @@ def save_npz(path, frame: FrameInput):
 
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument("--npz-dir", type=Path, required=True)
+    source = cli.add_mutually_exclusive_group(required=True)
+    source.add_argument("--index", type=Path, help="recording index of a take made with the reference")
+    source.add_argument("--npz-dir", type=Path)
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--focus", default="", help="comma-separated frame indices to report with ±2 neighbours")
     args = cli.parse_args(argv)
-    frames = [load_npz(p) for p in sorted(args.npz_dir.glob("frame-*.npz"))]
+    if args.index:
+        frames = load_index(args.index)
+    else:
+        frames = [load_npz(p) for p in sorted(args.npz_dir.glob("frame-*.npz"))]
     if not frames:
-        cli.error("no frame-*.npz files")
+        cli.error("no frames")
     focus = [int(x) for x in args.focus.split(",") if x.strip()]
     summary, rows = compare_sequence(frames, focus=focus)
     write_report(frames, summary, rows, args.out)
-    print(json.dumps({k: summary[k] for k in ("frames", "compared", "framesWithDifferences", "noReference")},
-                     ensure_ascii=False))
+    print(json.dumps({k: summary[k] for k in ("frames", "compared", "framesWithDifferences", "noReference",
+                                              "referenceMissing")}, ensure_ascii=False))
     return 0
 
 

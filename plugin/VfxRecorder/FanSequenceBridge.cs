@@ -16,6 +16,8 @@ internal sealed record FanSequenceRequest(FanProbeSession Session, int Shot, str
     bool Paced60 = false, bool AutoStart = false, int RequestedFrames = FanSequenceBridge.FrameCount, bool ManualStop = false)
 {
     internal string ArmPath => Report + ".arm";
+    // 0.8.0-dev: append ":ref" (manual takes on an extension that advertises referenceSupported).
+    internal bool Reference { get; init; }
 }
 
 internal enum SequenceSignal { WaitingForEffect, Capturing }
@@ -157,8 +159,15 @@ internal static class FanSequenceBridge
         if (!paced && notice.TryGetProperty("fanSequenceAlphaWitnessSupported", out var witness) &&
             witness.ValueKind == JsonValueKind.False)
             throw new InvalidOperationException("当前配置无法整理旧格式蓝扇。请补齐配套的全画幅整理工具，或在扩展设置中启用 DrawPacket 后重启游戏。");
-        return request with { Paced60 = paced, AutoStart = autoStart, ManualStop = manualStop, RequestedFrames = count };
+        return request with { Paced60 = paced, AutoStart = autoStart, ManualStop = manualStop, RequestedFrames = count,
+            Reference = WantsReference(notice, manualStop) };
     }
+
+    // 0.8.0-dev: set by the panel from the saved setting; read when a manual take is requested.
+    internal static volatile bool ReferenceRequested;
+
+    internal static bool WantsReference(JsonElement notice, bool manualStop) =>
+        manualStop && ReferenceRequested && ReadFlag(notice, "referenceSupported");
 
     internal static bool SupportsAutoStart(JsonElement notice, string capability) =>
         ReadFlag(notice, capability) && ReadInt(notice, "autoStartTimeoutMs") == TriggerTimeoutMs;
@@ -199,7 +208,8 @@ internal static class FanSequenceBridge
 
     internal static void PublishRequestFile(FanSequenceRequest request, string action, int count)
     {
-        WriteArmFile(request, FormattableString.Invariant($"{request.Token}:{action}:{count}"), false);
+        WriteArmFile(request, FormattableString.Invariant($"{request.Token}:{action}:{count}") +
+            (request.Reference && request.ManualStop ? ":ref" : ""), false);
     }
 
     internal static void WriteArmFile(FanSequenceRequest request, string command, bool replace)

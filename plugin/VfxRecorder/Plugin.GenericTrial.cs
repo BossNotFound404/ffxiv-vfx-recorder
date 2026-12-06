@@ -200,6 +200,13 @@ public sealed partial class Plugin
             ImGui.Unindent();
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
+        bool reference = shortcutSettings.ReferenceCapture;
+        if (ImGui.Checkbox("手动录制时同时保存核对用参考画面（文件会变大；不影响导出，只用于核对有没有录全）", ref reference))
+        {
+            shortcutSettings.ReferenceCapture = reference;
+            FanSequenceBridge.ReferenceRequested = reference;
+            changed = true;
+        }
         if (h264 || prores) DrawFfmpegSetting();
         int raw = Math.Clamp(shortcutSettings.RawAfterExport, 0, 2);
         ImGui.TextUnformatted("导出成功后，原始数据：");

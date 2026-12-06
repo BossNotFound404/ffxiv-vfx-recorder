@@ -150,9 +150,44 @@ class StatusAndOutputTests(unittest.TestCase):
         frames[rs.GLOW_FRAME].comparable = False
         frames[rs.GLOW_FRAME].reason = "after 来自另一个渲染目标"
         summary, rows = cr.compare_sequence(frames)
-        self.assertEqual(summary["incomparable"], [{"index": rs.GLOW_FRAME, "reason": "after 来自另一个渲染目标"}])
+        self.assertEqual(summary["incomparable"],
+                         [{"index": rs.GLOW_FRAME, "present": None, "reason": "after 来自另一个渲染目标"}])
         self.assertEqual(summary["framesWithDifferences"], [])
         self.assertEqual(by_index(rows)[rs.GLOW_FRAME]["verdict"], "不可比")
+
+    def test_dropped_reference_is_counted_with_the_recorder_reason(self):
+        frames = rs.layers_lost_glow()
+        frames[rs.GLOW_FRAME].interval = frames[rs.GLOW_FRAME].stage = None
+        frames[rs.GLOW_FRAME].missing = "reference_queue_limit"
+        frames[rs.GLOW_FRAME].present = 1234
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(summary["referenceMissing"],
+                         [{"index": rs.GLOW_FRAME, "present": 1234, "reason": "reference_queue_limit"}])
+        self.assertEqual(by_index(rows)[rs.GLOW_FRAME]["verdict"], "缺参考（reference_queue_limit）")
+        self.assertNotIn(rs.GLOW_FRAME, summary["framesWithDifferences"])
+        self.assertNotIn(rs.GLOW_FRAME, summary["noReference"])
+        self.assertIn("缺参考帧", [g["what"] for g in summary["blindSpots"]])
+
+    def test_fanref_payload_round_trip(self):
+        import struct
+        w, h = 40, 20                              # 3 x 2 tiles, the last column and row partial
+        before = np.zeros((h, w, 3), np.float32)
+        after = np.zeros_like(before)
+        payload = b""
+        for tile, value in ((1, 0.25), (5, 2.0)):  # (16..32, 0..16) and (32..40, 16..20)
+            rgb = np.zeros((16, 16, 6), np.float16)
+            rgb[..., :3], rgb[..., 3:] = value, value * 2
+            payload += struct.pack("<I", tile) + rgb.tobytes()
+            tx, ty = tile % 3, tile // 3
+            ys, xs = slice(ty * 16, min(h, ty * 16 + 16)), slice(tx * 16, min(w, tx * 16 + 16))
+            before[ys, xs], after[ys, xs] = value, value * 2
+        data = b"FANREF01" + struct.pack("<6I", w, h, 16, 2, 7, 4242) + payload
+        b, a = cr.decode_fanref(data, w, h, {"index": 7, "present": 4242})
+        self.assertTrue(np.array_equal(b, before) and np.array_equal(a, after))
+        with self.assertRaises(ValueError):
+            cr.decode_fanref(data, w, h, {"index": 8, "present": 4242})
+        with self.assertRaises(ValueError):
+            cr.decode_fanref(data[:-2], w, h)
 
     def test_focus_lists_two_frames_either_side(self):
         summary, _ = cr.compare_sequence(rs.layers_lost_glow(), focus=[rs.GLOW_FRAME])
