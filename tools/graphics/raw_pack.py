@@ -1,7 +1,8 @@
 """Lossless archive for the per-frame native payloads of one recording (0.6).
 
 A recording index ``X.json`` names frame files ``X.json.frame-N.fanop`` and, for a
-0.8.0-dev take with the same-frame reference, ``X.json.frame-N.fanref`` for the
+0.8.0-dev take with the same-frame reference, ``X.json.frame-N.fanref`` (and ``.fanstage`` for the experimental
+stage window) for the
 frames whose reference was captured. After a successful export all of them can
 be folded into ``X.json.fanpack``:
 
@@ -38,7 +39,7 @@ CODEC = "shuffle2-deflate1"
 DELETED_SCHEMA = "fanop-raw-deleted-v1"
 RECORDING_SCHEMAS = ("generic-native-operation-sequence-v1", "fan-native-operation-sequence-v2",
                      "tower-native-operation-sequence-v1")
-FRAME = re.compile(r"(?P<index>.+\.json)\.frame-(?P<n>\d+)\.(?:fanop|fanref)")
+FRAME = re.compile(r"(?P<index>.+\.json)\.frame-(?P<n>\d+)\.(?:fanop|fanref|fanstage)")
 HEADER_BYTES = 32
 
 
@@ -169,6 +170,12 @@ def _frames(index):
             if frame["referenceFile"] != ref or type(frame.get("referenceBytes")) is not int or frame["referenceBytes"] < HEADER_BYTES:
                 raise ValueError(f"Unexpected reference entry {i} in {index.name}")
             names.append((ref, frame["referenceBytes"]))
+        if "stageFile" in frame:
+            # Experimental rule C stage window (":ref-stage"), same numbering.
+            stage = f"{index.name}.frame-{i}.fanstage"
+            if frame["stageFile"] != stage or type(frame.get("stageBytes")) is not int or frame["stageBytes"] < HEADER_BYTES:
+                raise ValueError(f"Unexpected stage entry {i} in {index.name}")
+            names.append((stage, frame["stageBytes"]))
     return names, hashlib.sha256(raw).hexdigest()
 
 

@@ -207,6 +207,18 @@ public sealed partial class Plugin
             FanSequenceBridge.ReferenceRequested = reference;
             changed = true;
         }
+        if (reference)
+        {
+            ImGui.Indent();
+            bool stage = shortcutSettings.ReferenceStageDiagnostic;
+            if (ImGui.Checkbox("诊断：另存实验性阶段窗口（含场景绘制，不代表特效录全；文件更大）", ref stage))
+            {
+                shortcutSettings.ReferenceStageDiagnostic = stage;
+                FanSequenceBridge.StageRequested = stage;
+                changed = true;
+            }
+            ImGui.Unindent();
+        }
         if (h264 || prores) DrawFfmpegSetting();
         int raw = Math.Clamp(shortcutSettings.RawAfterExport, 0, 2);
         ImGui.TextUnformatted("导出成功后，原始数据：");

@@ -26,6 +26,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public string FfmpegPath { get; set; } = "";
     // 0.8.0-dev: also save the same-frame reference of the game's RT0 (manual takes only).
     public bool ReferenceCapture { get; set; }
+    // Diagnostic: also the experimental rule C stage window.
+    public bool ReferenceStageDiagnostic { get; set; }
 }
 
 public sealed partial class Plugin

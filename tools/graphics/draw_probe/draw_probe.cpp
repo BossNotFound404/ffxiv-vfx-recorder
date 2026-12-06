@@ -311,6 +311,8 @@ unsigned generic_selector_count = 0;
 std::string requested_generic_keys;
 // 0.8.0-dev: a manual take may append ":ref" to request the same-frame reference.
 bool requested_reference = false;
+// ":ref-stage" also asks for the experimental rule C stage window (diagnostic).
+bool requested_stage = false;
 std::shared_ptr<draw_identity::frame_cache> generic_identity_cache;
 // Per selected interval diagnostics: draw callbacks seen, identities that
 // produced a key, incomplete identities, and selected matches. The first
@@ -368,6 +370,7 @@ std::atomic<uint64_t> multi_command_epoch = 0;
 // 0.8.0-dev same-frame reference: a mutation on the immediate context ends a
 // run of selected draws (defined with the operation sequence below).
 void reference_event(api::command_list *list);
+void reference_draw(api::command_list *list, bool selected);
 inline void reference_mutation(api::command_list *list) { reference_event(list); }
 template<class T> inline void reference_mutation(T) {}
 template<class First, class... Args> bool observed_mutation(First first, Args...) {
@@ -392,7 +395,7 @@ struct reference_draw_guard {
         reference_selected_in_callback = false;
     }
     ~reference_draw_guard() {
-        if (list && !reference_selected_in_callback) reference_event(list);
+        if (list) reference_draw(list, reference_selected_in_callback);
         reference_selected_in_callback = false;
     }
 };
@@ -2083,7 +2086,7 @@ bool announce_ready() {
         notice << ",\"genericOperationSupported\":true,\"genericOperationMaxKeys\":" << max_generic_keys
                << ",\"genericOperationMaxFrames\":" << fan_sequence_max_frames;
     if (fan_enabled || whole_tower)
-        notice << ",\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\"]"
+        notice << ",\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\",\"stage_rule_c_experimental\"]"
                << ",\"referenceQueueBytes\":" << reference_queue_bytes;
     if (pixel_capture_enabled) notice << ",\"drawMultiKeySupported\":true,\"drawMultiKeyMaxKeys\":" << max_multi_keys
         << ",\"drawMultiKeyMaxPairs\":" << max_multi_pairs;
@@ -2147,14 +2150,18 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
     auto suffix = command.substr(request_token.size());
     if (suffix.empty()) return arm_request::tower;
     // 0.8.0-dev: TOKEN:<manual mode>:...:ref asks for the same-frame reference.
-    bool wants_reference = false;
-    constexpr std::string_view reference_suffix = ":ref";
+    bool wants_reference = false, wants_stage = false;
     for (const std::string_view manual_mode : {std::string_view(":generic-manual60:"), std::string_view(":fan-manual60:"),
                                                std::string_view(":tower-manual60:")}) {
-        if (suffix.substr(0, manual_mode.size()) == manual_mode && suffix.size() > manual_mode.size() + reference_suffix.size() &&
-            suffix.substr(suffix.size() - reference_suffix.size()) == reference_suffix) {
-            suffix.remove_suffix(reference_suffix.size());
-            wants_reference = true;
+        if (suffix.substr(0, manual_mode.size()) != manual_mode) continue;
+        for (const std::string_view reference_suffix : {std::string_view(":ref-stage"), std::string_view(":ref")}) {
+            if (suffix.size() > manual_mode.size() + reference_suffix.size() &&
+                suffix.substr(suffix.size() - reference_suffix.size()) == reference_suffix) {
+                suffix.remove_suffix(reference_suffix.size());
+                wants_reference = true;
+                wants_stage = reference_suffix.size() > 4;
+                break;
+            }
         }
     }
     if (pixel_capture_enabled && suffix == ":draw-identity") return arm_request::draw_identity;
@@ -2254,6 +2261,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
         generic_selector_count = count;
         requested_generic_keys = std::move(json);
         requested_reference = wants_reference;
+        requested_stage = wants_stage;
         return arm_request::generic_manual60;
     }
     if (fan_enabled && suffix == ":fan") return arm_request::fan;
@@ -2290,6 +2298,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
             frames >= (fan_auto ? 3u : 2u) && frames <= (tower_sequence || tower_auto || tower_manual ? tower_ground::max_frames : fan_sequence_max_frames)) {
             requested_sequence_frames = frames;
             requested_reference = wants_reference && (fan_manual || tower_manual);
+            requested_stage = wants_stage && requested_reference;
             if (fan_manual) return arm_request::fan_manual60;
             if (tower_manual) return arm_request::tower_manual60;
             if (fan_auto) return arm_request::fan_auto60;
@@ -3098,8 +3107,9 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
                 generic_incomplete_reasons.clear();
             }
             begin_operation(lock, swapchain, present_time.QuadPart, paced_operation, tower_sequence, auto_start, manual_stop,
-                            generic ? &requested_generic_keys : nullptr, manual_stop && requested_reference);
-            requested_reference = false;
+                            generic ? &requested_generic_keys : nullptr, manual_stop && requested_reference,
+                            manual_stop && requested_reference && requested_stage);
+            requested_reference = requested_stage = false;
         } else {
             if (identity_request) {
                 requested_pair_packet = request == arm_request::draw_pair_packet || request == arm_request::draw_key_packet;

@@ -144,6 +144,46 @@ class BlindSpotTests(unittest.TestCase):
                          int(rs.GLOW.sum()))
 
 
+class EmptyControlTests(unittest.TestCase):
+    """空场也变化 only with a confirmed empty control; otherwise 原因待定."""
+
+    def test_scene_change_is_labelled_only_with_an_empty_control(self):
+        frames = rs.scene_between_selected()
+        _, rows = cr.compare_sequence(frames)
+        self.assertTrue(all(c["cause"] == "原因待定" for r in rows for c in r["causes"]))
+        empty = {"mask": cr.dilate(rs.CORNER, 1), "frames": 4, "pixels": int(rs.CORNER.sum())}
+        summary, rows = cr.compare_sequence(frames, empty=empty)
+        self.assertEqual(summary["emptyControl"], {"frames": 4, "pixels": int(rs.CORNER.sum())})
+        for row in rows:
+            self.assertEqual({c["cause"] for c in row["causes"]}, {"空场也变化"})
+
+    def test_effect_difference_outside_the_empty_change_stays_open(self):
+        frames = rs.unselected_tail_glow()
+        empty = {"mask": cr.dilate(rs.CORNER, 1), "frames": 4, "pixels": int(rs.CORNER.sum())}
+        _, rows = cr.compare_sequence(frames, empty=empty)
+        causes = by_index(rows)[rs.GLOW_FRAME]["causes"]
+        self.assertEqual([c["cause"] for c in causes], ["原因待定"])
+
+    def test_empty_control_needs_no_selected_draw(self):
+        class Row:
+            def __init__(self, status):
+                self.row, self.index, self.stage = {"referenceStatus": status}, 0, None
+        record = {"fullTargetWidth": rs.W, "fullTargetHeight": rs.H, "stageMode": "rule_c"}
+        mask, why = cr.empty_mask([Row("captured")], record, (rs.W, rs.H))
+        self.assertIsNone(mask)
+        self.assertIn("选中的绘制", why)
+        mask, why = cr.empty_mask([Row("no_selection")], dict(record, stageMode=None), (rs.W, rs.H))
+        self.assertIsNone(mask)
+
+    def test_missing_stage_window_is_named_in_the_blind_spot(self):
+        frames = rs.without_stage(rs.clean())
+        frames[0].stage_note = "incomparable：stage_multiple_targets"
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(rows[0]["stageNote"], "incomparable：stage_multiple_targets")
+        gap = next(g for g in summary["blindSpots"] if g["what"] == "首尾盲区")
+        self.assertIn("stage_multiple_targets", gap["detail"])
+
+
 class StatusAndOutputTests(unittest.TestCase):
     def test_incomparable_frame_is_counted_not_compared(self):
         frames = rs.layers_lost_glow()

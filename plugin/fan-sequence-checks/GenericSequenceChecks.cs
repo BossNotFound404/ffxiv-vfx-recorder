@@ -137,6 +137,22 @@ internal static class GenericSequenceChecks
             Require(!FanSequenceBridge.WantsReference(supported.RootElement, true), "未开启参考时不应请求参考。");
         }
         finally { FanSequenceBridge.ReferenceRequested = saved; }
+        using var staged = System.Text.Json.JsonDocument.Parse(
+            "{\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\",\"stage_rule_c_experimental\"]}");
+        bool savedStage = FanSequenceBridge.StageRequested;
+        try
+        {
+            FanSequenceBridge.ReferenceRequested = FanSequenceBridge.StageRequested = true;
+            Require(FanSequenceBridge.WantsStage(staged.RootElement, true), "开启诊断后，手动录制应请求阶段窗口。");
+            Require(!FanSequenceBridge.WantsStage(supported.RootElement, true), "扩展未声明阶段窗口时不应请求。");
+            Require(!FanSequenceBridge.WantsStage(staged.RootElement, false), "非手动录制不应请求阶段窗口。");
+            FanSequenceBridge.ReferenceRequested = false;
+            Require(!FanSequenceBridge.WantsStage(staged.RootElement, true), "未开启参考时不应请求阶段窗口。");
+            var request = new FanSequenceRequest(null!, 1, "t", "r", ManualStop: true) { Reference = true, Stage = true };
+            Require(request.ReferenceSuffix == ":ref-stage", "阶段窗口后缀应为 :ref-stage。");
+            Require((request with { Stage = false }).ReferenceSuffix == ":ref", "参考后缀应为 :ref。");
+        }
+        finally { FanSequenceBridge.ReferenceRequested = saved; FanSequenceBridge.StageRequested = savedStage; }
     }
 
     // 0.7.1: 0.7.0 kept the first 32 candidates and showed that as the total.

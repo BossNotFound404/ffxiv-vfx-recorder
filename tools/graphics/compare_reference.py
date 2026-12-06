@@ -17,6 +17,16 @@ Two kinds of reference, each optional per frame:
   stage     before and after an independently verified effect-stage boundary.
             Only this one can show that something outside the selection was
             missed. Without it the report lists the blind spots explicitly.
+            The recorder's experimental rule C window (`:ref-stage`, .fanstage:
+            first..last blended draw into the full-size RGBA16F target) is an
+            observation window, not proof that the whole effect is recorded:
+            it also holds scene draws that blend into the same target.
+
+Optional empty-scene control (`--empty`): a take with the same reference mode
+and the same camera position in which no selected draw happened. Pixels that
+change there too are labelled 空场也变化; this is only used when the control
+take is confirmed (no selected draw in any frame, same target size). Without a
+confirmed control a difference stays 原因待定.
 
 Pixel classes (location only):
   missing   the game changed the pixel, the layers leave it untouched   (未录到的变化)
@@ -61,6 +71,7 @@ class FrameInput:
     exported: tuple | None = None        # (gain, emission) as decoded from the exported files, optional
     present: int | None = None           # the recording's Present number, for tracing
     missing: str = ""                    # the reference was dropped: the recorder's reason
+    stage_note: str = ""                 # why there is no stage window this frame (recorder status/reason)
 
 
 @dataclass
@@ -179,8 +190,10 @@ def verdict(row):
     return "选中区间一致；首尾未核对（缺少阶段参考）"
 
 
-def cause_hints(frames, rows, tol=Tolerance()):
-    """Causes are named only with independent evidence; everything else stays 原因待定."""
+def cause_hints(frames, rows, tol=Tolerance(), empty=None):
+    """Causes are named only with independent evidence; everything else stays 原因待定.
+
+    `empty`: change mask of a confirmed empty-scene control take (see `empty_mask`)."""
     by_index = {f.index: f for f in frames}
     order = [f.index for f in frames]
     hints = {}
@@ -198,6 +211,19 @@ def cause_hints(frames, rows, tol=Tolerance()):
                                   "evidence": "用录制图层重组一致，用导出文件解出的图层重组不一致"})
                 continue
             before, after = getattr(frame, kind)
+            if empty is not None:
+                masks, _, _, _ = classify(before, after, frame.gain, frame.emission, tol)
+                bad = masks["missing"] | masks["extra"] | masks["mismatch"]
+                explained = int((bad & empty).sum())
+                if explained == int(bad.sum()):
+                    found.append({"reference": kind, "cause": "空场也变化",
+                                  "evidence": f"{explained} 个差异像素在已确认的空场对照中同样变化"})
+                    continue
+                if explained:
+                    found.append({"reference": kind, "cause": "原因待定",
+                                  "evidence": f"其中 {explained} 个差异像素空场也变化，"
+                                              f"其余 {int(bad.sum()) - explained} 个在空场对照中不变"})
+                    continue
             position = order.index(frame.index)
             best = None
             for offset in (-1, 1):
@@ -223,9 +249,12 @@ def cause_hints(frames, rows, tol=Tolerance()):
     return hints
 
 
-def compare_sequence(frames, tol=Tolerance(), focus=()):
+def compare_sequence(frames, tol=Tolerance(), focus=(), empty=None):
     rows = [compare_frame(f, tol) for f in frames]
-    hints = cause_hints(frames, rows, tol)
+    for frame, row in zip(frames, rows):
+        if frame.stage_note and "stage" not in row["references"]:
+            row["stageNote"] = frame.stage_note
+    hints = cause_hints(frames, rows, tol, None if empty is None else empty["mask"])
     for row in rows:
         row["causes"] = hints.get(row["index"], [])
     compared = [r for r in rows if r["status"] == "compared"]
@@ -245,6 +274,7 @@ def compare_sequence(frames, tol=Tolerance(), focus=()):
         "framesWithDifferences": [r["index"] for r in flagged],
         "worst": [r["index"] for r in sorted(flagged, key=severity, reverse=True)[:5]],
         "blindSpots": blind_spots(rows),
+        "emptyControl": None if empty is None else {k: v for k, v in empty.items() if k != "mask"},
         "sequenceOffset": (max(set(offsets), key=offsets.count)
                            if offsets and offsets.count(max(set(offsets), key=offsets.count)) * 2 > len(compared) else None),
     }
@@ -265,8 +295,10 @@ def blind_spots(rows):
     gaps = []
     interval_only = [r["index"] for r in rows if r["status"] == "compared" and "stage" not in r["references"]]
     if interval_only:
+        notes = sorted({r["stageNote"] for r in rows if r["index"] in interval_only and r.get("stageNote")})
         gaps.append({"what": "首尾盲区", "frames": interval_only,
-                     "detail": "这些帧只有选中区间参考：首笔选中绘制之前、末笔选中绘制之后的绘制没有观察到"})
+                     "detail": "这些帧只有选中区间参考：首笔选中绘制之前、末笔选中绘制之后的绘制没有观察到"
+                               + ("（阶段窗口：" + "、".join(notes) + "）" if notes else "")})
     none = [r["index"] for r in rows if r["status"] == "no_reference"]
     if none:
         gaps.append({"what": "无参考帧", "frames": none,
@@ -325,6 +357,11 @@ def write_report(frames, summary, rows, out, tol=Tolerance()):
              f"检测到差异 {len(summary['framesWithDifferences'])} 帧。", "",
              "图片：左为游戏 RT0（after），中为 before × Multiply + Add 重组，右为差异热度图。"
              "前两张为线性数据按 sRGB 曲线显示，不是最终显示画面。", ""]
+    if summary.get("emptyControl"):
+        e = summary["emptyControl"]
+        lines += [f"空场对照：{e['frames']} 帧，空场中变化的像素 {e['pixels']}（这些位置的差异标为“空场也变化”）。", ""]
+    else:
+        lines += ["没有已确认的空场对照：差异原因除有其他证据外一律为“原因待定”。", ""]
     if summary["sequenceOffset"] is not None:
         lines += [f"**整段疑似错帧：**多数有差异的帧改用相邻 {summary['sequenceOffset']:+d} 帧的图层后差异明显减小。", ""]
     lines += ["## 最差的帧", ""]
@@ -378,8 +415,12 @@ class IndexFrame:
         self.missing = (row.get("referenceReason") or status) if status in ("skipped", "write_failed") else ""
         self.affine_mismatch = bool(row.get("affineMismatch", False))
         self.exported = None
-        self.stage = None
+        self.exported = None
         self._captured = status == "captured" and "referenceFile" in row
+        stage = row.get("stageStatus")
+        self._stage = stage == "captured" and "stageFile" in row
+        self.stage_note = "" if stage in (None, "captured") else (
+            stage + ("：" + row["stageReason"] if row.get("stageReason") else ""))
 
     @property
     def gain(self):
@@ -394,6 +435,17 @@ class IndexFrame:
         if not self._captured:
             return None
         return _lazy(("reference", self.folder, self.index), self._reference)
+
+    @property
+    def stage(self):
+        if not self._stage:
+            return None
+        return _lazy(("stage", self.folder, self.index), self._stage_window)
+
+    def _stage_window(self):
+        import raw_pack
+        data = raw_pack.frame_bytes(self.folder / self.row["stageFile"])
+        return decode_fanref(data, self.width, self.height, self.row, STAGE_MAGIC)
 
     def _layers(self):
         import pack_fan_operations
@@ -420,15 +472,15 @@ def _lazy(key, load, keep=8):
     return _CACHE[key]
 
 
-REF_MAGIC, REF_EDGE = b"FANREF01", 16
+REF_MAGIC, STAGE_MAGIC, REF_EDGE = b"FANREF01", b"FANSTG01", 16
 REF_TILE = 4 + REF_EDGE * REF_EDGE * 12
 
 
-def decode_fanref(data, width, height, row=None):
-    """FANREF01 tiles -> (before, after); untouched tiles are 0 in both (no change there)."""
+def decode_fanref(data, width, height, row=None, magic=REF_MAGIC):
+    """FANREF01 / FANSTG01 tiles -> (before, after); untouched tiles are 0 in both (no change there)."""
     import struct
-    if data[:8] != REF_MAGIC:
-        raise ValueError("not a .fanref payload")
+    if data[:8] != magic:
+        raise ValueError(f"not a {magic.decode()} payload")
     w, h, edge, tiles, index, present = struct.unpack_from("<6I", data, 8)
     if (w, h, edge) != (width, height, REF_EDGE) or len(data) != 32 + tiles * REF_TILE:
         raise ValueError("the .fanref geometry disagrees with the recording")
@@ -450,13 +502,38 @@ def decode_fanref(data, width, height, row=None):
     return before[:h, :w], after[:h, :w]
 
 
-def load_index(path):
+def load_index(path, with_record=False):
     path = Path(path)
     record = json.loads(path.read_bytes())
     if record.get("referenceMode") != "selected_interval":
         raise ValueError("this recording was made without the same-frame reference")
     w, h = record["fullTargetWidth"], record["fullTargetHeight"]
-    return [IndexFrame(path.parent, row, w, h) for row in record["frames"]]
+    frames = [IndexFrame(path.parent, row, w, h) for row in record["frames"]]
+    return (frames, record) if with_record else frames
+
+
+def empty_mask(frames, record, size, tol=Tolerance()):
+    """Change mask of an empty-scene control take, or None with the reason it is not usable.
+
+    Confirmed = same target size, the stage window was recorded, and no selected
+    draw happened in any frame (every interval status is no_selection)."""
+    if (record["fullTargetWidth"], record["fullTargetHeight"]) != size:
+        return None, "空场对照的画面尺寸不同"
+    if not record.get("stageMode"):
+        return None, "空场对照没有阶段窗口"
+    selected = [f.index for f in frames if f.row.get("referenceStatus") != "no_selection"]
+    if selected:
+        return None, f"空场对照中有 {len(selected)} 帧出现了选中的绘制，不能确认为空场"
+    mask, used = np.zeros(size[::-1], bool), 0
+    for f in frames:
+        if f.stage is None:
+            continue
+        before, after = f.stage
+        mask |= np.abs(after - before).max(axis=-1) > _limit(after, before, tol)
+        used += 1
+    if not used:
+        return None, "空场对照没有可用的阶段窗口帧"
+    return {"mask": dilate(mask, 1), "frames": used, "pixels": int(mask.sum())}, ""
 
 
 def load_npz(path):
@@ -492,15 +569,24 @@ def main(argv=None):
     source.add_argument("--npz-dir", type=Path)
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--focus", default="", help="comma-separated frame indices to report with ±2 neighbours")
+    cli.add_argument("--empty", type=Path, help="index of a confirmed empty-scene take at the same camera position")
     args = cli.parse_args(argv)
     if args.index:
-        frames = load_index(args.index)
+        frames, record = load_index(args.index, with_record=True)
     else:
         frames = [load_npz(p) for p in sorted(args.npz_dir.glob("frame-*.npz"))]
     if not frames:
         cli.error("no frames")
+    empty = None
+    if args.empty:
+        if not args.index:
+            cli.error("--empty needs --index")
+        control, control_record = load_index(args.empty, with_record=True)
+        empty, why = empty_mask(control, control_record, (record["fullTargetWidth"], record["fullTargetHeight"]))
+        if empty is None:
+            print(f"空场对照未采用：{why}；差异原因保持待定", file=sys.stderr)
     focus = [int(x) for x in args.focus.split(",") if x.strip()]
-    summary, rows = compare_sequence(frames, focus=focus)
+    summary, rows = compare_sequence(frames, focus=focus, empty=empty)
     write_report(frames, summary, rows, args.out)
     print(json.dumps({k: summary[k] for k in ("frames", "compared", "framesWithDifferences", "noReference",
                                               "referenceMissing")}, ensure_ascii=False))

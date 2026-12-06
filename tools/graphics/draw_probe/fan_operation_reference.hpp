@@ -34,6 +34,16 @@ enum class fan_reference_state : uint8_t {
     write_failed,     // captured but the file could not be published
 };
 
+// One captured window (interval or stage) of one frame, from GPU to file.
+struct fan_reference_payload {
+    fan_reference_state state = fan_reference_state::off;
+    const char *reason = nullptr;
+    unsigned slot = fan_reference_ring_size, tiles = 0;   // ring size: no slot
+    bool staged = false, nonfinite = false, accounted = false;
+    size_t byte_count = 0;
+    std::unique_ptr<char[]> bytes;
+};
+
 inline const char *fan_reference_state_name(fan_reference_state state) {
     switch (state) {
     case fan_reference_state::off: return "off";
@@ -93,6 +103,13 @@ struct fan_reference_slot {
 };
 
 struct fan_reference_gpu {
+    // false: the selected-draw interval. true: the experimental stage window
+    // (rule C: blended draws into a full-target RGBA16F RT0), whose reasons
+    // are prefixed "stage_".
+    bool stage_window = false;
+    const char *why(const char *interval_reason, const char *stage_reason) const {
+        return stage_window ? stage_reason : interval_reason;
+    }
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11Texture2D> before, after;
     D3D11_TEXTURE2D_DESC desc{};
@@ -196,7 +213,7 @@ struct fan_reference_gpu {
     void selected(ID3D11DeviceContext *context, ID3D11RenderTargetView *rtv, ID3D11ShaderResourceView *emission,
                   ID3D11ShaderResourceView *gain, bool generic) {
         if (disabled || incomparable || !rtv) {
-            if (!rtv && !incomparable) incomparable = "reference_missing_target";
+            if (!rtv && !incomparable) incomparable = why("reference_missing_target", "stage_missing_target");
             return;
         }
         ComPtr<ID3D11Resource> resource;
@@ -206,17 +223,18 @@ struct fan_reference_gpu {
         ComPtr<ID3D11Texture2D> texture;
         D3D11_TEXTURE2D_DESC texture_desc{};
         if (FAILED(resource.As(&texture))) {
-            incomparable = "reference_unsupported_target_resource";
+            incomparable = why("reference_unsupported_target_resource", "stage_unsupported_target_resource");
             return;
         }
         texture->GetDesc(&texture_desc);
         if (current.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || current.Texture2D.MipSlice != 0 ||
             texture_desc.MipLevels != 1 || texture_desc.ArraySize != 1 || texture_desc.SampleDesc.Count != 1) {
-            incomparable = "reference_unsupported_target_subresource";
+            incomparable = why("reference_unsupported_target_subresource", "stage_unsupported_target_subresource");
             return;
         }
         if (started) {
-            if (resource.Get() != target.Get() || current.Format != view.Format) incomparable = "reference_multiple_targets";
+            if (resource.Get() != target.Get() || current.Format != view.Format)
+                incomparable = why("reference_multiple_targets", "stage_multiple_targets");
             else after_due = true;
             return;
         }
@@ -226,7 +244,7 @@ struct fan_reference_gpu {
             // Not the expected target: allocate for this one (stalls once).
             for (const auto &slot : ring)
                 if (slot.busy) {
-                    incomparable = "reference_target_changed";
+                    incomparable = why("reference_target_changed", "stage_target_changed");
                     return;
                 }
             ring = {};

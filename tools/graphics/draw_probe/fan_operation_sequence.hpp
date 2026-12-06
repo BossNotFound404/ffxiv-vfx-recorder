@@ -85,13 +85,9 @@ struct fan_operation_frame {
     std::array<unsigned, 4> generic_counts{};
     size_t byte_count = 0;
     std::unique_ptr<char[]> bytes;
-    // 0.8.0-dev same-frame reference (only when the take requested it).
-    fan_reference_state ref_state = fan_reference_state::off;
-    const char *ref_reason = nullptr;
-    unsigned ref_slot = fan_reference_ring_size, ref_tiles = 0;
-    bool ref_staged = false, ref_nonfinite = false, ref_accounted = false;
-    size_t ref_byte_count = 0;
-    std::unique_ptr<char[]> ref_bytes;
+    // 0.8.0-dev same-frame reference (only when the take requested it):
+    // the selected-draw interval and the experimental stage window.
+    fan_reference_payload ref, stage;
 };
 
 struct fan_operation_writer {
@@ -120,6 +116,9 @@ struct fan_operation_writer {
     size_t reference_bytes = 0, peak_reference_bytes = 0;
     std::array<unsigned, 6> reference_counts{};   // indexed by fan_reference_state
     const char *reference_disabled = nullptr;
+    const bool stage;
+    std::array<unsigned, 6> stage_counts{};
+    const char *stage_disabled = nullptr;
     // Set once before the first frame by generic sessions only: a JSON array
     // of the selected session-scoped generic draw keys.
     std::string generic_keys;
@@ -137,11 +136,12 @@ struct fan_operation_writer {
                          unsigned frame_count, unsigned arm, int64_t qpc, int64_t ticks, unsigned w, unsigned h,
                          size_t byte_limit, const fan_operation_memory &memory, const idle_present_qpc_window &baseline,
                          bool paced_capture = false, bool tower_capture = false, bool manual_stop_capture = false,
-                         bool reference_capture = false, uint64_t reference_limit = 0)
+                         bool reference_capture = false, uint64_t reference_limit = 0, bool stage_capture = false)
         : path(std::move(file)), host(std::move(executable)), token(std::move(request)), shot(session),
           target(frame_count), width(w), height(h), arm_present(arm), arm_qpc(qpc), frequency(ticks),
           idle(baseline), max_writer_bytes(byte_limit), startup_memory(memory), paced(paced_capture), tower(tower_capture),
-          manual_stop(manual_stop_capture), reference(reference_capture), reference_queue_limit(reference_limit) {
+          manual_stop(manual_stop_capture), reference(reference_capture), reference_queue_limit(reference_limit),
+          stage(stage_capture) {
         pending.reserve(target);
         published.reserve(target);
     }
@@ -155,7 +155,7 @@ struct fan_operation_writer {
     // checked the byte budget before allocating this frame.
     void enqueue(fan_operation_frame &frame) {
         writer_bytes += frame.byte_count;
-        reference_bytes += frame.ref_byte_count;
+        reference_bytes += frame.ref.byte_count + frame.stage.byte_count;
         peak_reference_bytes = std::max(peak_reference_bytes, reference_bytes);
         peak_writer_bytes = std::max(peak_writer_bytes, writer_bytes);
         peak_writer_frames = std::max(peak_writer_frames, ++writer_frames);
@@ -186,7 +186,7 @@ struct fan_operation_writer {
         std::unique_lock lock(self.mutex);
         while (self.write_cursor < self.pending.size()) {
             auto frame = std::move(self.pending[self.write_cursor++]);
-            const size_t reserved = frame.byte_count, reference_reserved = frame.ref_byte_count;
+            const size_t reserved = frame.byte_count, reference_reserved = frame.ref.byte_count + frame.stage.byte_count;
             const bool can_write = !self.fault || frame.present < self.fault_present;
             lock.unlock();
             const char *error = nullptr;
@@ -200,12 +200,20 @@ struct fan_operation_writer {
                         error = "operation_disk_query_failed";
                     else if (available.QuadPart < sequence_free_reserve + frame.byte_count)
                         error = "operation_disk_reserve_reached";
-                    else if (frame.ref_bytes && available.QuadPart <
-                             sequence_free_reserve + frame.byte_count + frame.ref_byte_count + reference_disk_extra_reserve) {
-                        // The reference yields first: the main frame still fits.
-                        frame.ref_bytes.reset();
-                        frame.ref_state = fan_reference_state::skipped;
-                        frame.ref_reason = "reference_disk_reserve";
+                    else {
+                        // The references yield first (stage window before the interval):
+                        // the main frame still fits.
+                        for (auto *window : {&frame.stage, &frame.ref}) {
+                            if (!window->bytes) continue;
+                            const auto references = frame.ref.byte_count * bool(frame.ref.bytes) +
+                                                    frame.stage.byte_count * bool(frame.stage.bytes);
+                            if (available.QuadPart < sequence_free_reserve + frame.byte_count + references +
+                                                     reference_disk_extra_reserve) {
+                                window->bytes.reset();
+                                window->state = fan_reference_state::skipped;
+                                window->reason = window == &frame.stage ? "stage_disk_reserve" : "reference_disk_reserve";
+                            }
+                        }
                     }
                     if (!error) {
                         if (!self.first_file_write_qpc) {
@@ -234,26 +242,31 @@ struct fan_operation_writer {
                             if (self.tower)
                                 out << ",\"towerDrawMask\":" << frame.tower_mask
                                     << ",\"towerMissingMask\":" << (frame.tower_mask ? tower_ground::complete_mask ^ frame.tower_mask : 0);
-                            if (self.reference) {
-                                std::string reference_file;
-                                if (frame.ref_bytes) {
-                                    const auto ref_path = self.path + L".frame-" + std::to_wstring(frame.index) + L".fanref";
-                                    if (publish_generated(ref_path, [&](HANDLE file) {
-                                        return write_file_bytes(file, {frame.ref_bytes.get(), frame.ref_byte_count});
+                            const auto window_entry = [&](fan_reference_payload &p, const wchar_t *extension,
+                                                          const char *key, bool stage_window) {
+                                std::string file;
+                                if (p.bytes) {
+                                    const auto window_path = self.path + L".frame-" + std::to_wstring(frame.index) + extension;
+                                    if (publish_generated(window_path, [&](HANDLE handle) {
+                                        return write_file_bytes(handle, {p.bytes.get(), p.byte_count});
                                     }) == file_publication::complete)
-                                        reference_file = std::filesystem::path(ref_path).filename().u8string();
+                                        file = std::filesystem::path(window_path).filename().u8string();
                                     else {
-                                        frame.ref_state = fan_reference_state::write_failed;
-                                        frame.ref_reason = "reference_publish_failed";
+                                        p.state = fan_reference_state::write_failed;
+                                        p.reason = stage_window ? "stage_publish_failed" : "reference_publish_failed";
                                     }
                                 }
-                                out << ",\"referenceStatus\":" << std::quoted(fan_reference_state_name(frame.ref_state))
-                                    << ",\"referenceReason\":" << std::quoted(frame.ref_reason ? frame.ref_reason : "");
-                                if (!reference_file.empty())
-                                    out << ",\"referenceFile\":" << std::quoted(reference_file)
-                                        << ",\"referenceBytes\":" << frame.ref_byte_count << ",\"referenceTiles\":" << frame.ref_tiles
-                                        << ",\"referenceNonFinite\":" << (frame.ref_nonfinite ? "true" : "false");
-                            }
+                                const char *state = stage_window && p.state == fan_reference_state::no_selection ?
+                                    "no_stage_draw" : fan_reference_state_name(p.state);
+                                out << ",\"" << key << "Status\":" << std::quoted(state)
+                                    << ",\"" << key << "Reason\":" << std::quoted(p.reason ? p.reason : "");
+                                if (!file.empty())
+                                    out << ",\"" << key << "File\":" << std::quoted(file)
+                                        << ",\"" << key << "Bytes\":" << p.byte_count << ",\"" << key << "Tiles\":" << p.tiles
+                                        << ",\"" << key << "NonFinite\":" << (p.nonfinite ? "true" : "false");
+                            };
+                            if (self.reference) window_entry(frame.ref, L".fanref", "reference", false);
+                            if (self.stage) window_entry(frame.stage, L".fanstage", "stage", true);
                             out << '}';
                             entry = out.str();
                         }
@@ -261,7 +274,8 @@ struct fan_operation_writer {
                 } catch (const std::exception &) { error = "operation_frame_write_failed"; }
             }
             frame.bytes.reset();
-            frame.ref_bytes.reset();
+            frame.ref.bytes.reset();
+            frame.stage.bytes.reset();
             lock.lock();
             self.writer_bytes -= reserved;
             self.reference_bytes -= reference_reserved;
@@ -271,7 +285,8 @@ struct fan_operation_writer {
                 self.fault = error;
             }
             if (!entry.empty()) {
-                if (self.reference) ++self.reference_counts[static_cast<size_t>(frame.ref_state)];
+                if (self.reference) ++self.reference_counts[static_cast<size_t>(frame.ref.state)];
+                if (self.stage) ++self.stage_counts[static_cast<size_t>(frame.stage.state)];
                 self.matched_target |= frame.roles[0] || frame.roles[1] || frame.roles[2];
                 self.published.emplace_back(std::move(entry));
             }
@@ -355,6 +370,18 @@ struct fan_operation_writer {
             }
             out << '}';
         }
+        if (stage) {
+            // Experimental, diagnostic only: rule C, not proof that an effect is complete.
+            out << ",\"stageMode\":\"rule_c_blended_full_target_rgba16f\""
+                << ",\"stageDisabled\":" << std::quoted(stage_disabled ? stage_disabled : "") << ",\"stageCounts\":{";
+            for (size_t i = 1; i < stage_counts.size(); ++i) {
+                if (i > 1) out << ',';
+                const auto state = static_cast<fan_reference_state>(i);
+                out << std::quoted(state == fan_reference_state::no_selection ? "no_stage_draw" : fan_reference_state_name(state))
+                    << ':' << stage_counts[i];
+            }
+            out << '}';
+        }
         if (request_present)
             out << ",\"autoStart\":true,\"requestPresent\":" << request_present
                 << ",\"triggerPresent\":" << trigger_present;
@@ -413,6 +440,8 @@ struct fan_operation_session {
     fan_operation_gpu gpu;
     bool reference = false;
     fan_reference_gpu ref;
+    bool stage_enabled = false;   // experimental rule C window (diagnostic)
+    fan_reference_gpu stage;
     operation_trigger trigger;
     fan_operation_pacing pacing;
     std::array<unsigned, 3> roles{};
@@ -439,10 +468,68 @@ void reference_event(api::command_list *list) {
     {
         std::lock_guard lock(gate);
         auto &s = operation_capture;
-        if (!s.active || !s.reference || !recording || immediate != list || !s.ref.after_due || s.busy) return;
+        if (!s.active || !s.reference || !recording || immediate != list || s.busy ||
+            !(s.ref.after_due || s.stage.after_due)) return;
         context = reinterpret_cast<ID3D11DeviceContext *>(list->get_native());
     }
-    if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) operation_capture.ref.settle(context);
+    if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        operation_capture.ref.settle(context);
+        operation_capture.stage.settle(context);
+    }
+}
+
+// Rule C (experimental stage window): a draw with blending enabled whose RT0
+// is a single-subresource texture of the full target size viewed as RGBA16F.
+bool stage_rule_draw(ID3D11DeviceContext *context, ID3D11RenderTargetView *rtv, unsigned width, unsigned height) {
+    if (!rtv) return false;
+    ComPtr<ID3D11BlendState> blend;
+    FLOAT factor[4]{};
+    UINT mask = 0;
+    context->OMGetBlendState(&blend, factor, &mask);
+    if (!blend) return false;
+    D3D11_BLEND_DESC desc{};
+    blend->GetDesc(&desc);
+    if (!desc.RenderTarget[0].BlendEnable) return false;
+    D3D11_RENDER_TARGET_VIEW_DESC view{};
+    rtv->GetDesc(&view);
+    if (view.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || view.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D) return false;
+    ComPtr<ID3D11Resource> resource;
+    rtv->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(resource.As(&texture))) return false;
+    D3D11_TEXTURE2D_DESC t{};
+    texture->GetDesc(&t);
+    return t.Width == width && t.Height == height;
+}
+
+// End of every draw callback of an operation take with a reference (before
+// the original draw executes): a non-selected draw ends a run of selected
+// draws; a rule C draw opens or extends the stage window, any other draw
+// closes a run of rule C draws.
+void reference_draw(api::command_list *list, bool selected) {
+    if (!list || !reference_armed.load(std::memory_order_relaxed)) return;
+    ID3D11DeviceContext *context = nullptr;
+    unsigned width = 0, height = 0;
+    bool stage = false;
+    {
+        std::lock_guard lock(gate);
+        auto &s = operation_capture;
+        if (!s.active || !s.reference || !recording || immediate != list || s.busy) return;
+        context = reinterpret_cast<ID3D11DeviceContext *>(list->get_native());
+        stage = s.stage_enabled && !s.stage.disabled && !s.fault;
+        width = s.gpu.width;
+        height = s.gpu.height;
+    }
+    if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    auto &s = operation_capture;
+    if (!selected) s.ref.settle(context);
+    if (!stage) return;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    context->OMGetRenderTargets(1, &rtv, nullptr);
+    if (stage_rule_draw(context, rtv.Get(), width, height))
+        s.stage.selected(context, rtv.Get(), s.gpu.plate_views[0].Get(), s.gpu.plate_views[1].Get(), s.generic);
+    else
+        s.stage.settle(context);
 }
 
 
@@ -465,10 +552,13 @@ void seal_operation(bool swapchain_destroyed);
 void finish_operation(std::unique_lock<std::mutex> &lock);
 
 void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapchain, int64_t qpc, bool paced, bool tower,
-                     bool auto_start, bool manual_stop, const std::string *generic_keys = nullptr, bool reference = false) {
+                     bool auto_start, bool manual_stop, const std::string *generic_keys = nullptr, bool reference = false,
+                     bool stage = false) {
     auto &s = operation_capture;
     s = {};
     s.reference = reference;
+    s.stage_enabled = reference && stage;
+    s.stage.stage_window = true;
     s.active = s.busy = true;
     s.paced = paced;
     s.tower = tower;
@@ -497,7 +587,7 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
     idle_present_qpc = {};
     s.writer = std::make_shared<fan_operation_writer>(report_path, host_name(), request_token, session_shot,
         requested_sequence_frames, presents, qpc, frequency.QuadPart, width, height, byte_limit, budget, baseline,
-        paced, tower, manual_stop, reference, reference_queue_bytes);
+        paced, tower, manual_stop, reference, reference_queue_bytes, s.stage_enabled);
     if (generic_keys) s.writer->generic_keys = *generic_keys;
     if (auto_start) {
         s.trigger.arm(presents, qpc, GetTickCount64());
@@ -531,6 +621,10 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
         if (const auto *reference_fault = s.ref.prepare(context, expected, view, s.gpu.plate_views[0].Get(),
                                                         s.gpu.plate_views[1].Get(), s.generic))
             s.ref.disabled = reference_fault;
+        if (s.stage_enabled)
+            if (const auto *stage_fault = s.stage.prepare(context, expected, view, s.gpu.plate_views[0].Get(),
+                                                          s.gpu.plate_views[1].Get(), s.generic))
+                s.stage.disabled = stage_fault;
     }
     lock.lock();
     if (fault) stop_operation(fault, presents);
@@ -707,80 +801,112 @@ const char *collect_operation(ID3D11DeviceContext *context, fan_operation_frame 
     return nullptr;
 }
 
-void drop_reference(fan_operation_frame &frame, fan_reference_gpu &ref, const char *reason) {
-    if (frame.ref_slot < ref.ring.size()) ref.ring[frame.ref_slot].busy = false;
-    frame.ref_slot = fan_reference_ring_size;
-    frame.ref_bytes.reset();
-    frame.ref_byte_count = 0;
-    frame.ref_state = fan_reference_state::skipped;
-    frame.ref_reason = reason;
+void drop_reference(fan_reference_payload &p, fan_reference_gpu &gpu, const char *reason) {
+    if (p.slot < gpu.ring.size()) gpu.ring[p.slot].busy = false;
+    p.slot = fan_reference_ring_size;
+    p.bytes.reset();
+    p.byte_count = 0;
+    p.state = fan_reference_state::skipped;
+    p.reason = reason;
 }
 
-// Never faults the take: a reference problem only drops this frame's reference.
-const char *stage_reference_payload(ID3D11DeviceContext *context, fan_operation_frame &frame, fan_reference_gpu &ref) {
-    if (frame.ref_slot >= ref.ring.size() || frame.ref_staged) return nullptr;
-    auto &slot = ref.ring[frame.ref_slot];
+// Never faults the take: a reference problem only drops this frame's window.
+const char *stage_reference_payload(ID3D11DeviceContext *context, fan_reference_payload &p, fan_reference_gpu &gpu) {
+    if (p.slot >= gpu.ring.size() || p.staged) return nullptr;
+    auto &slot = gpu.ring[p.slot];
     D3D11_MAPPED_SUBRESOURCE map{};
     const auto result = context->Map(slot.status.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
     if (result == DXGI_ERROR_WAS_STILL_DRAWING) return "busy";
     if (FAILED(result)) {
-        drop_reference(frame, ref, "reference_count_read_failed");
+        drop_reference(p, gpu, gpu.why("reference_count_read_failed", "stage_count_read_failed"));
         return nullptr;
     }
     std::array<uint32_t, 2> status;
     std::memcpy(status.data(), map.pData, sizeof(status));
     context->Unmap(slot.status.Get(), 0);
-    if (status[0] > ref.tile_capacity || (status[1] & ~1u)) {
-        drop_reference(frame, ref, "reference_unrepresentable_count");
+    if (status[0] > gpu.tile_capacity || (status[1] & ~1u)) {
+        drop_reference(p, gpu, gpu.why("reference_unrepresentable_count", "stage_unrepresentable_count"));
         return nullptr;
     }
-    frame.ref_nonfinite = (status[1] & 1u) != 0;
-    frame.ref_tiles = status[0];
-    if (frame.ref_tiles) {
+    p.nonfinite = (status[1] & 1u) != 0;
+    p.tiles = status[0];
+    if (p.tiles) {
         const D3D11_BOX payload{fan_reference_status_bytes, 0, 0,
-            fan_reference_status_bytes + frame.ref_tiles * fan_reference_tile_bytes, 1, 1};
+            fan_reference_status_bytes + p.tiles * fan_reference_tile_bytes, 1, 1};
         context->CopySubresourceRegion(slot.staging.Get(), 0, 0, 0, 0, slot.packed.Get(), 0, &payload);
     } else {
         slot.busy = false;
-        frame.ref_slot = fan_reference_ring_size;
+        p.slot = fan_reference_ring_size;
     }
-    frame.ref_staged = true;
+    p.staged = true;
     return nullptr;
 }
 
-const char *collect_reference(ID3D11DeviceContext *context, fan_operation_frame &frame, fan_reference_gpu &ref) {
-    if (frame.ref_state != fan_reference_state::captured || frame.ref_bytes) return nullptr;
-    const auto payload_size = size_t(frame.ref_tiles) * fan_reference_tile_bytes;
+const char *collect_reference(ID3D11DeviceContext *context, fan_reference_payload &p, fan_reference_gpu &gpu,
+                              unsigned index, unsigned present) {
+    if (p.state != fan_reference_state::captured || p.bytes) return nullptr;
+    const auto payload_size = size_t(p.tiles) * fan_reference_tile_bytes;
     ID3D11Buffer *staging = nullptr;
     D3D11_MAPPED_SUBRESOURCE map{};
-    if (frame.ref_slot < ref.ring.size()) {
-        if (!frame.ref_staged) return "busy";
-        staging = ref.ring[frame.ref_slot].staging.Get();
+    if (p.slot < gpu.ring.size()) {
+        if (!p.staged) return "busy";
+        staging = gpu.ring[p.slot].staging.Get();
         const auto result = context->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) return "busy";
         if (FAILED(result)) {
-            drop_reference(frame, ref, "reference_staging_read_failed");
+            drop_reference(p, gpu, gpu.why("reference_staging_read_failed", "stage_staging_read_failed"));
             return nullptr;
         }
     }
-    frame.ref_byte_count = 32 + payload_size;
-    frame.ref_bytes.reset(new (std::nothrow) char[frame.ref_byte_count]);
-    if (!frame.ref_bytes) {
+    p.byte_count = 32 + payload_size;
+    p.bytes.reset(new (std::nothrow) char[p.byte_count]);
+    if (!p.bytes) {
         if (staging) context->Unmap(staging, 0);
-        drop_reference(frame, ref, "reference_cpu_copy_failed");
+        drop_reference(p, gpu, gpu.why("reference_cpu_copy_failed", "stage_cpu_copy_failed"));
         return nullptr;
     }
     if (staging) {
-        std::memcpy(frame.ref_bytes.get() + 32, map.pData, payload_size);
+        std::memcpy(p.bytes.get() + 32, map.pData, payload_size);
         context->Unmap(staging, 0);
-        ref.ring[frame.ref_slot].busy = false;
-        frame.ref_slot = fan_reference_ring_size;
+        gpu.ring[p.slot].busy = false;
+        p.slot = fan_reference_ring_size;
     }
-    const uint32_t fields[] = {ref.desc.Width, ref.desc.Height, fan_reference_tile_edge, frame.ref_tiles, frame.index, frame.present};
-    std::memcpy(frame.ref_bytes.get(), "FANREF01", 8);
+    const uint32_t fields[] = {gpu.desc.Width, gpu.desc.Height, fan_reference_tile_edge, p.tiles, index, present};
+    std::memcpy(p.bytes.get(), gpu.stage_window ? "FANSTG01" : "FANREF01", 8);
     for (size_t i = 0; i < std::size(fields); ++i)
-        fan_rt0_tiles::store_u32(frame.ref_bytes.get() + 8 + 4 * i, fields[i]);
+        fan_rt0_tiles::store_u32(p.bytes.get() + 8 + 4 * i, fields[i]);
     return nullptr;
+}
+
+// At Present: settle a window and, if its interval/stage stayed comparable,
+// dispatch its pack into a free slot. Called with the gate held.
+void dispatch_reference(std::unique_lock<std::mutex> &lock, ID3D11DeviceContext *context, fan_reference_gpu &gpu,
+                        fan_reference_payload &p) {
+    lock.unlock();
+    gpu.settle(context);
+    lock.lock();
+    if (gpu.disabled) {
+        p.state = fan_reference_state::skipped;
+        p.reason = gpu.disabled;
+    } else if (gpu.incomparable) {
+        p.state = fan_reference_state::incomparable;
+        p.reason = gpu.incomparable;
+    } else if (!gpu.started) {
+        p.state = fan_reference_state::no_selection;
+    } else {
+        const auto open_slot = std::find_if(gpu.ring.begin(), gpu.ring.end(), [](const auto &c) { return !c.busy; });
+        if (open_slot == gpu.ring.end()) {
+            p.state = fan_reference_state::skipped;
+            p.reason = gpu.why("reference_ring_full", "stage_ring_full");
+        } else {
+            p.slot = static_cast<unsigned>(open_slot - gpu.ring.begin());
+            open_slot->busy = true;
+            p.state = fan_reference_state::captured;
+            lock.unlock();
+            context->ExecuteCommandList(open_slot->pack.Get(), TRUE);
+            lock.lock();
+        }
+    }
 }
 
 void seal_operation(bool swapchain_destroyed) {
@@ -808,6 +934,7 @@ void seal_operation(bool swapchain_destroyed) {
     s.writer->tower_fault_mask = s.tower_fault_mask;
     s.writer->tower_fault_draw = s.tower_fault_draw;
     s.writer->reference_disabled = s.ref.disabled;
+    s.writer->stage_disabled = s.stage.disabled;
     s.writer->sealed = true;
     s.sealed = fan_operation_writer::wake(s.writer);
     if (!s.sealed) {
@@ -820,6 +947,7 @@ void finish_operation(std::unique_lock<std::mutex> &lock) {
     auto &s = operation_capture;
     auto retired_gpu = std::move(s.gpu);
     auto retired_reference = std::move(s.ref);
+    auto retired_stage = std::move(s.stage);
     reference_armed = false;
     s.writer.reset();
     s.active = s.busy = false;
@@ -978,7 +1106,8 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
             }
             for (auto next = s.queued.begin(); next != s.queued.end(); ++next) {
                 auto *fault = stage_operation_payload(context, *next, s.gpu);
-                if (!fault && stage_reference_payload(context, *next, s.ref)) break;
+                if (!fault && (stage_reference_payload(context, next->ref, s.ref) ||
+                               stage_reference_payload(context, next->stage, s.stage))) break;
                 if (!fault) continue;
                 if (std::strcmp(fault, "busy") == 0) break;
                 lock.lock();
@@ -991,7 +1120,8 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
             for (unsigned n = 0; n < retire_limit && !s.queued.empty(); ++n) {
                 auto &head = s.queued.front();
                 if (head.slot < s.gpu.ring.size() && !head.payload_staged) break;
-                if (head.ref_slot < s.ref.ring.size() && !head.ref_staged) break;
+                if (head.ref.slot < s.ref.ring.size() && !head.ref.staged) break;
+                if (head.stage.slot < s.stage.ring.size() && !head.stage.staged) break;
                 const auto bytes = 32 + size_t(head.tiles) * fan_operation_tile_bytes;
                 std::unique_lock writer_lock(s.writer->mutex, std::try_to_lock);
                 if (!writer_lock.owns_lock()) {
@@ -1014,16 +1144,26 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                             "spool_byte_limit" : "system_memory_reserve";
                     }
                 }
-                if (head.ref_state == fan_reference_state::captured && !head.ref_bytes) {
-                    // The reference yields to the main take before it is read back.
-                    const auto ref_bytes = 32 + size_t(head.ref_tiles) * fan_reference_tile_bytes;
+                {
+                    // The references yield to the main take before they are read back;
+                    // the experimental stage window yields first.
                     const auto main_need = head.bytes ? 0 : bytes;
-                    if (s.writer->reference_bytes + ref_bytes > s.writer->reference_queue_limit)
-                        drop_reference(head, s.ref, "reference_queue_limit");
-                    else if (bytes + ref_bytes > free_spool)
-                        drop_reference(head, s.ref, "reference_spool_limit");
-                    else if (main_need + ref_bytes > s.remaining_memory)
-                        drop_reference(head, s.ref, "reference_memory_reserve");
+                    const auto need = [](const fan_reference_payload &p) {
+                        return p.state == fan_reference_state::captured && !p.bytes ?
+                            32 + size_t(p.tiles) * fan_reference_tile_bytes : size_t(0);
+                    };
+                    for (auto *window : {&head.stage, &head.ref}) {
+                        auto &gpu = window == &head.stage ? s.stage : s.ref;
+                        const auto own = need(*window);
+                        if (!own) continue;
+                        const auto other = need(window == &head.stage ? head.ref : head.stage);
+                        if (s.writer->reference_bytes + own + other > s.writer->reference_queue_limit)
+                            drop_reference(*window, gpu, gpu.why("reference_queue_limit", "stage_queue_limit"));
+                        else if (bytes + own + other > free_spool)
+                            drop_reference(*window, gpu, gpu.why("reference_spool_limit", "stage_spool_limit"));
+                        else if (main_need + own + other > s.remaining_memory)
+                            drop_reference(*window, gpu, gpu.why("reference_memory_reserve", "stage_memory_reserve"));
+                    }
                 }
                 if (bytes > free_spool || (!head.bytes && bytes > s.remaining_memory)) {
                     writer_full = true;
@@ -1044,11 +1184,13 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     }
                     s.remaining_memory -= bytes;
                 }
-                if (collect_reference(context, head, s.ref)) break;   // only "busy"
-                if (head.ref_bytes && !head.ref_accounted) {
-                    s.remaining_memory -= std::min<uint64_t>(s.remaining_memory, head.ref_byte_count);
-                    head.ref_accounted = true;
-                }
+                if (collect_reference(context, head.ref, s.ref, head.index, head.present) ||
+                    collect_reference(context, head.stage, s.stage, head.index, head.present)) break;   // only "busy"
+                for (auto *window : {&head.ref, &head.stage})
+                    if (window->bytes && !window->accounted) {
+                        s.remaining_memory -= std::min<uint64_t>(s.remaining_memory, window->byte_count);
+                        window->accounted = true;
+                    }
                 if (!writer_lock.try_lock()) {
                     writer_busy = true;
                     break;
@@ -1116,34 +1258,8 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     lock.lock();
                 }
             }
-            if (s.reference) {
-                lock.unlock();
-                s.ref.settle(context);
-                lock.lock();
-                auto &ref = s.ref;
-                if (ref.disabled) {
-                    frame.ref_state = fan_reference_state::skipped;
-                    frame.ref_reason = ref.disabled;
-                } else if (ref.incomparable) {
-                    frame.ref_state = fan_reference_state::incomparable;
-                    frame.ref_reason = ref.incomparable;
-                } else if (!ref.started) {
-                    frame.ref_state = fan_reference_state::no_selection;
-                } else {
-                    const auto open_slot = std::find_if(ref.ring.begin(), ref.ring.end(), [](const auto &c) { return !c.busy; });
-                    if (open_slot == ref.ring.end()) {
-                        frame.ref_state = fan_reference_state::skipped;
-                        frame.ref_reason = "reference_ring_full";
-                    } else {
-                        frame.ref_slot = static_cast<unsigned>(open_slot - ref.ring.begin());
-                        open_slot->busy = true;
-                        frame.ref_state = fan_reference_state::captured;
-                        lock.unlock();
-                        context->ExecuteCommandList(open_slot->pack.Get(), TRUE);
-                        lock.lock();
-                    }
-                }
-            }
+            if (s.reference) dispatch_reference(lock, context, s.ref, frame.ref);
+            if (s.stage_enabled) dispatch_reference(lock, context, s.stage, frame.stage);
             if (!s.fault) {
                 if (frame.tower_mask == tower_ground::complete_mask) ++s.tower_group_frames;
                 else if (frame.tower_mask) ++s.tower_partial_frames;
@@ -1171,6 +1287,7 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     s.tower_group = {};
     s.gpu.source_id = 0;
     s.ref.reset_interval();
+    s.stage.reset_interval();
     // Identity bindings and diagnostics are per interval only.
     if (s.generic) {
         generic_identity_cache = std::make_shared<draw_identity::frame_cache>();

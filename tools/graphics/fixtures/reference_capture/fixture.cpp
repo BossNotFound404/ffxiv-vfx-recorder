@@ -9,8 +9,14 @@
 //   3  clear the target to magenta right after the last selected draw
 //   4  Present directly (no back-buffer clear)
 //   5  A -> B -> A: the smoke draws into a second FP16 target B
+//   6  after the full pass, an additive spark into target B (same size and
+//      format as A), then another one into A: the stage window must not call
+//      A -> B -> A one consistent target
+//   7  every 6th Present renders ground A + the unselected spark only
+//   8  ground A + the unselected spark only, every Present (empty control)
 // At startup it saves the truth planes: the target after ground A only
-// (truth-before) and after the full pass for 3 and 6 smoke vertices.
+// (truth-before), after the full pass for 3 and 6 smoke vertices, and after
+// ground A + spark only (truth-spark).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -212,7 +218,7 @@ int main() {
         auto *ink0 = inkView.Get();
         context->PSSetShaderResources(3, 1, &ink0);
 
-        const auto frame = [&](ID3D11PixelShader *ground, int mode, UINT smokeVertices, bool spark) {
+        const auto frame = [&](ID3D11PixelShader *ground, int mode, UINT smokeVertices, bool spark, bool effect = true) {
             context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
             auto *rtv = targetRtv.Get();
             context->OMSetRenderTargets(1, &rtv, dsv.Get());
@@ -221,16 +227,19 @@ int main() {
             context->OMSetBlendState(opaque.Get(), nullptr, UINT_MAX);
             context->PSSetShader(ground, nullptr, 0);
             context->Draw(3, 0);                                  // ordinal 1
-            context->OMSetDepthStencilState(markCrack.Get(), 1);
-            context->OMSetBlendState(over.Get(), nullptr, UINT_MAX);
-            context->PSSetShader(crackPs.Get(), nullptr, 0);
-            context->Draw(3, 0);                                  // ordinal 2
+            if (effect) {
+                context->OMSetDepthStencilState(markCrack.Get(), 1);
+                context->OMSetBlendState(over.Get(), nullptr, UINT_MAX);
+                context->PSSetShader(crackPs.Get(), nullptr, 0);
+                context->Draw(3, 0);                              // ordinal 2
+            }
             if (spark) {
                 context->OMSetDepthStencilState(noStencil.Get(), 0);
                 context->OMSetBlendState(additive.Get(), nullptr, UINT_MAX);
                 context->PSSetShader(sparkPs.Get(), nullptr, 0);
                 context->Draw(3, 0);                              // ordinal 3
             }
+            if (!effect) return;
             context->VSSetShader(smokeVs.Get(), nullptr, 0);
             if (mode == 5) {
                 auto *b = otherRtv.Get();
@@ -259,18 +268,32 @@ int main() {
             frame(groundA.Get(), 0, vertices, true);
             readback(context.Get(), target.Get(), stage.Get(), "truth-after-" + std::to_string(vertices) + ".rgba16f");
         }
+        frame(groundA.Get(), 0, 3, true, false);
+        readback(context.Get(), target.Get(), stage.Get(), "truth-spark.rgba16f");
         int last = -1;
         unsigned long long counter = 0;
         const auto deadline = GetTickCount64() + (FIXTURE_SCALE > 1 ? 1200000 : 180000);   // the cost run is long
         while (GetFileAttributesW(L"stop.flag") == INVALID_FILE_ATTRIBUTES && GetTickCount64() < deadline) {
             int mode = 0;
             std::ifstream("mode.txt") >> mode;
-            if (mode < 0 || mode == 1 || mode > 5) throw std::runtime_error("unknown mode");
+            if (mode < 0 || mode == 1 || mode > 8) throw std::runtime_error("unknown mode");
             ++counter;
             auto *parameter = paramViews[counter & 1].Get();
             context->PSSetShaderResources(4, 1, &parameter);
-            frame(groundA.Get(), mode, (counter & 1) ? 3u : 6u, true);
-            if (mode == 2) {
+            const bool effect = !(mode == 8 || (mode == 7 && counter % 6 == 0));
+            frame(groundA.Get(), mode, (counter & 1) ? 3u : 6u, true, effect);
+            if (mode == 6) {
+                context->OMSetDepthStencilState(noStencil.Get(), 0);
+                context->OMSetBlendState(additive.Get(), nullptr, UINT_MAX);
+                context->VSSetShader(fullVs.Get(), nullptr, 0);
+                context->PSSetShader(sparkPs.Get(), nullptr, 0);
+                auto *b = otherRtv.Get();
+                context->OMSetRenderTargets(1, &b, nullptr);
+                context->Draw(3, 0);
+                auto *a = targetRtv.Get();
+                context->OMSetRenderTargets(1, &a, nullptr);
+                context->Draw(3, 0);
+            } else if (mode == 2) {
                 auto *s0 = scratchRtv.Get();
                 context->OMSetRenderTargets(1, &s0, nullptr);
                 context->OMSetDepthStencilState(noStencil.Get(), 0);

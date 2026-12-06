@@ -13,6 +13,15 @@ selected). Checks, against truth planes the fixture rendered itself:
   clear     selected draw -> clear the target: `after` is not the clear color
   present   selected draw -> Present directly
   abba      A -> B -> A: the take stops with operation_multiple_render_targets
+  stage     ":ref-stage" (experimental rule C window, diagnostic): on the
+            standard pass the window is ground A -> full pass, bit for bit;
+            stage-abba (mode 6) an extra blended draw into a same-size,
+            same-format target B and back into A: the stage window is
+            incomparable (stage_multiple_targets), the interval stays captured;
+            stage-glow (mode 7) frames with only the unselected spark: no
+            interval reference, but a stage window holding ground -> spark;
+            empty (mode 8) a confirmed empty-scene control: with it the spark
+            difference of the standard pass reads 空场也变化, without it 原因待定
   budget    ReferenceQueueMiB=1: references are skipped with reason
             reference_queue_limit while every main frame is still written
   off       the same take without ":ref" has no reference field or file; with
@@ -167,10 +176,10 @@ def decode_layers(path):
     return mul, add
 
 
-def decode_reference(path):
-    """.fanref -> (before, after, written mask, header)."""
+def decode_reference(path, magic=b"FANREF01"):
+    """.fanref / .fanstage -> (before, after, written mask, header)."""
     data = Path(path).read_bytes()
-    check(data[:8] == b"FANREF01", "Unexpected reference magic")
+    check(data[:8] == magic, "Unexpected reference magic")
     w, h, edge, tiles, index, present = struct.unpack_from("<6I", data, 8)
     check((w, h, edge) == (WIDTH, HEIGHT, EDGE) and len(data) == 32 + tiles * REF_TILE, "Bad reference size")
     before = np.full((h, w, 3), np.nan, np.float32)
@@ -228,6 +237,86 @@ def check_reference_take(folder, index, truth_before, truths, mode, frames):
     return out
 
 
+def check_window(folder, row, key, magic, before_truth, after_truths):
+    """A captured window equals the truth planes inside its written tiles; tiles left out never change."""
+    check(row.get(key + "Status") == "captured", (row["index"], row.get(key + "Status"), row.get(key + "Reason")))
+    before, after, written, header = decode_reference(folder / row[key + "File"], magic)
+    check(header["index"] == row["index"] and header["present"] == row["present"], key + " header disagrees")
+    truth = min(after_truths, key=lambda t: float(np.nanmax(np.abs(after - t))))
+    check(np.array_equal(before[written], before_truth[written]), f"frame {row['index']}: {key} before differs")
+    check(np.array_equal(after[written], truth[written]), f"frame {row['index']}: {key} after differs")
+    check(np.array_equal(before_truth[~written], truth[~written]), f"frame {row['index']}: a changed {key} tile was left out")
+    return header["tiles"]
+
+
+def stage_checks(session, keys, n, truth_before, truths, truth_spark, output):
+    folder = session.folder
+    out = {}
+    full = list(truths.values())
+    stage_magic = b"FANSTG01"
+
+    # standard pass: the rule C window covers crack, spark and smoke
+    stage_path, index, _ = session.request(0, f":generic-manual60:{n}:{keys}:ref-stage")
+    check(index.get("status") == "complete", index.get("status"))
+    check(index.get("stageMode") == "rule_c_blended_full_target_rgba16f", index.get("stageMode"))
+    check_reference_take(folder, index, truth_before, truths, 0, n)
+    tiles = sorted({check_window(folder, r, "stage", stage_magic, truth_before, full) for r in index["frames"]})
+    out["stage"] = {"frames": len(index["frames"]), "tiles": tiles, "counts": index.get("stageCounts"),
+                    "peakQueueBytes": index.get("referencePeakQueueBytes")}
+
+    # A -> B -> A with a blended draw into a same-size, same-format target B
+    _, index, _ = session.request(6, f":generic-manual60:{n}:{keys}:ref-stage")
+    check(index.get("status") == "complete", index.get("status"))
+    check_reference_take(folder, index, truth_before, truths, 6, n)
+    stage_rows = {(r.get("stageStatus"), r.get("stageReason")) for r in index["frames"]}
+    check(stage_rows == {("incomparable", "stage_multiple_targets")}, stage_rows)
+    check(all("stageFile" not in r for r in index["frames"]), "a stage file in A-B-A")
+    out["stageAbba"] = {"frames": len(index["frames"]), "stage": sorted(stage_rows),
+                        "interval": sorted({r.get("referenceStatus") for r in index["frames"]})}
+
+    # frames with only the unselected spark: no interval, but a stage window
+    glow_path, index, _ = session.request(7, f":generic-manual60:{n}:{keys}:ref-stage")
+    check(index.get("status") == "complete", index.get("status"))
+    glow = [r for r in index["frames"] if r.get("referenceStatus") == "no_selection"]
+    check(len(glow) >= 2, f"only {len(glow)} spark-only frames")
+    spark_box = cr.bbox(np.abs(truth_spark - truth_before).max(axis=-1) > 0)
+    for r in glow:
+        check(check_window(folder, r, "stage", stage_magic, truth_before, [truth_spark]) > 0, "empty stage window")
+    for r in index["frames"]:
+        if r not in glow:
+            check(r.get("referenceStatus") == "captured", (r["index"], r.get("referenceStatus")))
+            check_window(folder, r, "stage", stage_magic, truth_before, full)
+    frames = cr.load_index(glow_path)
+    summary, rows = cr.compare_sequence(frames)
+    glow_rows = [row for row in rows if row["index"] in {r["index"] for r in glow}]
+    check(all(row["status"] == "compared" and "interval" not in row["references"] and
+              row["references"]["stage"]["classes"]["missing"]["pixels"] > 0 for row in glow_rows),
+          "the spark-only frames were not found through the stage window")
+    out["stageGlow"] = {"frames": len(index["frames"]), "sparkOnlyFrames": [r["index"] for r in glow],
+                        "sparkBox": spark_box, "noReference": summary["noReference"]}
+
+    # confirmed empty-scene control at the same camera position
+    empty_path, index, _ = session.request(8, f":generic-manual60:{n}:{keys}:ref-stage")
+    check(index.get("status") == "complete", index.get("status"))
+    check({r.get("referenceStatus") for r in index["frames"]} == {"no_selection"}, "a selected draw in the empty take")
+    for r in index["frames"]:
+        check_window(folder, r, "stage", stage_magic, truth_before, [truth_spark])
+    control, control_record = cr.load_index(empty_path, with_record=True)
+    empty, why = cr.empty_mask(control, control_record, (WIDTH, HEIGHT))
+    check(empty is not None, why)
+    frames = cr.load_index(stage_path)
+    _, rows = cr.compare_sequence(frames)
+    plain = {c["cause"] for row in rows for c in row["causes"]}
+    summary, rows = cr.compare_sequence(frames, empty=empty)
+    labelled = {c["cause"] for row in rows for c in row["causes"]}
+    check(plain == {"原因待定"}, plain)
+    check(labelled == {"空场也变化"}, labelled)
+    cr.write_report(frames[:4], *cr.compare_sequence(frames[:4], empty=empty), output / "report-stage-empty")
+    out["empty"] = {"frames": len(index["frames"]), "maskPixels": empty["pixels"], "causesWithout": sorted(plain),
+                    "causesWith": sorted(labelled)}
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("output", type=Path)
@@ -257,6 +346,7 @@ def main():
         keys = f"{crack},{smoke}"
         truth_before = read_plane(folder / "truth-before.rgba16f")
         truths = {v: read_plane(folder / f"truth-after-{v}.rgba16f") for v in (3, 6)}
+        truth_spark = read_plane(folder / "truth-spark.rgba16f")
 
         # ref: standard pass, unselected spark between the selected draws
         _, index, _ = session.request(0, f":generic-manual60:{n}:{keys}:ref")
@@ -290,6 +380,8 @@ def main():
         check(index.get("status") == "operation_multiple_render_targets", index.get("status"))
         results["abba"] = {"status": index.get("status"), "frames": len(index.get("frames", [])),
                            "statuses": sorted({r.get("referenceStatus") for r in index.get("frames", [])})}
+
+        results.update(stage_checks(session, keys, n, truth_before, truths, truth_spark, output))
 
         # off: the same take without ":ref"
         off_path, off, _ = session.request(0, f":generic-manual60:{n}:{keys}")
