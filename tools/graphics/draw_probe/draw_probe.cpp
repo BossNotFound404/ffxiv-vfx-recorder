@@ -309,6 +309,8 @@ bool generic_operation_mode = false;
 std::array<uint64_t, max_generic_keys> generic_selectors{};
 unsigned generic_selector_count = 0;
 std::string requested_generic_keys;
+// 0.8.0-dev: a manual take may append ":ref" to request the same-frame reference.
+bool requested_reference = false;
 std::shared_ptr<draw_identity::frame_cache> generic_identity_cache;
 // Per selected interval diagnostics: draw callbacks seen, identities that
 // produced a key, incomplete identities, and selected matches. The first
@@ -363,10 +365,34 @@ unsigned multi_matches = 0;
 std::array<uint64_t, max_multi_pairs> multi_commands{};
 std::atomic<bool> multi_watching = false;
 std::atomic<uint64_t> multi_command_epoch = 0;
-template<class... Args> bool observed_mutation(Args...) {
+// 0.8.0-dev same-frame reference: a mutation on the immediate context ends a
+// run of selected draws (defined with the operation sequence below).
+void reference_event(api::command_list *list);
+inline void reference_mutation(api::command_list *list) { reference_event(list); }
+template<class T> inline void reference_mutation(T) {}
+template<class First, class... Args> bool observed_mutation(First first, Args...) {
     if (multi_watching.load(std::memory_order_relaxed)) multi_command_epoch.fetch_add(1, std::memory_order_relaxed);
+    reference_mutation(first);
     return false;
 }
+constexpr uint64_t fan_reference_default_queue_bytes = 1536ull * 1024 * 1024;
+// A lab profile may lower it (ReferenceQueueMiB) to exercise the yield path.
+uint64_t reference_queue_bytes = fan_reference_default_queue_bytes;
+// Cheap check from every mutation callback, and the draw callback's note that
+// its own draw was a selected one (set by reference_selected).
+std::atomic<bool> reference_armed{false};
+thread_local bool reference_selected_in_callback = false;
+struct reference_draw_guard {
+    api::command_list *list = nullptr;
+    void arm(api::command_list *immediate_list) {
+        list = immediate_list;
+        reference_selected_in_callback = false;
+    }
+    ~reference_draw_guard() {
+        if (list && !reference_selected_in_callback) reference_event(list);
+        reference_selected_in_callback = false;
+    }
+};
 template<class... Args> void observed_mutation_void(Args... args) { observed_mutation(args...); }
 unsigned session_shot = 1, sampled_present = 0;
 DWORD arm_present_thread = 0, sampled_present_thread = 0;
@@ -574,7 +600,8 @@ std::wstring_view trim_profile(std::wstring_view text) {
 }
 
 std::filesystem::path profile_directory(const std::filesystem::path &profile, bool &capture_whole_tower,
-                                        bool &capture_packet, bool &capture_shader_cache, bool &capture_fan) {
+                                        bool &capture_packet, bool &capture_shader_cache, bool &capture_fan,
+                                        uint64_t &reference_queue) {
     std::wistringstream input(decode_profile(profile));
     std::wstring line, directory;
     bool in_capture = false;
@@ -598,6 +625,17 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
             if (has_fan_setting || (value != L"0" && value != L"1")) return {};
             has_fan_setting = true;
             capture_fan = value == L"1";
+            continue;
+        }
+        if (_wcsicmp(key.c_str(), L"ReferenceQueueMiB") == 0) {
+            const auto value = trim_profile(text.substr(equals + 1));
+            unsigned mib = 0;
+            for (const auto c : value) {
+                if (c < L'0' || c > L'9' || mib > 4096) return {};
+                mib = mib * 10 + unsigned(c - L'0');
+            }
+            if (!mib || mib > 4096) return {};
+            reference_queue = uint64_t(mib) * 1024 * 1024;
             continue;
         }
         if (_wcsicmp(key.c_str(), L"DrawPacket") == 0) {
@@ -639,7 +677,7 @@ void init_profile(api::device *device) {
         bool capture_whole_tower = false, capture_packet = false, capture_shader_cache = false;
         bool capture_fan = false;
         const auto directory = profile_directory(profile, capture_whole_tower, capture_packet, capture_shader_cache,
-                                                 capture_fan);
+                                                 capture_fan, reference_queue_bytes);
         if (directory.empty()) {
             log::message(log::level::warning, "Draw probe lab profile needs a valid UTF-8 file and an existing local fixed-drive report directory.");
             return;
@@ -1478,10 +1516,12 @@ bool record(api::command_list *list, const draw_arguments &args) {
     bool fan, tower, generic;
     unsigned pair_ordinal;
     std::shared_ptr<draw_identity::frame_cache> identity_frame;
+    reference_draw_guard reference_guard;
     {
         std::lock_guard lock(gate);
         if (!recording || !immediate || list->get_device() != immediate->get_device()) return false;
         if (list != immediate) { ++deferred; return false; }
+        if (operation_mode && reference_armed.load(std::memory_order_relaxed)) reference_guard.arm(list);
         if (args.indexed) ++indexed_count; else ++draw_count;
         if (generic_operation_mode) ++generic_frame_counters.calls;
         if (rows.size() >= max_rows && !generic_operation_mode) return false;
@@ -2028,6 +2068,9 @@ bool announce_ready() {
     if (pixel_capture_enabled && (fan_enabled || whole_tower))
         notice << ",\"genericOperationSupported\":true,\"genericOperationMaxKeys\":" << max_generic_keys
                << ",\"genericOperationMaxFrames\":" << fan_sequence_max_frames;
+    if (fan_enabled || whole_tower)
+        notice << ",\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\"]"
+               << ",\"referenceQueueBytes\":" << reference_queue_bytes;
     if (pixel_capture_enabled) notice << ",\"drawMultiKeySupported\":true,\"drawMultiKeyMaxKeys\":" << max_multi_keys
         << ",\"drawMultiKeyMaxPairs\":" << max_multi_pairs;
     if (draw_packet_enabled) notice << ",\"requestedPacketLayer\":" << std::quoted(packet_layer());
@@ -2087,8 +2130,19 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
     while (n && (buffer[n-1] == '\r' || buffer[n-1] == '\n')) --n;
     const std::string_view command(buffer, n);
     if (command.substr(0, request_token.size()) != request_token) return arm_request::none;
-    const auto suffix = command.substr(request_token.size());
+    auto suffix = command.substr(request_token.size());
     if (suffix.empty()) return arm_request::tower;
+    // 0.8.0-dev: TOKEN:<manual mode>:...:ref asks for the same-frame reference.
+    bool wants_reference = false;
+    constexpr std::string_view reference_suffix = ":ref";
+    for (const std::string_view manual_mode : {std::string_view(":generic-manual60:"), std::string_view(":fan-manual60:"),
+                                               std::string_view(":tower-manual60:")}) {
+        if (suffix.substr(0, manual_mode.size()) == manual_mode && suffix.size() > manual_mode.size() + reference_suffix.size() &&
+            suffix.substr(suffix.size() - reference_suffix.size()) == reference_suffix) {
+            suffix.remove_suffix(reference_suffix.size());
+            wants_reference = true;
+        }
+    }
     if (pixel_capture_enabled && suffix == ":draw-identity") return arm_request::draw_identity;
     constexpr std::string_view multi_packet_prefix = ":draw-keys-packet:";
     const bool multi_packet = generic_packets_enabled && suffix.substr(0,multi_packet_prefix.size()) == multi_packet_prefix;
@@ -2185,6 +2239,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
         generic_selectors = keys;
         generic_selector_count = count;
         requested_generic_keys = std::move(json);
+        requested_reference = wants_reference;
         return arm_request::generic_manual60;
     }
     if (fan_enabled && suffix == ":fan") return arm_request::fan;
@@ -2220,6 +2275,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
         if (result.ec == std::errc{} && result.ptr == number.data() + number.size() &&
             frames >= (fan_auto ? 3u : 2u) && frames <= (tower_sequence || tower_auto || tower_manual ? tower_ground::max_frames : fan_sequence_max_frames)) {
             requested_sequence_frames = frames;
+            requested_reference = wants_reference && (fan_manual || tower_manual);
             if (fan_manual) return arm_request::fan_manual60;
             if (tower_manual) return arm_request::tower_manual60;
             if (fan_auto) return arm_request::fan_auto60;
@@ -3028,7 +3084,8 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
                 generic_incomplete_reasons.clear();
             }
             begin_operation(lock, swapchain, present_time.QuadPart, paced_operation, tower_sequence, auto_start, manual_stop,
-                            generic ? &requested_generic_keys : nullptr);
+                            generic ? &requested_generic_keys : nullptr, manual_stop && requested_reference);
+            requested_reference = false;
         } else {
             if (identity_request) {
                 requested_pair_packet = request == arm_request::draw_pair_packet || request == arm_request::draw_key_packet;
