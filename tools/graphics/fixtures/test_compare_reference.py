@@ -1,0 +1,182 @@
+"""S1 self-tests for compare_reference.py with synthetic scenes of known answer.
+
+Codex review (2026-12-06): keep remove-dark-base, remove-glow and one-frame
+shift; add head/tail blind spots and unrelated scene draws; the report must
+tell "a difference was detected" apart from "there is no evidence here".
+"""
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+import numpy as np
+
+import compare_reference as cr
+import reference_synth as rs
+
+
+def by_index(rows):
+    return {r["index"]: r for r in rows}
+
+
+def inside(box, mask):
+    """box [x0, y0, x1, y1] lies within the bounding box of mask."""
+    ref = cr.bbox(mask)
+    return box is not None and ref[0] <= box[0] and ref[1] <= box[1] and box[2] <= ref[2] and box[3] <= ref[3]
+
+
+class CleanTests(unittest.TestCase):
+    def test_clean_sequence_has_no_difference(self):
+        summary, rows = cr.compare_sequence(rs.clean())
+        self.assertEqual(summary["framesWithDifferences"], [])
+        self.assertTrue(all(r["verdict"] == "特效阶段一致" for r in rows))
+        self.assertEqual(summary["blindSpots"], [])
+
+    def test_clean_without_stage_lists_the_blind_spot_not_a_difference(self):
+        summary, rows = cr.compare_sequence(rs.without_stage(rs.clean()))
+        self.assertEqual(summary["framesWithDifferences"], [])
+        self.assertTrue(all(r["verdict"].startswith("选中区间一致；首尾未核对") for r in rows))
+        self.assertEqual([g["what"] for g in summary["blindSpots"]], ["首尾盲区"])
+
+    def test_half_float_rounding_is_tolerated(self):
+        frames = rs.clean()
+        for f in frames:
+            f.gain = f.gain.astype(np.float16).astype(np.float32)
+            f.emission = f.emission.astype(np.float16).astype(np.float32)
+        summary, _ = cr.compare_sequence(frames)
+        self.assertEqual(summary["framesWithDifferences"], [])
+
+
+class RecordingDefectTests(unittest.TestCase):
+    """Defects inside the selected interval: must be located exactly."""
+
+    def test_lost_dark_base_is_a_mismatch_inside_the_fan_on_every_frame(self):
+        summary, rows = cr.compare_sequence(rs.without_stage(rs.export_lost_dark_base()))
+        self.assertEqual(summary["framesWithDifferences"], list(range(rs.FRAMES)))
+        for row in rows:
+            result = row["references"]["interval"]
+            self.assertGreater(result["classes"]["mismatch"]["pixels"], 0)
+            self.assertEqual(result["classes"]["missing"]["pixels"], 0)
+            self.assertTrue(inside(result["classes"]["mismatch"]["bbox"], rs.FAN))
+            self.assertEqual(row["causes"][0]["cause"], "原因待定")
+
+    def test_lost_glow_is_found_on_its_frame_only(self):
+        summary, rows = cr.compare_sequence(rs.layers_lost_glow())
+        self.assertEqual(summary["framesWithDifferences"], [rs.GLOW_FRAME])
+        result = by_index(rows)[rs.GLOW_FRAME]["references"]["interval"]
+        glow_outside_fan = rs.GLOW & ~rs.FAN
+        self.assertEqual(result["classes"]["missing"]["pixels"], int(glow_outside_fan.sum()))
+        self.assertTrue(inside(result["classes"]["missing"]["bbox"], rs.GLOW))
+        self.assertTrue(inside(result["classes"]["mismatch"]["bbox"], rs.GLOW & rs.FAN))
+        self.assertEqual(summary["worst"][0], rs.GLOW_FRAME)
+
+    def test_one_frame_late_layers_point_to_the_offset(self):
+        frames = rs.layers_one_frame_late()
+        summary, rows = cr.compare_sequence(frames)
+        self.assertGreaterEqual(len(summary["framesWithDifferences"]), len(frames) - 2)
+        self.assertEqual(summary["sequenceOffset"], 1)
+        late = [c for r in rows for c in r["causes"] if c["cause"] == "疑似错帧"]
+        self.assertTrue(late and all(c["offset"] == 1 for c in late))
+
+    def test_export_loss_is_separated_from_recording(self):
+        summary, rows = cr.compare_sequence(rs.export_clipped_multiply())
+        self.assertEqual(summary["framesWithDifferences"], list(range(rs.FRAMES)))
+        for row in rows:
+            self.assertEqual(row["references"]["interval"]["badPixels"], 0)
+            self.assertGreater(row["references"]["interval"]["exported"]["badPixels"], 0)
+            self.assertEqual(row["verdict"], "检测到差异（导出文件）")
+            self.assertEqual({c["cause"] for c in row["causes"]}, {"导出损失"})
+
+    def test_affine_flag_is_evidence_for_a_blend_model_error(self):
+        frames = rs.without_stage(rs.export_lost_dark_base())
+        frames[3].affine_mismatch = True
+        _, rows = cr.compare_sequence(frames)
+        self.assertEqual(by_index(rows)[3]["causes"][0]["cause"], "疑似混合模型误差")
+        self.assertEqual(by_index(rows)[4]["causes"][0]["cause"], "原因待定")
+
+
+class BlindSpotTests(unittest.TestCase):
+    """Draws outside the selection: the interval cannot see them, the stage can."""
+
+    def test_unselected_head_dark_base(self):
+        frames = rs.unselected_head_dark_base()
+        summary, rows = cr.compare_sequence(rs.without_stage(frames))
+        self.assertEqual(summary["framesWithDifferences"], [], "the interval must not claim an error it cannot see")
+        self.assertEqual(summary["blindSpots"][0]["what"], "首尾盲区")
+        self.assertEqual(summary["blindSpots"][0]["frames"], list(range(rs.FRAMES)))
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(summary["framesWithDifferences"], list(range(rs.FRAMES)))
+        stage = rows[0]["references"]["stage"]
+        self.assertEqual(rows[0]["references"]["interval"]["badPixels"], 0)
+        self.assertTrue(inside(stage["classes"]["mismatch"]["bbox"], rs.FAN))
+        self.assertEqual(rows[0]["verdict"], "检测到差异（特效阶段）")
+
+    def test_unselected_tail_glow(self):
+        frames = rs.unselected_tail_glow()
+        summary, _ = cr.compare_sequence(rs.without_stage(frames))
+        self.assertEqual(summary["framesWithDifferences"], [])
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(summary["framesWithDifferences"], [rs.GLOW_FRAME])
+        stage = by_index(rows)[rs.GLOW_FRAME]["references"]["stage"]
+        self.assertTrue(inside(stage["classes"]["missing"]["bbox"], rs.GLOW))
+
+    def test_unrelated_scene_between_selected_draws(self):
+        frames = rs.scene_between_selected()
+        summary, rows = cr.compare_sequence(rs.without_stage(frames))
+        self.assertEqual(summary["framesWithDifferences"], list(range(rs.FRAMES)))
+        for row in rows:
+            result = row["references"]["interval"]
+            self.assertEqual(result["classes"]["missing"]["bbox"], cr.bbox(rs.CORNER))
+            self.assertEqual(result["regions"]["inside"]["badPixels"], 0)
+            self.assertNotIn(row["causes"][0]["cause"], ("疑似错帧", "疑似混合模型误差"))
+
+    def test_frame_with_only_an_unselected_glow(self):
+        frames = rs.glow_only_unselected()
+        summary, rows = cr.compare_sequence(rs.without_stage(frames))
+        self.assertEqual(summary["noReference"], [rs.GLOW_FRAME])
+        self.assertEqual(by_index(rows)[rs.GLOW_FRAME]["verdict"], "无参考（此帧没有选中的绘制，也没有阶段参考）")
+        self.assertNotIn(rs.GLOW_FRAME, summary["framesWithDifferences"])
+        self.assertIn("无参考帧", [g["what"] for g in summary["blindSpots"]])
+        summary, rows = cr.compare_sequence(frames)
+        self.assertIn(rs.GLOW_FRAME, summary["framesWithDifferences"])
+        self.assertEqual(by_index(rows)[rs.GLOW_FRAME]["references"]["stage"]["classes"]["missing"]["pixels"],
+                         int(rs.GLOW.sum()))
+
+
+class StatusAndOutputTests(unittest.TestCase):
+    def test_incomparable_frame_is_counted_not_compared(self):
+        frames = rs.layers_lost_glow()
+        frames[rs.GLOW_FRAME].comparable = False
+        frames[rs.GLOW_FRAME].reason = "after 来自另一个渲染目标"
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(summary["incomparable"], [{"index": rs.GLOW_FRAME, "reason": "after 来自另一个渲染目标"}])
+        self.assertEqual(summary["framesWithDifferences"], [])
+        self.assertEqual(by_index(rows)[rs.GLOW_FRAME]["verdict"], "不可比")
+
+    def test_focus_lists_two_frames_either_side(self):
+        summary, _ = cr.compare_sequence(rs.layers_lost_glow(), focus=[rs.GLOW_FRAME])
+        self.assertEqual([r["index"] for r in summary["focus"]], list(range(rs.GLOW_FRAME - 2, rs.GLOW_FRAME + 3)))
+
+    def test_cli_round_trip_writes_report_and_triptych(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        frames = rs.without_stage(rs.layers_lost_glow())
+        (tmp / "in").mkdir()
+        for f in frames:
+            cr.save_npz(tmp / "in" / f"frame-{f.index:06}.npz", f)
+        self.assertEqual(cr.main(["--npz-dir", str(tmp / "in"), "--out", str(tmp / "out"), "--focus", str(rs.GLOW_FRAME)]), 0)
+        summary = json.loads((tmp / "out" / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["framesWithDifferences"], [rs.GLOW_FRAME])
+        png = tmp / "out" / f"frame-{rs.GLOW_FRAME:06}-interval.png"
+        self.assertTrue(png.is_file())
+        from PIL import Image
+        with Image.open(png) as image:
+            self.assertEqual(image.size, (3 * rs.W, rs.H))
+        report = (tmp / "out" / "report.md").read_text(encoding="utf-8")
+        self.assertIn("未录到的变化", report)
+        self.assertIn("首尾盲区", report)
+
+
+if __name__ == "__main__":
+    unittest.main()
