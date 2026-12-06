@@ -200,7 +200,8 @@ struct fan_operation_writer {
                         error = "operation_disk_query_failed";
                     else if (available.QuadPart < sequence_free_reserve + frame.byte_count)
                         error = "operation_disk_reserve_reached";
-                    else if (frame.ref_bytes && available.QuadPart < sequence_free_reserve + frame.byte_count + frame.ref_byte_count) {
+                    else if (frame.ref_bytes && available.QuadPart <
+                             sequence_free_reserve + frame.byte_count + frame.ref_byte_count + reference_disk_extra_reserve) {
                         // The reference yields first: the main frame still fits.
                         frame.ref_bytes.reset();
                         frame.ref_state = fan_reference_state::skipped;
@@ -517,6 +518,20 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
         fault = "operation_insufficient_memory_reserve";
     else
         fault = s.gpu.prepare(context, width, height, s.generic);
+    if (!fault && s.reference) {
+        // Reference resources up front for the expected RT0 (see fan_reference_gpu::prepare).
+        D3D11_TEXTURE2D_DESC expected{};
+        expected.Width = width;
+        expected.Height = height;
+        expected.MipLevels = expected.ArraySize = expected.SampleDesc.Count = 1;
+        expected.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        D3D11_RENDER_TARGET_VIEW_DESC view{};
+        view.Format = expected.Format;
+        view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (const auto *reference_fault = s.ref.prepare(context, expected, view, s.gpu.plate_views[0].Get(),
+                                                        s.gpu.plate_views[1].Get(), s.generic))
+            s.ref.disabled = reference_fault;
+    }
     lock.lock();
     if (fault) stop_operation(fault, presents);
     if (manual_stop && !s.fault && !publish_new(s.writer->path + L".recording.json", "{\"requestToken\":\"" +

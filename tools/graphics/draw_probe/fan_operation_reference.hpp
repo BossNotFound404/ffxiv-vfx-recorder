@@ -114,8 +114,9 @@ struct fan_reference_gpu {
         incomparable = nullptr;
     }
 
-    // Allocated lazily at the first selected draw: the game's RT0 format is
-    // only known there. Both copies share its description exactly.
+    // Allocated when the take starts for the expected RT0 (the swapchain size,
+    // RGBA16F): allocating at the first selected draw stalled that frame for
+    // ~0.7 s at 2560x1440 (S5). A different target is re-prepared there.
     const char *prepare(ID3D11DeviceContext *context, const D3D11_TEXTURE2D_DESC &texture,
                         const D3D11_RENDER_TARGET_VIEW_DESC &rtv, ID3D11ShaderResourceView *emission,
                         ID3D11ShaderResourceView *gain, bool generic) {
@@ -219,16 +220,23 @@ struct fan_reference_gpu {
             else after_due = true;
             return;
         }
-        if (!ready) {
+        const bool matches = ready && texture_desc.Width == desc.Width && texture_desc.Height == desc.Height &&
+            texture_desc.Format == desc.Format && texture_desc.SampleDesc.Count == desc.SampleDesc.Count;
+        if (!matches) {
+            // Not the expected target: allocate for this one (stalls once).
+            for (const auto &slot : ring)
+                if (slot.busy) {
+                    incomparable = "reference_target_changed";
+                    return;
+                }
+            ring = {};
+            before.Reset();
+            after.Reset();
+            ready = false;
             if (const auto *fault = prepare(context, texture_desc, current, emission, gain, generic)) {
                 disabled = fault;
                 return;
             }
-        }
-        if (texture_desc.Width != desc.Width || texture_desc.Height != desc.Height ||
-            texture_desc.Format != desc.Format || texture_desc.SampleDesc.Count != desc.SampleDesc.Count) {
-            incomparable = "reference_target_changed";
-            return;
         }
         target = resource;
         view = current;

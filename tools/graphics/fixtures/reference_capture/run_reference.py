@@ -55,6 +55,12 @@ def digest(path):
 def write_signal(path, text):
     pending = path.with_name(path.name + ".pending")
     pending.write_text(text, encoding="ascii")
+    for attempt in range(50):   # the fixture may be reading the old file this instant
+        try:
+            pending.replace(path)
+            return
+        except PermissionError:
+            time.sleep(.02)
     pending.replace(path)
 
 

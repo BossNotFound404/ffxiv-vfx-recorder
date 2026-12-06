@@ -24,7 +24,14 @@
 #include <stdexcept>
 #include <string>
 using Microsoft::WRL::ComPtr;
-constexpr UINT width = 320, height = 180;
+// The cost measurement builds a full-target variant: /DFIXTURE_SCALE=8 gives
+// 2560x1440 with every shape scaled up by the same factor.
+#ifndef FIXTURE_SCALE
+#define FIXTURE_SCALE 1
+#endif
+#define FIXTURE_TEXT2(x) #x
+#define FIXTURE_TEXT(x) FIXTURE_TEXT2(x)
+constexpr UINT width = 320 * FIXTURE_SCALE, height = 180 * FIXTURE_SCALE;
 constexpr auto fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 void check(HRESULT hr, const char *operation) {
@@ -36,7 +43,8 @@ void check(HRESULT hr, const char *operation) {
 
 ComPtr<ID3DBlob> compile(const char *entry, const char *profile) {
     ComPtr<ID3DBlob> code, errors;
-    HRESULT hr = D3DCompileFromFile(L"fixture.hlsl", nullptr, nullptr, entry, profile,
+    const D3D_SHADER_MACRO defines[] = {{"FIXTURE_SCALE", FIXTURE_TEXT(FIXTURE_SCALE)}, {nullptr, nullptr}};
+    HRESULT hr = D3DCompileFromFile(L"fixture.hlsl", defines, nullptr, entry, profile,
                                     D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
     if (FAILED(hr) && errors) std::cerr << static_cast<const char *>(errors->GetBufferPointer()) << '\n';
     check(hr, entry);
@@ -253,7 +261,7 @@ int main() {
         }
         int last = -1;
         unsigned long long counter = 0;
-        const auto deadline = GetTickCount64() + 180000;
+        const auto deadline = GetTickCount64() + (FIXTURE_SCALE > 1 ? 1200000 : 180000);   // the cost run is long
         while (GetFileAttributesW(L"stop.flag") == INVALID_FILE_ATTRIBUTES && GetTickCount64() < deadline) {
             int mode = 0;
             std::ifstream("mode.txt") >> mode;

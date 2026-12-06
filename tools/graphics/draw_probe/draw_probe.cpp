@@ -378,6 +378,9 @@ template<class First, class... Args> bool observed_mutation(First first, Args...
 constexpr uint64_t fan_reference_default_queue_bytes = 1536ull * 1024 * 1024;
 // A lab profile may lower it (ReferenceQueueMiB) to exercise the yield path.
 uint64_t reference_queue_bytes = fan_reference_default_queue_bytes;
+// Lab only (ReferenceDiskReserveGiB): extra free space a reference write must
+// leave, to exercise the disk-yield path without filling a real disk.
+uint64_t reference_disk_extra_reserve = 0;
 // Cheap check from every mutation callback, and the draw callback's note that
 // its own draw was a selected one (set by reference_selected).
 std::atomic<bool> reference_armed{false};
@@ -601,7 +604,7 @@ std::wstring_view trim_profile(std::wstring_view text) {
 
 std::filesystem::path profile_directory(const std::filesystem::path &profile, bool &capture_whole_tower,
                                         bool &capture_packet, bool &capture_shader_cache, bool &capture_fan,
-                                        uint64_t &reference_queue) {
+                                        uint64_t &reference_queue, uint64_t &reference_disk_extra) {
     std::wistringstream input(decode_profile(profile));
     std::wstring line, directory;
     bool in_capture = false;
@@ -625,6 +628,17 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
             if (has_fan_setting || (value != L"0" && value != L"1")) return {};
             has_fan_setting = true;
             capture_fan = value == L"1";
+            continue;
+        }
+        if (_wcsicmp(key.c_str(), L"ReferenceDiskReserveGiB") == 0) {
+            const auto value = trim_profile(text.substr(equals + 1));
+            uint64_t gib = 0;
+            for (const auto c : value) {
+                if (c < L'0' || c > L'9' || gib > 1000000) return {};
+                gib = gib * 10 + unsigned(c - L'0');
+            }
+            if (!gib || gib > 1000000) return {};
+            reference_disk_extra = gib << 30;
             continue;
         }
         if (_wcsicmp(key.c_str(), L"ReferenceQueueMiB") == 0) {
@@ -677,7 +691,7 @@ void init_profile(api::device *device) {
         bool capture_whole_tower = false, capture_packet = false, capture_shader_cache = false;
         bool capture_fan = false;
         const auto directory = profile_directory(profile, capture_whole_tower, capture_packet, capture_shader_cache,
-                                                 capture_fan, reference_queue_bytes);
+                                                 capture_fan, reference_queue_bytes, reference_disk_extra_reserve);
         if (directory.empty()) {
             log::message(log::level::warning, "Draw probe lab profile needs a valid UTF-8 file and an existing local fixed-drive report directory.");
             return;
