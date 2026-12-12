@@ -42,7 +42,8 @@ struct fan_reference_payload {
     bool staged = false, nonfinite = false, accounted = false;
     // Retire attempts that found this window's readback still busy, and the
     // fixture's injected busy tries (TestReferenceBusy).
-    unsigned waits = 0, test_busy_tries = 0;
+    unsigned waits = 0, test_busy_tries = 0, test_busy_pixel_tries = 0;
+    bool published = false;   // its file is on disk (written after the take's last main frame)
     size_t byte_count = 0;
     std::unique_ptr<char[]> bytes;
 };

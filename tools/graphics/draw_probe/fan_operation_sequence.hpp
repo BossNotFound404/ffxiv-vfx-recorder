@@ -90,6 +90,19 @@ struct fan_operation_frame {
     fan_reference_payload ref, stage;
 };
 
+// Disk accounting per file: what the file system allocates (4 KiB clusters),
+// and room kept for the take's index (S6d).
+constexpr uint64_t fan_disk_cluster = 4096, fan_index_disk_reserve = 4ull << 20;
+inline uint64_t fan_disk_size(uint64_t bytes) { return (bytes + fan_disk_cluster - 1) / fan_disk_cluster * fan_disk_cluster; }
+
+// A main frame already on disk whose references wait until every main frame of
+// the take is written (S6d): references can never use disk space a main frame needs.
+struct fan_deferred_references {
+    unsigned index = 0;
+    std::string entry;   // the frame's index entry up to its reference fields
+    fan_reference_payload ref, stage;
+};
+
 struct fan_operation_writer {
     const std::wstring path;
     const std::string host, token;
@@ -106,6 +119,7 @@ struct fan_operation_writer {
     int64_t first_capture_qpc = 0;
     std::vector<fan_operation_frame> pending;
     std::vector<std::string> published;
+    std::vector<fan_deferred_references> deferred;
     size_t writer_bytes = 0, peak_writer_bytes = 0;
     size_t writer_frames = 0, peak_writer_frames = 0, write_cursor = 0;
     const size_t max_writer_bytes;
@@ -199,9 +213,6 @@ struct fan_operation_writer {
             auto frame = std::move(self.pending[self.write_cursor++]);
             const size_t reserved = frame.byte_count, reference_reserved = frame.ref.byte_count + frame.stage.byte_count,
                          stage_reserved = frame.stage.byte_count;
-            // Main frames accepted and not yet on disk, this one included: a
-            // reference may only use disk space none of them will need (S6c, B02).
-            const uint64_t main_debt = self.writer_bytes;
             const bool can_write = !self.fault || frame.present < self.fault_present;
             lock.unlock();
             const char *error = nullptr;
@@ -210,31 +221,12 @@ struct fan_operation_writer {
                 try {
                     const auto frame_path = self.path + L".frame-" + std::to_wstring(frame.index) + L".fanop";
                     const auto filename = std::filesystem::path(frame_path).filename().u8string();
-                    ULARGE_INTEGER available{};
-                    const bool queried =
-                        GetDiskFreeSpaceExW(std::filesystem::path(self.path).parent_path().c_str(), &available, nullptr, nullptr);
-                    if (queried && reference_test.disk_headroom)   // fixture: a nearly full disk
-                        available.QuadPart = sequence_free_reserve + reference_test.disk_headroom -
-                            std::min(reference_test.disk_headroom, self.test_disk_written);
+                    uint64_t available = 0;
+                    const bool queried = self.disk_available(available);
                     if (!queried)
                         error = "operation_disk_query_failed";
-                    else if (available.QuadPart < sequence_free_reserve + frame.byte_count)
+                    else if (available < sequence_free_reserve + fan_disk_size(frame.byte_count) + fan_index_disk_reserve)
                         error = "operation_disk_reserve_reached";
-                    else {
-                        // The references yield first (stage window before the interval):
-                        // every accepted main frame still fits after them.
-                        for (auto *window : {&frame.stage, &frame.ref}) {
-                            if (!window->bytes) continue;
-                            const auto references = frame.ref.byte_count * bool(frame.ref.bytes) +
-                                                    frame.stage.byte_count * bool(frame.stage.bytes);
-                            if (available.QuadPart < sequence_free_reserve + main_debt + references +
-                                                     reference_disk_extra_reserve) {
-                                window->bytes.reset();
-                                window->state = fan_reference_state::skipped;
-                                window->reason = window == &frame.stage ? "stage_disk_reserve" : "reference_disk_reserve";
-                            }
-                        }
-                    }
                     if (!error) {
                         if (!self.first_file_write_qpc) {
                             LARGE_INTEGER write_qpc{};
@@ -246,7 +238,7 @@ struct fan_operation_writer {
                         }) != file_publication::complete) {
                             error = "operation_frame_publish_failed";
                         } else {
-                            self.test_disk_written += frame.byte_count;
+                            self.test_disk_written += fan_disk_size(frame.byte_count);
                             std::ostringstream out;
                             out << "{\"index\":" << frame.index << ",\"present\":" << frame.present << ",\"qpc\":" << frame.qpc
                                 << ",\"file\":" << std::quoted(filename) << ",\"bytes\":" << frame.byte_count
@@ -263,66 +255,41 @@ struct fan_operation_writer {
                             if (self.tower)
                                 out << ",\"towerDrawMask\":" << frame.tower_mask
                                     << ",\"towerMissingMask\":" << (frame.tower_mask ? tower_ground::complete_mask ^ frame.tower_mask : 0);
-                            const auto window_entry = [&](fan_reference_payload &p, const wchar_t *extension,
-                                                          const char *key, bool stage_window) {
-                                std::string file;
-                                // A reference failure stays this window's own: never the main frame's.
-                                try {
-                                    if (p.bytes) {
-                                        const auto window_path = self.path + L".frame-" + std::to_wstring(frame.index) + extension;
-                                        if (publish_generated(window_path, [&](HANDLE handle) {
-                                            return write_file_bytes(handle, {p.bytes.get(), p.byte_count});
-                                        }) == file_publication::complete) {
-                                            file = std::filesystem::path(window_path).filename().u8string();
-                                            self.test_disk_written += p.byte_count;
-                                        } else {
-                                            p.state = fan_reference_state::write_failed;
-                                            p.reason = stage_window ? "stage_publish_failed" : "reference_publish_failed";
-                                        }
-                                    }
-                                } catch (const std::exception &) {
-                                    file.clear();
-                                    p.state = fan_reference_state::write_failed;
-                                    p.reason = stage_window ? "stage_write_exception" : "reference_write_exception";
-                                }
-                                const char *state = stage_window && p.state == fan_reference_state::no_selection ?
-                                    "no_stage_draw" : fan_reference_state_name(p.state);
-                                out << ",\"" << key << "Status\":" << std::quoted(state)
-                                    << ",\"" << key << "Reason\":" << std::quoted(p.reason ? p.reason : "");
-                                if (!file.empty())
-                                    out << ",\"" << key << "File\":" << std::quoted(file)
-                                        << ",\"" << key << "Bytes\":" << p.byte_count << ",\"" << key << "Tiles\":" << p.tiles
-                                        << ",\"" << key << "NonFinite\":" << (p.nonfinite ? "true" : "false");
-                            };
-                            if (self.reference) window_entry(frame.ref, L".fanref", "reference", false);
-                            if (self.stage) window_entry(frame.stage, L".fanstage", "stage", true);
-                            out << '}';
+                            // References are published after the last main frame (publish_deferred).
+                            if (!self.reference) out << '}';
                             entry = out.str();
                         }
                     }
                 } catch (const std::exception &) { error = "operation_frame_write_failed"; }
             }
             frame.bytes.reset();
-            frame.ref.bytes.reset();
-            frame.stage.bytes.reset();
+            const bool defer = self.reference && !entry.empty();
+            if (!defer) {
+                frame.ref.bytes.reset();
+                frame.stage.bytes.reset();
+            }
             lock.lock();
             self.writer_bytes -= reserved;
-            self.reference_bytes -= reference_reserved;
-            self.stage_bytes -= stage_reserved;
+            if (!defer) {
+                self.reference_bytes -= reference_reserved;
+                self.stage_bytes -= stage_reserved;
+            }
             --self.writer_frames;
             if (error && (!self.fault || frame.present < self.fault_present)) {
                 self.fault_present = frame.present;
                 self.fault = error;
             }
             if (!entry.empty()) {
-                if (self.reference) ++self.reference_counts[static_cast<size_t>(frame.ref.state)];
-                if (self.stage) ++self.stage_counts[static_cast<size_t>(frame.stage.state)];
                 self.matched_target |= frame.roles[0] || frame.roles[1] || frame.roles[2];
-                self.published.emplace_back(std::move(entry));
+                if (defer)
+                    self.deferred.push_back({frame.index, std::move(entry), std::move(frame.ref), std::move(frame.stage)});
+                else
+                    self.published.emplace_back(std::move(entry));
             }
         }
         if (self.sealed) {
             lock.unlock();
+            if (self.reference) self.publish_deferred();
             try {
                 if (!self.publish_index()) log::message(log::level::error, "Draw probe could not publish the operation sequence index.");
             } catch (const std::exception &) {
@@ -332,6 +299,94 @@ struct fan_operation_writer {
             self.finished = true;
         }
         self.running = false;
+    }
+
+    // Free bytes on the take's disk; the fixture's simulated headroom can only
+    // make it smaller, never larger than the real disk (S6d).
+    bool disk_available(uint64_t &available) {
+        ULARGE_INTEGER free{};
+        if (!GetDiskFreeSpaceExW(std::filesystem::path(path).parent_path().c_str(), &free, nullptr, nullptr)) return false;
+        available = free.QuadPart;
+        if (reference_test.disk_headroom)
+            available = std::min<uint64_t>(available, sequence_free_reserve + reference_test.disk_headroom -
+                                                          std::min(reference_test.disk_headroom, test_disk_written));
+        return true;
+    }
+
+    // After the last main frame of the take is on disk: write the references,
+    // every interval reference before any stage window, each only if the disk
+    // keeps its reserve and the index's room; then complete the index entries.
+    // A reference failure only ever marks that window.
+    void publish_deferred() {
+        std::vector<fan_deferred_references> work;
+        {
+            std::lock_guard lock(mutex);
+            work.swap(deferred);
+        }
+        for (const bool stage_pass : {false, true}) {
+            for (auto &d : work) {
+                auto &p = stage_pass ? d.stage : d.ref;
+                if (!p.bytes) continue;
+                try {
+                    uint64_t available = 0;
+                    if (!disk_available(available) ||
+                        available < sequence_free_reserve + fan_disk_size(p.byte_count) + fan_index_disk_reserve +
+                                    reference_disk_extra_reserve) {
+                        p.bytes.reset();
+                        p.state = fan_reference_state::skipped;
+                        p.reason = stage_pass ? "stage_disk_reserve" : "reference_disk_reserve";
+                        continue;
+                    }
+                    const auto file = path + L".frame-" + std::to_wstring(d.index) + (stage_pass ? L".fanstage" : L".fanref");
+                    if (publish_generated(file, [&](HANDLE handle) {
+                        return write_file_bytes(handle, {p.bytes.get(), p.byte_count});
+                    }) == file_publication::complete) {
+                        test_disk_written += fan_disk_size(p.byte_count);
+                        p.reason = nullptr;
+                        p.published = true;
+                    } else {
+                        p.state = fan_reference_state::write_failed;
+                        p.reason = stage_pass ? "stage_publish_failed" : "reference_publish_failed";
+                    }
+                } catch (const std::exception &) {
+                    p.state = fan_reference_state::write_failed;
+                    p.reason = stage_pass ? "stage_write_exception" : "reference_write_exception";
+                }
+                p.bytes.reset();
+            }
+        }
+        for (auto &d : work) {
+            std::string entry;
+            try {
+                std::ostringstream out;
+                out << d.entry;
+                const auto window_entry = [&](const fan_reference_payload &p, const wchar_t *extension, const char *key,
+                                              bool stage_window) {
+                    const char *state = stage_window && p.state == fan_reference_state::no_selection ?
+                        "no_stage_draw" : fan_reference_state_name(p.state);
+                    out << ",\"" << key << "Status\":" << std::quoted(state)
+                        << ",\"" << key << "Reason\":" << std::quoted(p.reason ? p.reason : "");
+                    if (p.published)
+                        out << ",\"" << key << "File\":"
+                            << std::quoted(std::filesystem::path(path + L".frame-" + std::to_wstring(d.index) + extension)
+                                               .filename().u8string())
+                            << ",\"" << key << "Bytes\":" << p.byte_count << ",\"" << key << "Tiles\":" << p.tiles
+                            << ",\"" << key << "NonFinite\":" << (p.nonfinite ? "true" : "false");
+                };
+                window_entry(d.ref, L".fanref", "reference", false);
+                if (stage) window_entry(d.stage, L".fanstage", "stage", true);
+                out << '}';
+                entry = out.str();
+            } catch (const std::exception &) {
+                entry = d.entry + "}";   // the main frame's entry stands without its reference fields
+            }
+            std::lock_guard lock(mutex);
+            reference_bytes -= d.ref.byte_count + d.stage.byte_count;
+            stage_bytes -= d.stage.byte_count;
+            ++reference_counts[static_cast<size_t>(d.ref.state)];
+            if (stage) ++stage_counts[static_cast<size_t>(d.stage.state)];
+            published.emplace_back(std::move(entry));
+        }
     }
 
     bool publish_index() const {
@@ -358,6 +413,7 @@ struct fan_operation_writer {
             << ",\"maxWriterPayloadBytes\":" << max_writer_bytes << ",\"peakWriterPayloadBytes\":" << peak_writer_bytes
             << ",\"maxWriterFrames\":" << target << ",\"peakWriterFrames\":" << peak_writer_frames
             << ",\"writerMode\":" << std::quoted(spill_present ? "burst_with_memory_pressure_spill" : "deferred_burst")
+            << (test_faults.empty() ? "" : ",\"testFaults\":") << (test_faults.empty() ? std::string() : '"' + test_faults + '"')
             << ",\"spillStartedPresent\":" << spill_present << ",\"spillReason\":" << std::quoted(spill_reason ? spill_reason : "")
             << ",\"writerPressurePresents\":" << writer_pressure_presents
             << ",\"writerLockContentionPresents\":" << writer_contention_presents
@@ -396,7 +452,6 @@ struct fan_operation_writer {
                 << ",\"referenceHeadFrames\":" << head_frames << ",\"referenceIntervalHead\":" << interval_head
                 << ",\"referenceFinalStride\":" << stride
                 << ",\"referenceThinned\":" << thinned
-                << ",\"testFaults\":" << std::quoted(test_faults)
                 << ",\"referenceDisabled\":" << std::quoted(reference_disabled ? reference_disabled : "")
                 << ",\"referenceCounts\":{";
             for (size_t i = 1; i < reference_counts.size(); ++i) {
@@ -483,8 +538,9 @@ struct fan_operation_session {
     // first come, first served. Every frame of the opening is kept; after it,
     // frames on a stride that doubles whenever the budget fills, freeing the
     // queued references that fall off the new grid. Strides are powers of two
-    // and the stage stride is never below the interval stride, so every stage
-    // window lands on a Present that also has an interval reference.
+    // and the stage stride is never below the interval stride, so every planned
+    // stage sample is also a planned interval sample (actual files may still
+    // differ: a window can be incomparable, give up or fail on its own).
     // The opening of each window may use at most half of that window's budget,
     // charged once per accepted reference; past that it ends early for the
     // window (stage_head <= interval_head <= head). Planned stage samples lie
@@ -501,9 +557,13 @@ struct fan_operation_session {
             return index % (stage_window ? stage_stride : stride) == 0;
         }
     } sampling;
-    // Per sampled frame: the RT0 resource of the selected draws (stage window
-    // containment check). Compared by identity only, never dereferenced.
+    // Per sampled frame (stage window containment, S6d): whether a selected draw
+    // was replayed, its RT0 resource (compared by identity only, never
+    // dereferenced), and the draw order of the first and last selected and
+    // rule C draws.
+    bool selection_seen = false;
     const void *selection_target = nullptr;
+    unsigned draw_ordinal = 0, selection_first = UINT_MAX, selection_last = 0, stage_first = UINT_MAX, stage_last = 0;
     operation_trigger trigger;
     fan_operation_pacing pacing;
     std::array<unsigned, 3> roles{};
@@ -516,6 +576,13 @@ fan_operation_session operation_capture;
 void reference_selected(std::unique_lock<std::mutex> &lock, ID3D11DeviceContext *context, ID3D11RenderTargetView *target) {
     auto &s = operation_capture;
     reference_selected_in_callback = true;
+    s.selection_seen = true;
+    if (target) {
+        ComPtr<ID3D11Resource> resource;
+        target->GetResource(&resource);
+        if (!s.selection_target) s.selection_target = resource.Get();
+        else if (s.selection_target != resource.Get()) s.selection_target = reinterpret_cast<const void *>(uintptr_t(1));
+    }
     if (!s.reference || s.fault || s.ref.disabled) return;
     lock.unlock();
     s.ref.selected(context, target, s.gpu.plate_views[0].Get(), s.gpu.plate_views[1].Get(), s.generic);
@@ -527,16 +594,17 @@ void reference_selected(std::unique_lock<std::mutex> &lock, ID3D11DeviceContext 
 void reference_event(api::command_list *list) {
     if (!list || !reference_armed.load(std::memory_order_relaxed)) return;
     ID3D11DeviceContext *context = nullptr;
-    // Counted like a draw callback while it touches the session's GPU objects:
-    // swapchain teardown and the take's seal wait for it (S6c, I08).
-    counted_fan_callback callback;
+    // Counted while it touches the session's GPU objects: swapchain teardown and
+    // the take's seal wait for it. Its own counter (S6d): a reference callback
+    // never makes the main take report an overlapping draw.
+    counted_reference_callback callback;
     {
         std::lock_guard lock(gate);
         auto &s = operation_capture;
         if (!s.active || !s.reference || !recording || immediate != list || s.busy ||
             !(s.ref.after_due || s.stage.after_due)) return;
         context = reinterpret_cast<ID3D11DeviceContext *>(list->get_native());
-        ++active_fan_callbacks;
+        ++active_reference_callbacks;
         callback.active = true;
     }
     if (context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -578,7 +646,8 @@ void reference_draw(api::command_list *list, bool selected) {
     ID3D11DeviceContext *context = nullptr;
     unsigned width = 0, height = 0;
     bool stage = false;
-    counted_fan_callback callback;   // see reference_event
+    counted_reference_callback callback;   // see reference_event
+    unsigned ordinal = 0;
     {
         std::lock_guard lock(gate);
         auto &s = operation_capture;
@@ -587,7 +656,12 @@ void reference_draw(api::command_list *list, bool selected) {
         stage = s.stage_enabled && !s.stage.disabled && !s.fault;
         width = s.gpu.width;
         height = s.gpu.height;
-        ++active_fan_callbacks;
+        ordinal = ++s.draw_ordinal;
+        if (selected) {
+            s.selection_first = std::min(s.selection_first, ordinal);
+            s.selection_last = ordinal;
+        }
+        ++active_reference_callbacks;
         callback.active = true;
     }
     if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
@@ -596,16 +670,14 @@ void reference_draw(api::command_list *list, bool selected) {
     if (!stage) return;
     ComPtr<ID3D11RenderTargetView> rtv;
     context->OMGetRenderTargets(1, &rtv, nullptr);
-    if (selected && rtv) {
-        ComPtr<ID3D11Resource> resource;
-        rtv->GetResource(&resource);
-        std::lock_guard lock(gate);
-        s.selection_target = resource.Get();
-    }
-    if (stage_rule_draw(context, rtv.Get(), width, height))
+    if (stage_rule_draw(context, rtv.Get(), width, height)) {
         s.stage.selected(context, rtv.Get(), s.gpu.plate_views[0].Get(), s.gpu.plate_views[1].Get(), s.generic);
-    else
+        std::lock_guard lock(gate);
+        s.stage_first = std::min(s.stage_first, ordinal);
+        s.stage_last = ordinal;
+    } else {
         s.stage.settle(context);
+    }
 }
 
 
@@ -672,7 +744,7 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
         std::ostringstream faults;
         if (reference_test.busy_mask)
             faults << "busy:" << reference_test.busy_mask << ',' << reference_test.busy_first << ','
-                   << reference_test.busy_count << ',' << reference_test.busy_attempts << ';';
+                   << reference_test.busy_count << ',' << reference_test.busy_attempts << ',' << reference_test.busy_phase << ';';
         if (reference_test.stale_memory) faults << "stale_memory;";
         if (reference_test.disk_headroom) faults << "disk_headroom_mib:" << (reference_test.disk_headroom >> 20) << ';';
         s.writer->test_faults = faults.str();
@@ -905,12 +977,15 @@ void drop_reference(fan_reference_payload &p, fan_reference_gpu &gpu, const char
 constexpr unsigned fan_reference_max_waits = 6;
 
 // Fixture only (TestReferenceBusy): report this window's readback as busy.
-inline bool reference_test_busy(fan_reference_payload &p, bool stage_window, unsigned index) {
+// `pixels`: false for the count readback (staging), true for the pixel readback (collect).
+inline bool reference_test_busy(fan_reference_payload &p, bool stage_window, unsigned index, bool pixels) {
     const auto &t = reference_test;
-    if (!(t.busy_mask & (stage_window ? 2u : 1u)) || index < t.busy_first || index - t.busy_first >= t.busy_count)
+    if (!(t.busy_mask & (stage_window ? 2u : 1u)) || !(t.busy_phase & (pixels ? 2u : 1u)) ||
+        index < t.busy_first || index - t.busy_first >= t.busy_count)
         return false;
-    if (t.busy_attempts && p.test_busy_tries >= t.busy_attempts) return false;
-    ++p.test_busy_tries;
+    auto &tries = pixels ? p.test_busy_pixel_tries : p.test_busy_tries;
+    if (t.busy_attempts && tries >= t.busy_attempts) return false;
+    ++tries;
     return true;
 }
 
@@ -918,7 +993,7 @@ inline bool reference_test_busy(fan_reference_payload &p, bool stage_window, uns
 const char *stage_reference_payload(ID3D11DeviceContext *context, fan_reference_payload &p, fan_reference_gpu &gpu,
                                     unsigned index) {
     if (p.slot >= gpu.ring.size() || p.staged) return nullptr;
-    if (reference_test_busy(p, gpu.stage_window, index)) return "busy";
+    if (reference_test_busy(p, gpu.stage_window, index, false)) return "busy";
     auto &slot = gpu.ring[p.slot];
     D3D11_MAPPED_SUBRESOURCE map{};
     const auto result = context->Map(slot.status.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
@@ -956,7 +1031,7 @@ const char *collect_reference(ID3D11DeviceContext *context, fan_reference_payloa
     D3D11_MAPPED_SUBRESOURCE map{};
     if (p.slot < gpu.ring.size()) {
         if (!p.staged) return "busy";
-        if (reference_test_busy(p, gpu.stage_window, index)) return "busy";
+        if (reference_test_busy(p, gpu.stage_window, index, true)) return "busy";
         staging = gpu.ring[p.slot].staging.Get();
         const auto result = context->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) return "busy";
@@ -989,11 +1064,10 @@ const char *collect_reference(ID3D11DeviceContext *context, fan_reference_payloa
 // not yet written references that fall off the new grid. The writer thread
 // moves a frame out of pending under the same mutex before writing it.
 template<class Grid> void thin_references(fan_operation_writer &writer, const Grid &grid) {
-    for (size_t i = writer.write_cursor; i < writer.pending.size(); ++i) {
-        auto &frame = writer.pending[i];
-        for (auto *window : {&frame.ref, &frame.stage}) {
-            const bool stage_window = window == &frame.stage;
-            if (!window->bytes || grid.on(frame.index, stage_window)) continue;
+    const auto thin = [&](unsigned index, fan_reference_payload &ref, fan_reference_payload &stage) {
+        for (auto *window : {&ref, &stage}) {
+            const bool stage_window = window == &stage;
+            if (!window->bytes || grid.on(index, stage_window)) continue;
             writer.reference_bytes -= window->byte_count;
             if (stage_window) writer.stage_bytes -= window->byte_count;
             window->bytes.reset();
@@ -1002,7 +1076,11 @@ template<class Grid> void thin_references(fan_operation_writer &writer, const Gr
             window->reason = stage_window ? "stage_sampled_out" : "reference_sampled_out";
             ++writer.thinned;
         }
-    }
+    };
+    for (size_t i = writer.write_cursor; i < writer.pending.size(); ++i)
+        thin(writer.pending[i].index, writer.pending[i].ref, writer.pending[i].stage);
+    // References whose main frame is already on disk wait in `deferred` (S6d).
+    for (auto &d : writer.deferred) thin(d.index, d.ref, d.stage);
     writer.stride = grid.stride;
     writer.stage_stride = grid.stage_stride;
 }
@@ -1104,7 +1182,7 @@ void finish_retired_operation_after_draw() {
     // There might never be another Present to retire the GPU state.
     std::unique_lock lock(gate);
     auto &s = operation_capture;
-    if (!s.active || !s.retired || s.busy || active_fan_callbacks.load()) return;
+    if (!s.active || !s.retired || s.busy || active_fan_callbacks.load() || active_reference_callbacks.load()) return;
     s.queued.clear();
     seal_operation(true);
     finish_operation(lock);
@@ -1305,7 +1383,7 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                 const auto free_spool = s.writer->max_writer_bytes - s.writer->writer_bytes;
                 const auto refill_threshold = bytes + 2ull * (32 + size_t(s.gpu.tile_capacity) * fan_operation_tile_bytes);
                 if (recording && s.writer->writer_frames && !s.writer->spill_present &&
-                    (free_spool < refill_threshold || s.remaining_memory < refill_threshold)) {
+                    (free_spool < refill_threshold || !fits_memory(refill_threshold))) {
                     // Normally hold the burst until the final captured Present.
                     // Start disk work early only to protect an actual memory bound.
                     if (fan_operation_writer::wake(s.writer)) {
@@ -1355,8 +1433,36 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                                 const auto &f = s.writer->pending[i];
                                 if ((stage_window ? f.stage.bytes : f.ref.bytes) && off(f.index)) return true;
                             }
+                            for (const auto &d : s.writer->deferred)
+                                if ((stage_window ? d.stage.bytes : d.ref.bytes) && off(d.index)) return true;
                             return false;
                         };
+                        // Bytes a coarser grid could ever free for a window: its queued references
+                        // past its opening. A frame that would not fit even with all of them gone
+                        // is dropped alone; the kept references and the grids stay (S6d).
+                        const auto freeable = [&](bool stage_window) {
+                            const unsigned opening = stage_window ? s.sampling.stage_head : s.sampling.interval_head;
+                            uint64_t bytes = 0;
+                            const auto add = [&](unsigned index, const fan_reference_payload &p) {
+                                if (p.bytes && index >= opening) bytes += p.byte_count;
+                            };
+                            for (size_t i = s.writer->write_cursor; i < s.writer->pending.size(); ++i)
+                                add(s.writer->pending[i].index, stage_window ? s.writer->pending[i].stage : s.writer->pending[i].ref);
+                            for (const auto &d : s.writer->deferred) add(d.index, stage_window ? d.stage : d.ref);
+                            return bytes;
+                        };
+                        const auto floor_of = [](uint64_t used, uint64_t free) { return used - std::min(used, free); };
+                        if (need(head.stage) &&
+                            need(head.stage) + floor_of(s.writer->stage_bytes, freeable(true)) > s.writer->stage_queue_limit)
+                            drop_reference(head.stage, s.stage, "stage_queue_limit");
+                        if (need(head.stage) &&
+                            need(head.stage) + floor_of(s.writer->reference_bytes, freeable(true) + freeable(false)) >
+                                s.writer->reference_queue_limit)
+                            drop_reference(head.stage, s.stage, "stage_queue_limit");
+                        if (need(head.ref) &&
+                            need(head.ref) + floor_of(s.writer->reference_bytes, freeable(true) + freeable(false)) >
+                                s.writer->reference_queue_limit)
+                            drop_reference(head.ref, s.ref, "reference_queue_limit");
                         for (unsigned round = 0; round < 32; ++round) {
                             const auto stage_need = need(head.stage), interval_need = need(head.ref);
                             const bool stage_over = stage_need &&
@@ -1511,15 +1617,27 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     lock.lock();
                 }
             }
-            if (s.reference) dispatch_reference(lock, context, s.ref, frame.ref, s.sampling.on(frame.index, false));
-            if (s.stage_enabled) {
+            // A reference callback still running here (another thread) would race the
+            // windows' GPU objects: this frame's windows are skipped, the main take goes on.
+            const bool reference_overlap = active_reference_callbacks.load() != 0;
+            if (reference_overlap) {
+                if (s.reference) { frame.ref.state = fan_reference_state::skipped; frame.ref.reason = "reference_callback_overlap"; }
+                if (s.stage_enabled) { frame.stage.state = fan_reference_state::skipped; frame.stage.reason = "stage_callback_overlap"; }
+            }
+            if (s.reference && !reference_overlap)
+                dispatch_reference(lock, context, s.ref, frame.ref, s.sampling.on(frame.index, false));
+            if (s.stage_enabled && !reference_overlap) {
                 // A stage window must hold the selected draws' target (S6c, I07);
                 // without a selected draw the plates are stale, so only real
                 // changes keep a tile (M01).
-                const bool selection = s.ref.started;
-                const char *conflict = selection && s.stage.started && s.selection_target &&
-                    s.selection_target != static_cast<const void *>(s.stage.target.Get()) ?
-                    "stage_does_not_contain_selection" : nullptr;
+                // Containment needs the same target AND every selected draw between the
+                // window's first and last rule C draw: a selected draw that is not
+                // blended can come before the window opens (S6d).
+                const bool selection = s.selection_seen;
+                const bool contained = !selection || !s.stage.started ||
+                    (s.selection_target == static_cast<const void *>(s.stage.target.Get()) &&
+                     s.stage_first <= s.selection_first && s.selection_last <= s.stage_last);
+                const char *conflict = contained ? nullptr : "stage_does_not_contain_selection";
                 dispatch_reference(lock, context, s.stage, frame.stage, s.sampling.on(frame.index, true), selection, conflict);
             }
             if (!s.fault) {
@@ -1551,6 +1669,9 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     s.ref.reset_interval();
     s.stage.reset_interval();
     s.selection_target = nullptr;
+    s.selection_seen = false;
+    s.selection_first = s.stage_first = UINT_MAX;
+    s.selection_last = s.stage_last = 0;
     // Identity bindings and diagnostics are per interval only.
     if (s.generic) {
         generic_identity_cache = std::make_shared<draw_identity::frame_cache>();

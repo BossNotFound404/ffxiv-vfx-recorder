@@ -159,6 +159,11 @@ def _summary(masks, error, active):
     }
 
 
+import struct as _struct
+import zlib as _zlib
+# Every way reading a file can fail: missing, truncated, corrupt compression, wrong identity.
+READ_ERRORS = (OSError, ValueError, KeyError, _struct.error, _zlib.error)
+
 ABSENT_ZH = {"sampled_out": "主动抽样跳过", "budget": "预算不足", "no_selection": "无选中绘制",
              "no_stage_draw": "窗口内无规则 C 绘制", "incomparable": "不可比", "multiple_targets": "多目标不可比",
              "write_failed": "写入失败", "read_failed": "回读失败", "readback_busy": "回读未及时完成（让路主帧）",
@@ -210,7 +215,8 @@ def _absence(frame, kind):
 def ref_label(row, kind):
     if kind == "interval":
         return "选中区间"
-    return "规则 C 观察窗口" if row.get("stageSource") == "rule_c" else "特效阶段"
+    source = row.get("stageSource")
+    return {"rule_c": "规则 C 观察窗口", "unknown": "未知类型的阶段窗口"}.get(source, "特效阶段")
 
 
 def compare_frame(frame: FrameInput, tol=Tolerance()):
@@ -221,13 +227,13 @@ def compare_frame(frame: FrameInput, tol=Tolerance()):
         return row
     try:
         frame.gain, frame.emission   # the main layers; their failure is the frame's, not a window's
-    except (OSError, ValueError, KeyError) as error:
+    except READ_ERRORS as error:
         row.update(status="incomparable", reason=f"主数据无法读取：{error}", verdict="不可比")
         return row
     for kind in ("interval", "stage"):
         try:
             pair = getattr(frame, kind)
-        except (OSError, ValueError, KeyError) as error:
+        except READ_ERRORS as error:
             # A missing or damaged file only removes this window (S6c, I06).
             row["absent"][kind] = {"category": "unreadable", "label": ABSENT_ZH["unreadable"], "reason": str(error)}
             continue
@@ -253,10 +259,10 @@ def compare_frame(frame: FrameInput, tol=Tolerance()):
         row["status"] = "compared"
     else:
         categories = [a["category"] for a in row["absent"].values()]
-        if any(c in ("incomparable", "multiple_targets") for c in categories):
+        if any(c in ("incomparable", "multiple_targets", "not_contained") for c in categories):
             row["status"] = "incomparable"
             row["reason"] = next(a["reason"] or a["label"] for a in row["absent"].values()
-                                 if a["category"] in ("incomparable", "multiple_targets"))
+                                 if a["category"] in ("incomparable", "multiple_targets", "not_contained"))
         elif any(c in MISSING_KINDS for c in categories):
             row["status"] = "reference_missing"
             row["reason"] = next(a["reason"] or a["label"] for a in row["absent"].values()
@@ -337,7 +343,10 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
                 p = position + offset
                 if 0 <= p < len(order):
                     other = by_index[order[p]]
-                    masks, _, _, _ = classify(before, after, other.gain, other.emission, tol)
+                    try:
+                        masks, _, _, _ = classify(before, after, other.gain, other.emission, tol)
+                    except READ_ERRORS:
+                        continue   # an unreadable neighbour is no evidence either way
                     count = int(sum(m.sum() for m in masks.values()))
                     if count * 2 < result["badPixels"] and (best is None or count < best[1]):
                         best = (offset, count)
@@ -559,30 +568,34 @@ class IndexFrame:
         self.stage_nonfinite = bool(row.get("stageNonFinite", False))
         self.affine_mismatch = bool(row.get("affineMismatch", False))
         self.exported = None
-        self._captured = status == "captured" and "referenceFile" in row
-        self._stage = self.stage_status == "captured" and "stageFile" in row
+        self._captured = status == "captured"
+        self._stage = self.stage_status == "captured"
 
     @property
     def gain(self):
-        return _lazy(("layers", str(self.folder / self.row["file"])), self._layers)[0]
+        return _lazy(("layers", str(self.folder / self.row["file"]), self.index, self.present), self._layers)[0]
 
     @property
     def emission(self):
-        return _lazy(("layers", str(self.folder / self.row["file"])), self._layers)[1]
+        return _lazy(("layers", str(self.folder / self.row["file"]), self.index, self.present), self._layers)[1]
 
     @property
     def interval(self):
         if not self._captured:
             return None
-        # Keyed by file, never by frame number: two takes in one folder share
-        # frame numbers (S6c, I05).
-        return _lazy(("reference", str(self.folder / self.row["referenceFile"])), self._reference)
+        # Keyed by file and the identity the file must carry (S6c I05, S6d): a cached
+        # payload is never handed to another frame.
+        if "referenceFile" not in self.row:
+            raise KeyError("索引声明区间参考已采集，但缺少文件名")
+        return _lazy(("reference", str(self.folder / self.row["referenceFile"]), self.index, self.present), self._reference)
 
     @property
     def stage(self):
         if not self._stage:
             return None
-        return _lazy(("stage", str(self.folder / self.row["stageFile"])), self._stage_window)
+        if "stageFile" not in self.row:
+            raise KeyError("索引声明阶段参考已采集，但缺少文件名")
+        return _lazy(("stage", str(self.folder / self.row["stageFile"]), self.index, self.present), self._stage_window)
 
     def _stage_window(self):
         import raw_pack
@@ -615,12 +628,15 @@ def _lazy(key, load, keep=8):
 
 
 REF_MAGIC, STAGE_MAGIC, REF_EDGE = b"FANREF01", b"FANSTG01", 16
+RULE_C_MODE = "rule_c_blended_full_target_rgba16f"
 REF_TILE = 4 + REF_EDGE * REF_EDGE * 12
 
 
 def decode_fanref(data, width, height, row=None, magic=REF_MAGIC):
     """FANREF01 / FANSTG01 tiles -> (before, after); untouched tiles are 0 in both (no change there)."""
     import struct
+    if len(data) < 32:
+        raise ValueError(f"truncated {magic.decode()} payload ({len(data)} bytes)")
     if data[:8] != magic:
         raise ValueError(f"not a {magic.decode()} payload")
     w, h, edge, tiles, index, present = struct.unpack_from("<6I", data, 8)
@@ -650,7 +666,8 @@ def load_index(path, with_record=False):
     if record.get("referenceMode") != "selected_interval":
         raise ValueError("this recording was made without the same-frame reference")
     w, h = record["fullTargetWidth"], record["fullTargetHeight"]
-    source = "rule_c" if record.get("stageMode") else "none"
+    mode = record.get("stageMode")
+    source = "rule_c" if mode == RULE_C_MODE else ("none" if not mode else "unknown")
     frames = [IndexFrame(path.parent, row, w, h, source) for row in record["frames"]]
     return (frames, record) if with_record else frames
 
@@ -669,17 +686,26 @@ def empty_mask(frames, record, size, tol=Tolerance()):
     selected = [f.index for f in frames if f.row.get("referenceStatus") not in ("no_selection",)]
     if selected:
         return None, f"指定空场样本中有 {len(selected)} 帧出现了选中的绘制，不能作为空场样本"
-    mask, used = np.zeros(size[::-1], bool), 0
+    mask, used, rejected = np.zeros(size[::-1], bool), 0, 0
     for f in frames:
-        if f.stage is None:
+        # Same reading and validity rules as the compared take (S6d).
+        try:
+            pair = f.stage
+        except READ_ERRORS:
+            rejected += 1
             continue
-        before, after = f.stage
+        if pair is None:
+            continue
+        before, after = pair
+        if getattr(f, "stage_nonfinite", False) or not (np.isfinite(before).all() and np.isfinite(after).all()):
+            rejected += 1
+            continue
         mask |= np.abs(after - before).max(axis=-1) > _limit(after, before, tol)
         used += 1
     if not used:
-        return None, "指定空场样本没有可用的阶段窗口帧"
+        return None, "指定空场样本没有可用的阶段窗口帧" + (f"（{rejected} 帧无法读取或含非有限值）" if rejected else "")
     return {"mask": mask, "tolerant": dilate(mask, 1), "frames": used, "pixels": int(mask.sum()),
-            "checked": "尺寸、参考类型、有效帧、无选中绘制", "designated": True}, ""
+            "checked": "尺寸、参考类型、有效帧、无选中绘制", "designated": True, "rejectedFrames": rejected}, ""
 
 
 def load_npz(path):

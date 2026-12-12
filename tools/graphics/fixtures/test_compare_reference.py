@@ -349,6 +349,51 @@ class InvalidReferenceTests(unittest.TestCase):
         self.assertEqual(rows[1]["status"], "compared")
         self.assertEqual(rows[2]["status"], "compared")
 
+    def test_truncated_and_corrupt_files_only_remove_their_window(self):
+        import tempfile, zlib
+        folder = Path(tempfile.mkdtemp())
+        pair = rs.clean()[0].interval
+        good = encode_fanref(*pair, index=0, present=10)
+        (folder / "short.fanref").write_bytes(good[:20])          # right magic, truncated header
+        row = {"index": 0, "present": 10, "referenceStatus": "captured", "referenceFile": "short.fanref", "file": "x"}
+        with self.assertRaises(cr.READ_ERRORS):
+            cr.IndexFrame(folder, row, rs.W, rs.H).interval
+        row = {"index": 0, "present": 10, "referenceStatus": "captured", "file": "x"}   # captured, no file name
+        with self.assertRaises(cr.READ_ERRORS):
+            cr.IndexFrame(folder, row, rs.W, rs.H).interval
+        self.assertTrue(issubclass(zlib.error, cr.READ_ERRORS))
+
+    def test_empty_sample_skips_unreadable_and_nonfinite_frames(self):
+        class Bad:
+            def __init__(self, index, stage, nonfinite=False):
+                self.index, self.row, self._stage, self.stage_nonfinite = index, {"referenceStatus": "no_selection"}, stage, nonfinite
+            @property
+            def stage(self):
+                if isinstance(self._stage, Exception):
+                    raise self._stage
+                return self._stage
+        before, after = rs.clean()[0].stage
+        nan = after.copy()
+        nan[0, 0, 0] = np.nan
+        frames = [Bad(0, OSError("gone")), Bad(1, (before, nan)), Bad(2, (before, after))]
+        record = {"fullTargetWidth": rs.W, "fullTargetHeight": rs.H, "stageMode": cr.RULE_C_MODE}
+        sample, why = cr.empty_mask(frames, record, (rs.W, rs.H))
+        self.assertIsNotNone(sample, why)
+        self.assertEqual((sample["frames"], sample["rejectedFrames"]), (1, 2))
+        sample, why = cr.empty_mask(frames[:2], record, (rs.W, rs.H))
+        self.assertIsNone(sample)
+        self.assertIn("2 帧无法读取或含非有限值", why)
+
+    def test_not_contained_stage_alone_is_incomparable(self):
+        frames = rule_c(rs.clean())[:1]
+        frames[0].interval, frames[0].interval_status = None, "no_selection"
+        frames[0].stage, frames[0].stage_status = None, "incomparable"
+        frames[0].stage_reason = "stage_does_not_contain_selection"
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(rows[0]["status"], "incomparable")
+        self.assertEqual(summary["incomparable"][0]["index"] if summary["incomparable"] and isinstance(summary["incomparable"][0], dict)
+                         else rows[0]["index"], 0)
+
     def test_new_native_reasons(self):
         for status, reason, label in [("skipped", "stage_readback_busy", "回读未及时完成（让路主帧）"),
                                       ("skipped", "stage_yields_to_interval", "预算不足"),

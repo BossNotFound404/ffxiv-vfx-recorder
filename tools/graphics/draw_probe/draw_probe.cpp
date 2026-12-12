@@ -397,12 +397,18 @@ struct reference_test_faults {
     // mask (1 interval, 2 stage) of frames [first, first+count) reports busy for
     // `attempts` tries (0: forever).
     unsigned busy_mask = 0, busy_first = 0, busy_count = 0, busy_attempts = 0;
+    // Optional fifth number: 1 the count readback, 2 the pixel readback, 3 both (default).
+    unsigned busy_phase = 3;
     // TestStaleMemory=1: the periodic memory poll reports a stale 32 MiB.
     bool stale_memory = false;
     // TestDiskHeadroomMiB=n: the writer sees the disk as reserve + n MiB minus
     // the bytes this take has written.
     uint64_t disk_headroom = 0;
     bool any() const { return busy_mask || stale_memory || disk_headroom; }
+    // The keys work only in a process started with GREEN_SCREEN_TEST_FAULTS=1
+    // (the offline fixture sets it; the game never does). Otherwise they are
+    // ignored and the ready marker says so (S6d).
+    bool allowed = false, ignored = false;
 } reference_test;
 // Lab only (ReferenceDiskReserveGiB): extra free space a reference write must
 // leave, to exercise the disk-yield path without filling a real disk.
@@ -634,6 +640,11 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
                                         uint64_t &stage_queue, unsigned &reference_head) {
     std::wistringstream input(decode_profile(profile));
     std::wstring line, directory;
+    {
+        wchar_t flag[4]{};
+        reference_test = {};
+        reference_test.allowed = GetEnvironmentVariableW(L"GREEN_SCREEN_TEST_FAULTS", flag, 4) == 1 && flag[0] == L'1';
+    }
     bool in_capture = false;
     bool has_whole_tower_setting = false, has_packet_setting = false;
     bool has_shader_cache_setting = false, has_fan_setting = false;
@@ -698,7 +709,7 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
         if (_wcsicmp(key.c_str(), L"TestReferenceBusy") == 0 || _wcsicmp(key.c_str(), L"TestStaleMemory") == 0 ||
             _wcsicmp(key.c_str(), L"TestDiskHeadroomMiB") == 0) {
             const auto value = trim_profile(text.substr(equals + 1));
-            std::array<unsigned, 4> numbers{};
+            std::array<unsigned, 5> numbers{};
             size_t count = 0;
             unsigned number = 0;
             bool digits = false;
@@ -715,12 +726,20 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
                     return {};
                 }
             }
+            if (!reference_test.allowed) {
+                reference_test.ignored = true;
+                continue;
+            }
             if (_wcsicmp(key.c_str(), L"TestReferenceBusy") == 0) {
-                if (count != 4 || !numbers[0] || numbers[0] > 3) return {};
+                if ((count != 4 && count != 5) || !numbers[0] || numbers[0] > 3) return {};
                 reference_test.busy_mask = numbers[0];
                 reference_test.busy_first = numbers[1];
                 reference_test.busy_count = numbers[2];
                 reference_test.busy_attempts = numbers[3];
+                if (count == 5) {
+                    if (!numbers[4] || numbers[4] > 3) return {};
+                    reference_test.busy_phase = numbers[4];
+                }
             } else if (_wcsicmp(key.c_str(), L"TestStaleMemory") == 0) {
                 if (count != 1 || numbers[0] > 1) return {};
                 reference_test.stale_memory = numbers[0] == 1;
@@ -1553,6 +1572,17 @@ struct counted_fan_callback {
             finish_retired_operation_after_draw();
     }
 };
+// Reference callbacks (same-frame reference windows) have their own count: the
+// take's teardown waits for them, but they never count as a main draw that
+// straddles a Present (S6d).
+std::atomic<unsigned> active_reference_callbacks{0};
+struct counted_reference_callback {
+    bool active = false;
+    ~counted_reference_callback() {
+        if (active && --active_reference_callbacks == 0 && retire_operation_after_draw.load())
+            finish_retired_operation_after_draw();
+    }
+};
 
 // Generic affine session: identify every draw of the recorded interval and
 // replay those whose generic key the plugin selected. Rows are not retained.
@@ -2164,8 +2194,12 @@ bool announce_ready() {
     if (fan_enabled || whole_tower)
         notice << ",\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\",\"stage_rule_c_experimental\"]"
                << ",\"referenceSampling\":[\"head_then_doubling\",\"continuous\"]"
-               << ",\"referenceQueueBytes\":" << reference_queue_bytes << ",\"stageQueueBytes\":" << stage_queue_bytes
-               << ",\"referenceHeadFrames\":" << reference_head_frames;
+               << ",\"referenceQueueBytes\":" << reference_queue_bytes
+               << ",\"stageQueueBytes\":" << std::min(stage_queue_bytes, reference_queue_bytes / 4)
+               << ",\"referenceHeadFrames\":" << reference_head_frames
+               << ",\"testFaultsAllowed\":" << (reference_test.allowed ? "true" : "false")
+               << ",\"testFaultsActive\":" << (reference_test.any() ? "true" : "false")
+               << ",\"testFaultsIgnored\":" << (reference_test.ignored ? "true" : "false");
     if (pixel_capture_enabled) notice << ",\"drawMultiKeySupported\":true,\"drawMultiKeyMaxKeys\":" << max_multi_keys
         << ",\"drawMultiKeyMaxPairs\":" << max_multi_pairs;
     if (draw_packet_enabled) notice << ",\"requestedPacketLayer\":" << std::quoted(packet_layer());
@@ -3237,7 +3271,7 @@ void destroy_swapchain(api::swapchain *swapchain, bool) {
             const auto fault_present = s.paced ? presents + (presents < UINT_MAX) : s.writer->arm_present + s.observed + 1;
             stop_operation("operation_swapchain_destroyed", fault_present);
         }
-        if (!s.busy && !active_fan_callbacks.load()) {
+        if (!s.busy && !active_fan_callbacks.load() && !active_reference_callbacks.load()) {
             s.queued.clear();
             seal_operation(true);
             finish_operation(lock);

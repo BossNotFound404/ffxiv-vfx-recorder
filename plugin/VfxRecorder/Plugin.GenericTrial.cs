@@ -201,7 +201,7 @@ public sealed partial class Plugin
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
         bool reference = shortcutSettings.ReferenceCapture;
-        if (ImGui.Checkbox("手动录制时同时保存核对用参考画面（文件会变大；不影响导出，只用于核对有没有录全）", ref reference))
+        if (ImGui.Checkbox("手动录制时同时保存核对用参考画面（文件会变大；不影响导出，用于核对已观察范围内图层重组与游戏画面的差异）", ref reference))
         {
             shortcutSettings.ReferenceCapture = reference;
             FanSequenceBridge.ReferenceRequested = reference;

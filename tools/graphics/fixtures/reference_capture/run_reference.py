@@ -36,7 +36,7 @@ selected). Checks, against truth planes the fixture rendered itself:
             busy      readbacks of frames 10..29 never finish: those windows
                       give up (*_readback_busy), later frames are captured
                       again (no slot leak)
-            retry     every readback busy 3 tries, the sampling budget of the
+            retry     every readback busy once per phase, the sampling budget of the
                       sampling launch: the openings are not shortened by the
                       retries (charged once, when accepted)
             memory    the periodic memory poll reports 0 bytes: the main take
@@ -137,7 +137,7 @@ class Session:
 
 
 @contextmanager
-def launch(folder, executable, reshade, addon, extra_ini=""):
+def launch(folder, executable, reshade, addon, extra_ini="", test_faults=False):
     folder.mkdir()
     for name in ("shaders", "cache", "temp"):
         (folder / name).mkdir()
@@ -152,6 +152,10 @@ def launch(folder, executable, reshade, addon, extra_ini=""):
     env = os.environ.copy()
     env.pop("GREEN_SCREEN_DRAW_REPORT", None)
     env["TMP"] = env["TEMP"] = str(folder / "temp")
+    # Fault injection keys work only in a process started with this flag (S6d).
+    env.pop("GREEN_SCREEN_TEST_FAULTS", None)
+    if test_faults:
+        env["GREEN_SCREEN_TEST_FAULTS"] = "1"
     with (folder / "stdout.txt").open("w") as out, (folder / "stderr.txt").open("w") as err:
         proc = subprocess.Popen([str(folder / "ffxiv_dx11.exe")], cwd=folder, env=env, stdout=out, stderr=err,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
@@ -226,11 +230,13 @@ def decode_reference(path, magic=b"FANREF01"):
     return before, after, written, {"tiles": tiles, "index": index, "present": present}
 
 
-def identity_keys(session):
+def identity_keys(session, with_ground=False):
     _, identity, _ = session.request(0, ":draw-identity", seconds=20)
     rows = {row["drawOrdinal"]: row for row in identity["events"] if "drawOrdinal" in row}
     crack, spark, smoke = rows[2]["genericDrawKey"], rows[3]["genericDrawKey"], rows[4]["genericDrawKey"]
     check(len({crack, spark, smoke}) == 3, "Generic keys collide")
+    if with_ground:   # draw 1: the opaque ground, not blended, so never a rule C draw
+        return rows[1]["genericDrawKey"], crack, smoke
     return crack, smoke
 
 
@@ -421,7 +427,7 @@ def complete_take(session, index, n):
 def fault_checks(output, exe, args, sampled):
     out = {}
     n = 48
-    with launch(output / "faults-busy", exe, args.reshade, args.addon, "TestReferenceBusy=3,10,20,0\n") as session:
+    with launch(output / "faults-busy", exe, args.reshade, args.addon, "TestReferenceBusy=3,10,20,0\n", test_faults=True) as session:
         crack, smoke = identity_keys(session)
         _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref-stage", seconds=120)
         rows = complete_take(session, index, n)
@@ -434,23 +440,48 @@ def fault_checks(output, exe, args, sampled):
         later = [r["index"] for r in rows if r["index"] >= 30 and "referenceFile" in r and "stageFile" in r]
         check(len(later) >= 10, f"references did not come back after the stuck readbacks: {later}")
         out["busy"] = {"frames": len(rows), "stuckFrames": len(stuck), "reasons": reasons, "capturedAfter": len(later),
-                       "missedSlots": index.get("missedSlots")}
+                       "missedSlots": index["sampleGrid"]["missedSlots"]}
+
+    # Only the stage window's pixel readback stuck (the interval reads back normally).
+    with launch(output / "faults-busy-pixel", exe, args.reshade, args.addon, "TestReferenceBusy=2,10,20,0,2\n",
+                test_faults=True) as session:
+        crack, smoke = identity_keys(session)
+        _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref-stage", seconds=120)
+        rows = complete_take(session, index, n)
+        stuck = [r for r in rows if 10 <= r["index"] < 30]
+        check(all(r["stageReason"] in ("stage_readback_busy", "stage_ring_full") for r in stuck),
+              sorted({r["stageReason"] for r in stuck}))
+        kept = sum("referenceFile" in r for r in stuck)
+        check(kept >= len(stuck) // 2, f"interval references lost while only the stage pixels were stuck: {kept}")
+        later = [r["index"] for r in rows if r["index"] >= 34 and "stageFile" in r]
+        check(len(later) >= 10, later)
+        out["busyStagePixels"] = {"frames": len(rows), "intervalKeptWhileStuck": kept, "stageAfter": len(later)}
 
     with launch(output / "faults-retry", exe, args.reshade, args.addon,
-                "ReferenceQueueMiB=8\nStageQueueMiB=3\nReferenceHeadFrames=6\nTestReferenceBusy=3,0,120,3\n") as session:
+                "ReferenceQueueMiB=8\nStageQueueMiB=3\nReferenceHeadFrames=6\nTestReferenceBusy=3,0,120,1\n",
+                test_faults=True) as session:
         crack, smoke = identity_keys(session)
         _, index, _ = session.request(0, f":generic-manual60:120:{crack},{smoke}:ref-stage", seconds=120)
         rows = complete_take(session, index, 120)
         heads = (index["referenceIntervalHead"], index["stageHead"])
+        prefix = lambda key: next((k for k in range(len(rows)) if key not in rows[k]), len(rows))
         gave_up = sum(r.get("referenceReason") == "reference_readback_busy" or
                       r.get("stageReason") == "stage_readback_busy" for r in rows)
         # Retries never shorten an opening: it is charged once, when a reference is accepted.
         check(heads[0] >= sampled["intervalHead"] and heads[1] >= sampled["stageHead"],
               (heads, sampled["intervalHead"], sampled["stageHead"]))
+        # The boundary is what the budget protects; the actual prefix also depends on
+        # readbacks that gave up (reported, not asserted).
+        # One busy try per readback phase, then success: the interval opening is kept whole.
+        check(prefix("referenceFile") >= sampled["intervalHead"],
+              (prefix("referenceFile"), sampled["intervalHead"]))
         out["retry"] = {"intervalHead": heads[0], "stageHead": heads[1],
-                        "baseline": [sampled["intervalHead"], sampled["stageHead"]], "gaveUp": gave_up}
+                        "baseline": [sampled["intervalHead"], sampled["stageHead"]], "gaveUp": gave_up,
+                        "intervalPrefix": prefix("referenceFile"), "stagePrefix": prefix("stageFile"),
+                        "intervalOpening": [r["index"] for r in rows if "referenceFile" in r and r["index"] < heads[0]],
+                        "stageOpening": [r["index"] for r in rows if "stageFile" in r and r["index"] < heads[1]]}
 
-    with launch(output / "faults-memory", exe, args.reshade, args.addon, "TestStaleMemory=1\n") as session:
+    with launch(output / "faults-memory", exe, args.reshade, args.addon, "TestStaleMemory=1\n", test_faults=True) as session:
         crack, smoke = identity_keys(session)
         _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref-stage", seconds=120)
         rows = complete_take(session, index, n)
@@ -462,11 +493,14 @@ def fault_checks(output, exe, args, sampled):
         crack, smoke = identity_keys(session)
         _, index, _ = session.request(0, f":generic-manual60:24:{crack},{smoke}:ref-stage", seconds=120)
         rows = complete_take(session, index, 24)
-        main = sum(r["bytes"] for r in rows)
-        interval = sum(r.get("referenceBytes", 0) for r in rows)
+        cluster = lambda b: -(-b // 4096) * 4096
+        main = sum(cluster(r["bytes"]) for r in rows)
+        interval = sum(cluster(r.get("referenceBytes", 0)) for r in rows if "referenceFile" in r)
     mib = lambda b: -(-b // (1 << 20))
-    for name, headroom in (("disk", mib(main) + 1), ("disk2", mib(main + interval) + 1)):
-        with launch(output / f"faults-{name}", exe, args.reshade, args.addon, f"TestDiskHeadroomMiB={headroom}\n") as session:
+    index_room = 4 << 20   # the writer keeps 4 MiB for the take's index
+    for name, headroom in (("disk", mib(main + index_room) + 1), ("disk2", mib(main + index_room + interval) + 1)):
+        with launch(output / f"faults-{name}", exe, args.reshade, args.addon, f"TestDiskHeadroomMiB={headroom}\n",
+                    test_faults=True) as session:
             crack, smoke = identity_keys(session)
             _, index, _ = session.request(0, f":generic-manual60:24:{crack},{smoke}:ref-stage", seconds=120)
             rows = complete_take(session, index, 24)
@@ -477,7 +511,28 @@ def fault_checks(output, exe, args, sampled):
                          "stageDisk": disk("stageReason", "stage_disk_reserve")}
             check(out[name]["stageDisk"] > 0, out[name])
             if name == "disk2":
-                check(kept[0] > kept[1] and out[name]["stageDisk"] > out[name]["intervalDisk"], out[name])
+                # References go to disk after every main frame, all intervals before any stage
+                # window (S6d): with room for main + interval references, every interval is kept.
+                check(kept[0] == 24 and out[name]["intervalDisk"] == 0, out[name])
+    # A lab profile with a fault key, in a process without the flag: ignored, no mark, normal take.
+    with launch(output / "faults-ignored", exe, args.reshade, args.addon, "TestDiskHeadroomMiB=1\n") as session:
+        crack, smoke = identity_keys(session)
+        path, index, marker = session.request(0, f":generic-manual60:24:{crack},{smoke}", seconds=120)
+        complete_take(session, index, 24)
+        check(marker.get("testFaultsIgnored") is True and marker.get("testFaultsActive") is False, marker)
+        check("testFaults" not in index, index.get("testFaults"))
+        out["ignored"] = {"frames": len(index["frames"]), "readyIgnored": marker.get("testFaultsIgnored")}
+
+    # Rule C containment (S6d): the opaque ground (draw 1, not blended) selected with
+    # crack and smoke; the stage window starts at draw 2, so it does not hold the selection.
+    with launch(output / "faults-containment", exe, args.reshade, args.addon) as session:
+        ground, crack, smoke = identity_keys(session, with_ground=True)
+        _, index, _ = session.request(0, f":generic-manual60:24:{ground},{crack},{smoke}:ref-stage", seconds=120)
+        rows = complete_take(session, index, 24)
+        reasons = sorted({(r.get("stageStatus"), r.get("stageReason")) for r in rows})
+        check(reasons == [("incomparable", "stage_does_not_contain_selection")], reasons)
+        out["containment"] = {"frames": len(rows), "stage": reasons,
+                              "interval": sorted({r.get("referenceStatus") for r in rows})}
     return out
 
 

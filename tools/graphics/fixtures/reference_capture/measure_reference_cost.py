@@ -42,21 +42,25 @@ def timeline(frames, freq, key, name):
             name + "Last": {"index": seen[-1]["index"], "ms": ms(seen[-1])},
             name + "LastToEndMs": round(ms(frames[-1]) - ms(seen[-1]), 1),
             name + "LongestUnobservedMs": round(max(spans), 1),
-            # By time third of the take, not by frame number.
-            name + "ObservedInThirds": [sum(1 for f in seen if min(2, int(ms(f) * 3 // max(ms(frames[-1]), 1))) == k)
+            # By time third of the take (integer QPC), not by frame number.
+            name + "ObservedInThirds": [sum(1 for f in seen
+                                            if min(2, (f["qpc"] - t0) * 3 // max(frames[-1]["qpc"] - t0, 1)) == k)
                                         for k in range(3)]}
 
 
 def missed_by_time(frames, freq, last_ms=None):
-    """Missed 60 Hz slots (scheduleSlot gaps), by time: thirds of the take, or its last `last_ms`."""
-    t0, t1 = frames[0]["qpc"], frames[-1]["qpc"]
+    """Missed 60 Hz slots by their planned time (S6d): each missing slot between two samples is
+    placed on the grid (slot - first slot) / 60 s after the first sample, not at the next sample;
+    by thirds of the take, or within its last `last_ms`. Integer QPC throughout."""
+    t0, t1, s0 = frames[0]["qpc"], frames[-1]["qpc"], frames[0]["scheduleSlot"]
     span = max(t1 - t0, 1)
+    planned = lambda slot: t0 + (slot - s0) * freq // 60
+    missing = [slot for a, b in zip(frames, frames[1:]) for slot in range(a["scheduleSlot"] + 1, b["scheduleSlot"])]
     if last_ms is not None:
-        return sum(b["scheduleSlot"] - a["scheduleSlot"] - 1 for a, b in zip(frames, frames[1:])
-                   if (t1 - b["qpc"]) * 1000 / freq <= last_ms)
+        return sum(1 for slot in missing if (t1 - planned(slot)) * 1000 <= last_ms * freq)
     out = [0, 0, 0]
-    for a, b in zip(frames, frames[1:]):
-        out[min(2, (b["qpc"] - t0) * 3 // span)] += b["scheduleSlot"] - a["scheduleSlot"] - 1
+    for slot in missing:
+        out[min(2, max(0, (planned(slot) - t0) * 3 // span))] += 1
     return out
 
 
@@ -71,6 +75,9 @@ def take_stats(folder, index, seconds):
     stage_bytes = sum((folder / f["stageFile"]).stat().st_size for f in frames if "stageFile" in f)
     out = {"status": index["status"], "frames": len(frames), "recordSeconds": round(seconds, 2),
            "missedSlots": index["sampleGrid"]["missedSlots"],
+           # Start-up (arm to the first sample) reported apart from the steady take.
+           "armToFirstCaptureMs": round(index.get("armToFirstCaptureQpcTicks", 0) * 1000 / freq, 1),
+           "firstSampleSlot": frames[0]["scheduleSlot"],
            "maxSampleGapMs": round(max(gaps), 2), "medianSampleGapMs": round(statistics.median(gaps), 2),
            # Typical rate (median gap) and mean rate over the whole take (S6c, M04).
            "sampleRateTypicalHz": round(1000 / statistics.median(gaps), 1),
