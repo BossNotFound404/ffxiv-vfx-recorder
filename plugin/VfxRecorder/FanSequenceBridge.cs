@@ -20,7 +20,9 @@ internal sealed record FanSequenceRequest(FanProbeSession Session, int Shot, str
     internal bool Reference { get; init; }
     // Diagnostic: also the experimental rule C stage window (":ref-stage").
     internal bool Stage { get; init; }
-    internal string ReferenceSuffix => !Reference ? "" : Stage ? ":ref-stage" : ":ref";
+    // Diagnostic: every frame until the budget runs out (short takes), instead of sampling.
+    internal bool Continuous { get; init; }
+    internal string ReferenceSuffix => !Reference ? "" : (Stage ? ":ref-stage" : ":ref") + (Continuous ? "-burst" : "");
 }
 
 internal enum SequenceSignal { WaitingForEffect, Capturing }
@@ -163,7 +165,8 @@ internal static class FanSequenceBridge
             witness.ValueKind == JsonValueKind.False)
             throw new InvalidOperationException("当前配置无法整理旧格式蓝扇。请补齐配套的全画幅整理工具，或在扩展设置中启用 DrawPacket 后重启游戏。");
         return request with { Paced60 = paced, AutoStart = autoStart, ManualStop = manualStop, RequestedFrames = count,
-            Reference = WantsReference(notice, manualStop), Stage = WantsStage(notice, manualStop) };
+            Reference = WantsReference(notice, manualStop), Stage = WantsStage(notice, manualStop),
+            Continuous = WantsContinuous(notice, manualStop) };
     }
 
     // 0.8.0-dev: set by the panel from the saved setting; read when a manual take is requested.
@@ -180,6 +183,13 @@ internal static class FanSequenceBridge
         WantsReference(notice, manualStop) && StageRequested &&
         notice.TryGetProperty("referenceModes", out var modes) && modes.ValueKind == JsonValueKind.Array &&
         modes.EnumerateArray().Any(m => m.ValueKind == JsonValueKind.String && m.GetString() == StageMode);
+
+    internal static volatile bool ContinuousRequested;
+
+    internal static bool WantsContinuous(JsonElement notice, bool manualStop) =>
+        WantsReference(notice, manualStop) && ContinuousRequested &&
+        notice.TryGetProperty("referenceSampling", out var modes) && modes.ValueKind == JsonValueKind.Array &&
+        modes.EnumerateArray().Any(m => m.ValueKind == JsonValueKind.String && m.GetString() == "continuous");
 
     internal static bool SupportsAutoStart(JsonElement notice, string capability) =>
         ReadFlag(notice, capability) && ReadInt(notice, "autoStartTimeoutMs") == TriggerTimeoutMs;

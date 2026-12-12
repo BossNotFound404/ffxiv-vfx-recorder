@@ -20,13 +20,20 @@ Two kinds of reference, each optional per frame:
             The recorder's experimental rule C window (`:ref-stage`, .fanstage:
             first..last blended draw into the full-size RGBA16F target) is an
             observation window, not proof that the whole effect is recorded:
-            it also holds scene draws that blend into the same target.
+            it also holds scene draws that blend into the same target. Its
+            verdicts say so: 规则 C 观察窗口内未检出差异 / 规则 C 窗口内有未解释差异.
 
-Optional empty-scene control (`--empty`): a take with the same reference mode
-and the same camera position in which no selected draw happened. Pixels that
-change there too are labelled 空场也变化; this is only used when the control
-take is confirmed (no selected draw in any frame, same target size). Without a
-confirmed control a difference stays 原因待定.
+Every frame states, per reference, either the comparison or why it is absent
+(主动抽样跳过, 预算不足, 无选中绘制, 多目标不可比, 写入失败, ...). A frame
+without any comparison is never counted as a frame without differences.
+
+Optional designated empty sample (`--empty`): a take the operator designates
+as the same camera position with the target effect stopped. The tool checks
+only what it can verify (size, reference type, usable frames, no selected
+draw); it cannot verify the camera or that nothing else flashed. Differences
+that fall where the sample also changed are marked 与指定空场样本的变化区域重叠,
+with the raw, overlapping and non-overlapping pixel counts; the raw
+differences stay in every count and picture.
 
 Pixel classes (location only):
   missing   the game changed the pixel, the layers leave it untouched   (未录到的变化)
@@ -71,7 +78,14 @@ class FrameInput:
     exported: tuple | None = None        # (gain, emission) as decoded from the exported files, optional
     present: int | None = None           # the recording's Present number, for tracing
     missing: str = ""                    # the reference was dropped: the recorder's reason
-    stage_note: str = ""                 # why there is no stage window this frame (recorder status/reason)
+    stage_note: str = ""                 # legacy free-text note why there is no stage window
+    # Per reference: why it is absent this frame (recorder status and reason), and
+    # where the stage window comes from ("verified" boundary or the recorder's "rule_c").
+    interval_status: str = ""
+    interval_reason: str = ""
+    stage_status: str = ""
+    stage_reason: str = ""
+    stage_source: str = "verified"
 
 
 @dataclass
@@ -145,14 +159,61 @@ def _summary(masks, error, active):
     }
 
 
+ABSENT_ZH = {"sampled_out": "主动抽样跳过", "budget": "预算不足", "no_selection": "无选中绘制",
+             "no_stage_draw": "窗口内无规则 C 绘制", "incomparable": "不可比", "multiple_targets": "多目标不可比",
+             "write_failed": "写入失败", "read_failed": "回读失败", "skipped": "跳过", "not_requested": "未请求"}
+MISSING_KINDS = ("sampled_out", "budget", "write_failed", "read_failed", "skipped")
+
+
+def absent_category(status, reason):
+    """Recorder status + reason -> one reporting category (see ABSENT_ZH)."""
+    reason = reason or ""
+    if status in ("", None):
+        return "not_requested"
+    if status == "incomparable":
+        return "multiple_targets" if "multiple_targets" in reason else "incomparable"
+    if status == "skipped":
+        if "sampled_out" in reason:
+            return "sampled_out"
+        if any(k in reason for k in ("limit", "reserve", "ring_full")):
+            return "budget"
+        if any(k in reason for k in ("read_failed", "copy_failed", "unrepresentable")):
+            return "read_failed"
+        return "skipped"
+    return status if status in ABSENT_ZH else "skipped"
+
+
+def _absence(frame, kind):
+    """Why a reference is absent this frame: (category, reason)."""
+    if kind == "interval":
+        if frame.interval_status:
+            return absent_category(frame.interval_status, frame.interval_reason), frame.interval_reason
+        if frame.missing:
+            return absent_category("skipped", frame.missing), frame.missing
+        return "no_selection", ""
+    if frame.stage_status:
+        return absent_category(frame.stage_status, frame.stage_reason), frame.stage_reason
+    return ("skipped", frame.stage_note) if frame.stage_note else ("not_requested", "")
+
+
+def ref_label(row, kind):
+    if kind == "interval":
+        return "选中区间"
+    return "规则 C 观察窗口" if row.get("stageSource") == "rule_c" else "特效阶段"
+
+
 def compare_frame(frame: FrameInput, tol=Tolerance()):
-    row = {"index": frame.index, "present": frame.present, "references": {}, "affineMismatch": frame.affine_mismatch}
+    row = {"index": frame.index, "present": frame.present, "references": {}, "absent": {},
+           "affineMismatch": frame.affine_mismatch, "stageSource": frame.stage_source}
     if not frame.comparable:
         row.update(status="incomparable", reason=frame.reason or "参考画面不是来自同一有效目标", verdict="不可比")
         return row
     for kind in ("interval", "stage"):
         pair = getattr(frame, kind)
         if pair is None:
+            category, reason = _absence(frame, kind)
+            if category != "not_requested":
+                row["absent"][kind] = {"category": category, "label": ABSENT_ZH[category], "reason": reason}
             continue
         before, after = pair
         masks, error, active, _ = classify(before, after, frame.gain, frame.emission, tol)
@@ -162,17 +223,30 @@ def compare_frame(frame: FrameInput, tol=Tolerance()):
             exported = _summary(emasks, eerror, eactive)
             result["exported"] = exported
         row["references"][kind] = result
-    if not row["references"]:
-        row["status"] = "reference_missing" if frame.missing else "no_reference"
-        if frame.missing:
-            row["reason"] = frame.missing
-    else:
+    if row["references"]:
         row["status"] = "compared"
+    else:
+        categories = [a["category"] for a in row["absent"].values()]
+        if any(c in ("incomparable", "multiple_targets") for c in categories):
+            row["status"] = "incomparable"
+            row["reason"] = next(a["reason"] or a["label"] for a in row["absent"].values()
+                                 if a["category"] in ("incomparable", "multiple_targets"))
+        elif any(c in MISSING_KINDS for c in categories):
+            row["status"] = "reference_missing"
+            row["reason"] = next(a["reason"] or a["label"] for a in row["absent"].values()
+                                 if a["category"] in MISSING_KINDS)
+        else:
+            row["status"] = "no_reference"
     row["verdict"] = verdict(row)
     return row
 
 
+def has_difference(row):
+    return any(r["badPixels"] or r.get("exported", {}).get("badPixels") for r in row["references"].values())
+
+
 def verdict(row):
+    """One sentence per frame; JSON, Markdown and pictures use the same wording."""
     refs = row["references"]
     if row["status"] == "incomparable":
         return "不可比"
@@ -180,20 +254,29 @@ def verdict(row):
         return f"缺参考（{row['reason']}）"
     if not refs:
         return "无参考（此帧没有选中的绘制，也没有阶段参考）"
-    if any(r["badPixels"] for r in refs.values()):
-        where = "、".join(KIND_ZH[k] for k, r in refs.items() if r["badPixels"])
-        return f"检测到差异（{where}）"
-    if any(r.get("exported", {}).get("badPixels") for r in refs.values()):
-        return "检测到差异（导出文件）"
-    if "stage" in refs:
-        return "特效阶段一致"
-    return "选中区间一致；首尾未核对（缺少阶段参考）"
+    parts = []
+    for kind, result in refs.items():
+        label = ref_label(row, kind)
+        if result["badPixels"]:
+            named = [c["cause"] for c in row.get("causes", []) if c["reference"] == kind and c["cause"] != "原因待定"]
+            parts.append(f"{label}检测到差异（{'、'.join(named)}）" if named else f"{label}内有未解释差异")
+        elif result.get("exported", {}).get("badPixels"):
+            parts.append(f"{label}：导出文件检测到差异")
+        else:
+            parts.append(f"{label}内未检出差异")
+    for kind, absent in row["absent"].items():
+        parts.append(f"{ref_label(row, kind)}：{absent['label']}")
+    if "stage" not in refs:
+        parts.append("首尾未核对")
+    text = "；".join(parts)
+    return ("检测到差异：" + text) if has_difference(row) else text
 
 
 def cause_hints(frames, rows, tol=Tolerance(), empty=None):
     """Causes are named only with independent evidence; everything else stays 原因待定.
 
-    `empty`: change mask of a confirmed empty-scene control take (see `empty_mask`)."""
+    `empty`: change mask of an operator-designated empty sample (see `empty_mask`). It only
+    marks where differences overlap the sample's changes; it never removes a difference."""
     by_index = {f.index: f for f in frames}
     order = [f.index for f in frames]
     hints = {}
@@ -211,19 +294,13 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
                                   "evidence": "用录制图层重组一致，用导出文件解出的图层重组不一致"})
                 continue
             before, after = getattr(frame, kind)
+            overlap = None
             if empty is not None:
                 masks, _, _, _ = classify(before, after, frame.gain, frame.emission, tol)
                 bad = masks["missing"] | masks["extra"] | masks["mismatch"]
-                explained = int((bad & empty).sum())
-                if explained == int(bad.sum()):
-                    found.append({"reference": kind, "cause": "空场也变化",
-                                  "evidence": f"{explained} 个差异像素在已确认的空场对照中同样变化"})
-                    continue
-                if explained:
-                    found.append({"reference": kind, "cause": "原因待定",
-                                  "evidence": f"其中 {explained} 个差异像素空场也变化，"
-                                              f"其余 {int(bad.sum()) - explained} 个在空场对照中不变"})
-                    continue
+                raw, shared = int(bad.sum()), int((bad & empty).sum())
+                overlap = {"raw": raw, "overlap": shared, "outside": raw - shared}
+                result["emptyOverlap"] = overlap
             position = order.index(frame.index)
             best = None
             for offset in (-1, 1):
@@ -241,9 +318,16 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
             elif frame.affine_mismatch and result["classes"]["mismatch"]["pixels"]:
                 found.append({"reference": kind, "cause": "疑似混合模型误差",
                               "evidence": "录制时灰底板检查也报告不一致，且差异落在图层改动的位置"})
+            elif overlap and overlap["overlap"] == overlap["raw"]:
+                found.append({"reference": kind, "cause": "与指定空场样本的变化区域重叠",
+                              "evidence": f"原始差异 {overlap['raw']} 像素全部落在操作者指定的空场样本也变化的区域；"
+                                          "这只说明位置重叠，原始差异照常计入"})
             else:
-                found.append({"reference": kind, "cause": "原因待定",
-                              "evidence": "只能确定差异的位置和大小；漏选、混合模型或其他原因需要另外的证据"})
+                evidence = "只能确定差异的位置和大小；漏选、混合模型或其他原因需要另外的证据"
+                if overlap and overlap["overlap"]:
+                    evidence = (f"原始差异 {overlap['raw']} 像素，其中 {overlap['overlap']} 与指定空场样本的变化区域重叠，"
+                                f"{overlap['outside']} 不重叠；" + evidence)
+                found.append({"reference": kind, "cause": "原因待定", "evidence": evidence})
         if found:
             hints[row["index"]] = found
     return hints
@@ -251,15 +335,18 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
 
 def compare_sequence(frames, tol=Tolerance(), focus=(), empty=None):
     rows = [compare_frame(f, tol) for f in frames]
-    for frame, row in zip(frames, rows):
-        if frame.stage_note and "stage" not in row["references"]:
-            row["stageNote"] = frame.stage_note
     hints = cause_hints(frames, rows, tol, None if empty is None else empty["mask"])
     for row in rows:
         row["causes"] = hints.get(row["index"], [])
+        if row["status"] == "compared":
+            row["verdict"] = verdict(row)
     compared = [r for r in rows if r["status"] == "compared"]
     with_stage = [r for r in compared if "stage" in r["references"]]
-    flagged = [r for r in rows if r.get("verdict", "").startswith("检测到差异")]
+    flagged = [r for r in compared if has_difference(r)]
+    absent = {}
+    for r in rows:
+        for kind, a in r.get("absent", {}).items():
+            absent.setdefault(kind, {}).setdefault(a["label"], []).append(r["index"])
     offsets = [c["offset"] for r in rows for c in r["causes"] if c["cause"] == "疑似错帧"]
     summary = {
         "schema": "reference-compare/1",
@@ -271,10 +358,14 @@ def compare_sequence(frames, tol=Tolerance(), focus=(), empty=None):
         "incomparable": [{"index": r["index"], "present": r["present"], "reason": r["reason"]}
                          for r in rows if r["status"] == "incomparable"],
         "withStageReference": len(with_stage),
+        # Only frames that were actually compared can be without differences.
+        "framesWithoutDifferences": len(compared) - len(flagged),
+        "unobserved": [r["index"] for r in rows if r["status"] != "compared"],
+        "absentByReference": {kind: {label: idx for label, idx in by.items()} for kind, by in absent.items()},
         "framesWithDifferences": [r["index"] for r in flagged],
         "worst": [r["index"] for r in sorted(flagged, key=severity, reverse=True)[:5]],
         "blindSpots": blind_spots(rows),
-        "emptyControl": None if empty is None else {k: v for k, v in empty.items() if k != "mask"},
+        "emptySample": None if empty is None else {k: v for k, v in empty.items() if k != "mask"},
         "sequenceOffset": (max(set(offsets), key=offsets.count)
                            if offsets and offsets.count(max(set(offsets), key=offsets.count)) * 2 > len(compared) else None),
     }
@@ -295,7 +386,8 @@ def blind_spots(rows):
     gaps = []
     interval_only = [r["index"] for r in rows if r["status"] == "compared" and "stage" not in r["references"]]
     if interval_only:
-        notes = sorted({r["stageNote"] for r in rows if r["index"] in interval_only and r.get("stageNote")})
+        notes = sorted({r["absent"]["stage"]["label"] for r in rows
+                        if r["index"] in interval_only and "stage" in r.get("absent", {})})
         gaps.append({"what": "首尾盲区", "frames": interval_only,
                      "detail": "这些帧只有选中区间参考：首笔选中绘制之前、末笔选中绘制之后的绘制没有观察到"
                                + ("（阶段窗口：" + "、".join(notes) + "）" if notes else "")})
@@ -305,9 +397,10 @@ def blind_spots(rows):
                      "detail": "这些帧没有选中的绘制，也没有阶段参考；此时出现的特效无法核对"})
     dropped = [r["index"] for r in rows if r["status"] == "reference_missing"]
     if dropped:
-        reasons = sorted({r["reason"] for r in rows if r["status"] == "reference_missing"})
+        labels = sorted({f"{a['label']}（{a['reason']}）" if a["reason"] else a["label"]
+                         for r in rows if r["status"] == "reference_missing" for a in r["absent"].values()})
         gaps.append({"what": "缺参考帧", "frames": dropped,
-                     "detail": "录制时为保主素材主动跳过了这些帧的参考（" + "、".join(reasons) + "）"})
+                     "detail": "这些帧录制时没有留下参考：" + "、".join(labels) + "；两次观察之间出现的变化无法核对"})
     return gaps
 
 
@@ -345,23 +438,31 @@ def triptych(frame, kind, path, tol=Tolerance()):
     return scale
 
 
-def write_report(frames, summary, rows, out, tol=Tolerance()):
+def write_report(frames, summary, rows, out, tol=Tolerance(), empty=None):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "frames.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     by_index = {f.index: f for f in frames}
     lines = ["# 同帧参考比较", "",
-             f"共 {summary['frames']} 帧；可比较 {summary['compared']} 帧（其中有特效阶段参考 {summary['withStageReference']} 帧）。",
-             f"无参考 {len(summary['noReference'])} 帧；不可比 {len(summary['incomparable'])} 帧；"
-             f"检测到差异 {len(summary['framesWithDifferences'])} 帧。", "",
+             f"共 {summary['frames']} 帧；实际比较 {summary['compared']} 帧（其中有阶段窗口 {summary['withStageReference']} 帧）："
+             f"检测到差异 {len(summary['framesWithDifferences'])} 帧，未检出差异 {summary['framesWithoutDifferences']} 帧。",
+             f"未观测 {len(summary['unobserved'])} 帧（无参考 {len(summary['noReference'])}、缺参考 "
+             f"{len(summary['referenceMissing'])}、不可比 {len(summary['incomparable'])}），不计入未检出差异。", "",
+             *(["规则 C 观察窗口是实验性观察范围：窗口内未检出差异不代表特效已完整录下。", ""]
+               if any(r.get("stageSource") == "rule_c" for r in rows) else []),
              "图片：左为游戏 RT0（after），中为 before × Multiply + Add 重组，右为差异热度图。"
              "前两张为线性数据按 sRGB 曲线显示，不是最终显示画面。", ""]
-    if summary.get("emptyControl"):
-        e = summary["emptyControl"]
-        lines += [f"空场对照：{e['frames']} 帧，空场中变化的像素 {e['pixels']}（这些位置的差异标为“空场也变化”）。", ""]
+    if summary.get("emptySample"):
+        e = summary["emptySample"]
+        lines += [f"指定空场样本（由操作者指定同机位、目标特效已停止；工具只核实了 {e['checked']}）："
+                  f"{e['frames']} 帧，样本中变化的像素 {e['pixels']}。与它重叠的差异只作标注，原始差异全部照常计入。", ""]
+        if empty is not None:
+            from PIL import Image
+            Image.fromarray((empty["mask"] * 255).astype(np.uint8)).save(out / "empty-sample-mask.png")
+            lines += ["![指定空场样本的变化区域](empty-sample-mask.png)", ""]
     else:
-        lines += ["没有已确认的空场对照：差异原因除有其他证据外一律为“原因待定”。", ""]
+        lines += ["没有指定空场样本：差异原因除有其他证据外一律为“原因待定”。", ""]
     if summary["sequenceOffset"] is not None:
         lines += [f"**整段疑似错帧：**多数有差异的帧改用相邻 {summary['sequenceOffset']:+d} 帧的图层后差异明显减小。", ""]
     lines += ["## 最差的帧", ""]
@@ -374,15 +475,23 @@ def write_report(frames, summary, rows, out, tol=Tolerance()):
             scale = triptych(by_index[index], kind, out / name, tol)
             parts = [f"{CLASS_ZH[c]} {result['classes'][c]['pixels']} 像素（范围 {result['classes'][c]['bbox']}）"
                      for c in CLASSES if result["classes"][c]["pixels"]]
-            lines += [f"### 第 {index} 帧（Present {row['present']}） · {KIND_ZH[kind]}", "",
+            overlap = result.get("emptyOverlap")
+            lines += [f"### 第 {index} 帧（Present {row['present']}） · {ref_label(row, kind)}", "",
+                      f"结论：{row['verdict']}。",
                       f"差异像素 {result['badPixels']}，最大误差 {result['maxError']:.4f}（线性）；" + "；".join(parts) + "。",
+                      *([f"与指定空场样本的变化区域：原始 {overlap['raw']}、重叠 {overlap['overlap']}、"
+                         f"不重叠 {overlap['outside']} 像素。"] if overlap else []),
                       "原因：" + "；".join(f"{c['cause']}（{c['evidence']}）" for c in row["causes"] if c["reference"] == kind),
                       f"热度图满量程 {scale:.4f}。", "", f"![]({name})", ""]
     lines += ["## 看不到的部分", ""]
+    for kind, by in summary.get("absentByReference", {}).items():
+        name = "选中区间" if kind == "interval" else "阶段窗口"
+        for label, idx in by.items():
+            lines += [f"- {name}{label}：第 {_ranges(idx)} 帧。"]
     for gap in summary["blindSpots"]:
         frames_text = _ranges(gap["frames"])
         lines += [f"- **{gap['what']}**：第 {frames_text} 帧。{gap['detail']}。"]
-    if not summary["blindSpots"]:
+    if not summary["blindSpots"] and not summary.get("absentByReference"):
         lines += ["- 无。"]
     for item in summary["incomparable"]:
         lines += [f"- **不可比**：第 {item['index']} 帧（Present {item['present']}），{item['reason']}。"]
@@ -410,17 +519,16 @@ class IndexFrame:
         self.folder, self.row, self.width, self.height = folder, row, width, height
         self.index, self.present = row["index"], row.get("present")
         status = row.get("referenceStatus", "")
-        self.comparable = status != "incomparable"
-        self.reason = row.get("referenceReason", "")
-        self.missing = (row.get("referenceReason") or status) if status in ("skipped", "write_failed") else ""
+        # Each reference carries its own status: an incomparable or skipped interval
+        # does not hide a valid stage window of the same frame.
+        self.comparable, self.reason, self.missing, self.stage_note = True, "", "", ""
+        self.interval_status, self.interval_reason = status, row.get("referenceReason", "")
+        self.stage_status, self.stage_reason = row.get("stageStatus", ""), row.get("stageReason", "")
+        self.stage_source = "rule_c"
         self.affine_mismatch = bool(row.get("affineMismatch", False))
         self.exported = None
-        self.exported = None
         self._captured = status == "captured" and "referenceFile" in row
-        stage = row.get("stageStatus")
-        self._stage = stage == "captured" and "stageFile" in row
-        self.stage_note = "" if stage in (None, "captured") else (
-            stage + ("：" + row["stageReason"] if row.get("stageReason") else ""))
+        self._stage = self.stage_status == "captured" and "stageFile" in row
 
     @property
     def gain(self):
@@ -513,17 +621,19 @@ def load_index(path, with_record=False):
 
 
 def empty_mask(frames, record, size, tol=Tolerance()):
-    """Change mask of an empty-scene control take, or None with the reason it is not usable.
+    """Change mask of an operator-designated empty sample, or None with the reason it is refused.
 
-    Confirmed = same target size, the stage window was recorded, and no selected
-    draw happened in any frame (every interval status is no_selection)."""
+    The operator states that the sample was taken at the same camera position with the
+    target effect stopped; the tool cannot verify that. It refuses the sample when a
+    verifiable condition fails: target size, reference type (a stage window is needed),
+    at least one usable frame, no selected draw in any frame."""
     if (record["fullTargetWidth"], record["fullTargetHeight"]) != size:
-        return None, "空场对照的画面尺寸不同"
+        return None, "指定空场样本的画面尺寸不同"
     if not record.get("stageMode"):
-        return None, "空场对照没有阶段窗口"
-    selected = [f.index for f in frames if f.row.get("referenceStatus") != "no_selection"]
+        return None, "指定空场样本没有阶段窗口"
+    selected = [f.index for f in frames if f.row.get("referenceStatus") not in ("no_selection",)]
     if selected:
-        return None, f"空场对照中有 {len(selected)} 帧出现了选中的绘制，不能确认为空场"
+        return None, f"指定空场样本中有 {len(selected)} 帧出现了选中的绘制，不能作为空场样本"
     mask, used = np.zeros(size[::-1], bool), 0
     for f in frames:
         if f.stage is None:
@@ -532,8 +642,9 @@ def empty_mask(frames, record, size, tol=Tolerance()):
         mask |= np.abs(after - before).max(axis=-1) > _limit(after, before, tol)
         used += 1
     if not used:
-        return None, "空场对照没有可用的阶段窗口帧"
-    return {"mask": dilate(mask, 1), "frames": used, "pixels": int(mask.sum())}, ""
+        return None, "指定空场样本没有可用的阶段窗口帧"
+    return {"mask": dilate(mask, 1), "frames": used, "pixels": int(mask.sum()),
+            "checked": "尺寸、参考类型、有效帧、无选中绘制", "designated": True}, ""
 
 
 def load_npz(path):
@@ -569,7 +680,8 @@ def main(argv=None):
     source.add_argument("--npz-dir", type=Path)
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--focus", default="", help="comma-separated frame indices to report with ±2 neighbours")
-    cli.add_argument("--empty", type=Path, help="index of a confirmed empty-scene take at the same camera position")
+    cli.add_argument("--empty", type=Path,
+                     help="index of a take the operator designates as the same camera position with the effect stopped")
     args = cli.parse_args(argv)
     if args.index:
         frames, record = load_index(args.index, with_record=True)
@@ -584,10 +696,10 @@ def main(argv=None):
         control, control_record = load_index(args.empty, with_record=True)
         empty, why = empty_mask(control, control_record, (record["fullTargetWidth"], record["fullTargetHeight"]))
         if empty is None:
-            print(f"空场对照未采用：{why}；差异原因保持待定", file=sys.stderr)
+            print(f"指定空场样本未采用：{why}；差异原因保持待定", file=sys.stderr)
     focus = [int(x) for x in args.focus.split(",") if x.strip()]
     summary, rows = compare_sequence(frames, focus=focus, empty=empty)
-    write_report(frames, summary, rows, args.out)
+    write_report(frames, summary, rows, args.out, empty=empty)
     print(json.dumps({k: summary[k] for k in ("frames", "compared", "framesWithDifferences", "noReference",
                                               "referenceMissing")}, ensure_ascii=False))
     return 0

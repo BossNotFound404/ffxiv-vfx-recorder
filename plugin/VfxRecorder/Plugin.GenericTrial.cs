@@ -217,6 +217,15 @@ public sealed partial class Plugin
                 FanSequenceBridge.StageRequested = stage;
                 changed = true;
             }
+            bool continuous = shortcutSettings.ReferenceContinuousDiagnostic;
+            if (ImGui.Checkbox("诊断：参考逐帧连续采集（只适合几秒的短段，用来找一闪而过的辉光；之后的帧不再有参考）", ref continuous))
+            {
+                shortcutSettings.ReferenceContinuousDiagnostic = continuous;
+                FanSequenceBridge.ContinuousRequested = continuous;
+                changed = true;
+            }
+            if (!continuous)
+                WrappedPresetText("参考按时间抽样：开头 0.5 秒逐帧，之后均匀分布到整段；两次参考之间的变化无法核对。");
             ImGui.Unindent();
         }
         if (h264 || prores) DrawFfmpegSetting();

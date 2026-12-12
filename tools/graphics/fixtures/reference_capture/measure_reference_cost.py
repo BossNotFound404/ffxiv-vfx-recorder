@@ -26,6 +26,26 @@ import run_reference as rr
 HERE = Path(__file__).resolve().parent
 
 
+def timeline(frames, freq, key, name):
+    """Where on the take's time axis a window was observed (ms from the first main sample)."""
+    t0 = frames[0]["qpc"]
+    ms = lambda f: round((f["qpc"] - t0) * 1000 / freq, 1)
+    seen = [f for f in frames if key in f]
+    if not seen:
+        return {name + "Observed": 0, name + "LongestUnobservedMs": ms(frames[-1])}
+    edges = [ms(frames[0])] + [ms(f) for f in seen] + [ms(frames[-1])]
+    # Unobserved span: between consecutive observations, plus the opening before
+    # the first and the end after the last observation (the take stops at its last sample).
+    spans = [b - a for a, b in zip(edges, edges[1:])]
+    return {name + "Observed": len(seen),
+            name + "First": {"index": seen[0]["index"], "ms": ms(seen[0])},
+            name + "Last": {"index": seen[-1]["index"], "ms": ms(seen[-1])},
+            name + "LastToEndMs": round(ms(frames[-1]) - ms(seen[-1]), 1),
+            name + "LongestUnobservedMs": round(max(spans), 1),
+            name + "ObservedInThirds": [sum(1 for f in seen if k * len(frames) // 3 <= f["index"] < (k + 1) * len(frames) // 3)
+                                        for k in range(3)]}
+
+
 def take_stats(folder, index, seconds):
     frames = index["frames"]
     freq = index["qpcFrequency"]
@@ -38,6 +58,11 @@ def take_stats(folder, index, seconds):
     out = {"status": index["status"], "frames": len(frames), "recordSeconds": round(seconds, 2),
            "missedSlots": index["sampleGrid"]["missedSlots"],
            "maxSampleGapMs": round(max(gaps), 2), "medianSampleGapMs": round(statistics.median(gaps), 2),
+           "sampleRateHz": round(1000 / statistics.median(gaps), 1),
+           # Missed main slots by time: where on the take the 60 Hz grid was not met.
+           "lateSamplesInThirds": [sum(1 for k, g in enumerate(gaps) if g > 25 and j * len(gaps) // 3 <= k < (j + 1) * len(gaps) // 3)
+                                   for j in range(3)],
+           "lateSamplesLastSecond": sum(1 for g in gaps[-60:] if g > 25),
            "presentRateHz": round(1000 / statistics.median(present_gaps), 1) if present_gaps else None,
            "maxPresentGapMs": round(max(present_gaps), 2) if present_gaps else None,
            "mainBytes": main_bytes, "referenceBytes": ref_bytes, "stageBytes": stage_bytes,
@@ -52,6 +77,15 @@ def take_stats(folder, index, seconds):
                    referencePeakQueueBytes=index["referencePeakQueueBytes"],
                    referenceTilesMedian=statistics.median(f.get("referenceTiles", 0) for f in frames if "referenceFile" in f)
                    if any("referenceFile" in f for f in frames) else 0)
+    if "referenceMode" in index:
+        out.update(timeline(frames, freq, "referenceFile", "interval"))
+        out.update(referenceSampling=index.get("referenceSampling"),
+                   referenceFinalStride=index.get("referenceFinalStride"),
+                   referenceThinned=index.get("referenceThinned"))
+    if "stageMode" in index:
+        out.update(timeline(frames, freq, "stageFile", "stage"))
+        out.update(stageFinalStride=index.get("stageFinalStride"), stagePeakQueueBytes=index.get("stagePeakQueueBytes"),
+                   samePresentPairs=sum("referenceFile" in f and "stageFile" in f for f in frames))
     if "stageMode" in index:
         reasons = {}
         for f in frames:
@@ -118,9 +152,15 @@ def main():
         reasons = sorted({(f["referenceStatus"], f["referenceReason"]) for f in frames})
         rr.check(not any("referenceFile" in f or "stageFile" in f for f in frames),
                  "a reference was written past the disk reserve")
+        # The main material must still be readable after both windows yielded.
+        import pack_fan_operations
+        for f in (frames[0], frames[len(frames) // 2], frames[-1]):
+            emission, gain, _, _ = pack_fan_operations.decode_frame(session.folder / f["file"], f,
+                                                                    index["fullTargetWidth"], index["fullTargetHeight"])
+            rr.check(gain.shape[:2] == (index["fullTargetHeight"], index["fullTargetWidth"]), "a main frame is unreadable")
         stage = sorted({(f["stageStatus"], f["stageReason"]) for f in frames})
         results["diskYield"] = {"frames": len(frames), "status": index["status"], "referenceOutcomes": reasons,
-                                "stageOutcomes": stage}
+                                "stageOutcomes": stage, "mainFramesDecoded": 3}
     (output / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     print(json.dumps(results, ensure_ascii=False, indent=1))
 

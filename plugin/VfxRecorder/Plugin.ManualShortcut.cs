@@ -28,6 +28,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ReferenceCapture { get; set; }
     // Diagnostic: also the experimental rule C stage window.
     public bool ReferenceStageDiagnostic { get; set; }
+    // Diagnostic: a reference on every frame until the budget runs out (short takes).
+    public bool ReferenceContinuousDiagnostic { get; set; }
 }
 
 public sealed partial class Plugin

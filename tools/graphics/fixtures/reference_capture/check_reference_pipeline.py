@@ -9,6 +9,11 @@ copies):
           Present; dropped frames stay "reference missing" with the recorder's
           reason; the results before and after packing are identical and the
           unpacked files are byte-identical.
+  sampled the sampled ":ref-stage" take (references thinned in the middle
+          of the take, stage windows on a coarser grid): compare -> pack
+          (.fanop/.fanref/.fanstage) -> compare from the archive -> unpack;
+          every row keeps its index and Present, every gap names its reason,
+          the frames after each gap are compared again, results identical.
   export  the full reference take still exports (EXR) with the 0.7 exporter
           code, before and after packing.
 
@@ -49,8 +54,9 @@ def copy_take(index, record, dest):
     shutil.copyfile(index, dest / index.name)
     for row in record["frames"]:
         shutil.copyfile(index.parent / row["file"], dest / row["file"])
-        if "referenceFile" in row:
-            shutil.copyfile(index.parent / row["referenceFile"], dest / row["referenceFile"])
+        for key in ("referenceFile", "stageFile"):
+            if key in row:
+                shutil.copyfile(index.parent / row[key], dest / row[key])
     return dest / index.name
 
 
@@ -91,6 +97,34 @@ def main(fixture, work):
                   "referenceMissing": len(summary["referenceMissing"]),
                   "reasons": sorted({m["reason"] for m in summary["referenceMissing"]}),
                   "packedFiles": packed["frames"], "archiveBytes": packed["archiveBytes"]}
+
+    sampled = [(i, r) for i, r in reference_takes(fixture / "sampling") if r.get("referenceSampling") == "head_then_doubling"]
+    check(sampled, "no sampled take")
+    index = copy_take(*sampled[0], work / "sampled")
+    record = sampled[0][1]
+    files_before = digests(index.parent)
+    summary, rows = cr.compare_sequence(cr.load_index(index))
+    gaps = 0
+    for row, frame in zip(rows, record["frames"]):
+        check(row["index"] == frame["index"] and row["present"] == frame["present"], (row["index"], row["present"]))
+        if "referenceFile" in frame:
+            check(row["status"] == "compared", row)
+            check(("stage" in row["references"]) == ("stageFile" in frame), row)
+        else:
+            gaps += 1
+            check(row["status"] == "reference_missing" and
+                  row["absent"]["interval"]["label"] in ("主动抽样跳过", "预算不足"), row)
+    later = [r for r in rows if r["index"] > summary["unobserved"][0]] if summary["unobserved"] else []
+    check(any(r["status"] == "compared" for r in later), "nothing compared after the first gap")
+    raw_pack.pack(index)
+    check(not list(index.parent.glob("*.fanstage")), "stage files left behind after packing")
+    summary2, rows2 = cr.compare_sequence(cr.load_index(index))
+    check(stable(rows) == stable(rows2) and summary == summary2, "results differ after packing (sampled)")
+    raw_pack.unpack(index)
+    check(digests(index.parent) == files_before, "unpacked files differ (sampled)")
+    out["sampled"] = {"frames": len(rows), "compared": summary["compared"], "gaps": gaps,
+                      "absent": {k: {label: len(v) for label, v in by.items()}
+                                 for k, by in summary["absentByReference"].items()}}
 
     # One reference deliberately removed in the middle of a fully captured take.
     takes = reference_takes(fixture / "session")

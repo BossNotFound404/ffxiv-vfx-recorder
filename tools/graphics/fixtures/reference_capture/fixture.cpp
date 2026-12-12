@@ -12,7 +12,7 @@
 //   6  after the full pass, an additive spark into target B (same size and
 //      format as A), then another one into A: the stage window must not call
 //      A -> B -> A one consistent target
-//   7  every 6th Present renders ground A + the unselected spark only
+//   7  12 Presents out of every 48 render ground A + the unselected spark only
 //   8  ground A + the unselected spark only, every Present (empty control)
 // At startup it saves the truth planes: the target after ground A only
 // (truth-before), after the full pass for 3 and 6 smoke vertices, and after
@@ -280,7 +280,8 @@ int main() {
             ++counter;
             auto *parameter = paramViews[counter & 1].Get();
             context->PSSetShaderResources(4, 1, &parameter);
-            const bool effect = !(mode == 8 || (mode == 7 && counter % 6 == 0));
+            // Mode 7: blocks of 12 Presents out of 48, so the 60 Hz sampler lands in them.
+            const bool effect = !(mode == 8 || (mode == 7 && (counter / 12) % 4 == 0));
             frame(groundA.Get(), mode, (counter & 1) ? 3u : 6u, true, effect);
             if (mode == 6) {
                 context->OMSetDepthStencilState(noStencil.Get(), 0);

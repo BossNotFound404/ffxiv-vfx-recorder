@@ -76,6 +76,7 @@ public sealed partial class Plugin : IDalamudPlugin
         shortcutSettings = pi.GetPluginConfig() as RecorderShortcutSettings ?? new RecorderShortcutSettings();
         FanSequenceBridge.ReferenceRequested = shortcutSettings.ReferenceCapture;
         FanSequenceBridge.StageRequested = shortcutSettings.ReferenceStageDiagnostic;
+        FanSequenceBridge.ContinuousRequested = shortcutSettings.ReferenceContinuousDiagnostic;
         studioTransition = pi.GetIpcSubscriber<bool>("RoundTableStudio.IsTransitioning");
         busyProvider = pi.GetIpcProvider<bool>("VfxRecorder.IsBusy");
         busyProvider.RegisterFunc(IsBusy);

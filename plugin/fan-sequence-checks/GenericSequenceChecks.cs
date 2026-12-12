@@ -151,8 +151,20 @@ internal static class GenericSequenceChecks
             var request = new FanSequenceRequest(null!, 1, "t", "r", ManualStop: true) { Reference = true, Stage = true };
             Require(request.ReferenceSuffix == ":ref-stage", "阶段窗口后缀应为 :ref-stage。");
             Require((request with { Stage = false }).ReferenceSuffix == ":ref", "参考后缀应为 :ref。");
+            Require((request with { Continuous = true }).ReferenceSuffix == ":ref-stage-burst", "连续诊断后缀应为 :ref-stage-burst。");
+            Require((request with { Stage = false, Continuous = true }).ReferenceSuffix == ":ref-burst", "连续诊断后缀应为 :ref-burst。");
+            using var sampled = System.Text.Json.JsonDocument.Parse(
+                "{\"referenceSupported\":true,\"referenceSampling\":[\"head_then_doubling\",\"continuous\"]}");
+            FanSequenceBridge.ReferenceRequested = FanSequenceBridge.ContinuousRequested = true;
+            Require(FanSequenceBridge.WantsContinuous(sampled.RootElement, true), "开启连续诊断后应请求连续采集。");
+            Require(!FanSequenceBridge.WantsContinuous(supported.RootElement, true), "扩展未声明连续采集时不应请求。");
         }
-        finally { FanSequenceBridge.ReferenceRequested = saved; FanSequenceBridge.StageRequested = savedStage; }
+        finally
+        {
+            FanSequenceBridge.ReferenceRequested = saved;
+            FanSequenceBridge.StageRequested = savedStage;
+            FanSequenceBridge.ContinuousRequested = false;
+        }
     }
 
     // 0.7.1: 0.7.0 kept the first 32 candidates and showed that as the total.

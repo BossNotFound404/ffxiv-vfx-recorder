@@ -119,6 +119,13 @@ struct fan_operation_writer {
     const bool stage;
     std::array<unsigned, 6> stage_counts{};
     const char *stage_disabled = nullptr;
+    // Stage window bytes, charged as used against its own cap (a share of the
+    // reference budget); reference_bytes counts both windows.
+    uint64_t stage_queue_limit = 0;
+    size_t stage_bytes = 0, peak_stage_bytes = 0;
+    // Reference sampling, mirrored from the session for the index.
+    bool continuous = false;
+    unsigned head_frames = 0, stride = 1, stage_stride = 1, thinned = 0, interval_head = 0, stage_head = 0;
     // Set once before the first frame by generic sessions only: a JSON array
     // of the selected session-scoped generic draw keys.
     std::string generic_keys;
@@ -157,6 +164,8 @@ struct fan_operation_writer {
         writer_bytes += frame.byte_count;
         reference_bytes += frame.ref.byte_count + frame.stage.byte_count;
         peak_reference_bytes = std::max(peak_reference_bytes, reference_bytes);
+        stage_bytes += frame.stage.byte_count;
+        peak_stage_bytes = std::max(peak_stage_bytes, stage_bytes);
         peak_writer_bytes = std::max(peak_writer_bytes, writer_bytes);
         peak_writer_frames = std::max(peak_writer_frames, ++writer_frames);
         pending.emplace_back(std::move(frame));
@@ -186,7 +195,8 @@ struct fan_operation_writer {
         std::unique_lock lock(self.mutex);
         while (self.write_cursor < self.pending.size()) {
             auto frame = std::move(self.pending[self.write_cursor++]);
-            const size_t reserved = frame.byte_count, reference_reserved = frame.ref.byte_count + frame.stage.byte_count;
+            const size_t reserved = frame.byte_count, reference_reserved = frame.ref.byte_count + frame.stage.byte_count,
+                         stage_reserved = frame.stage.byte_count;
             const bool can_write = !self.fault || frame.present < self.fault_present;
             lock.unlock();
             const char *error = nullptr;
@@ -279,6 +289,7 @@ struct fan_operation_writer {
             lock.lock();
             self.writer_bytes -= reserved;
             self.reference_bytes -= reference_reserved;
+            self.stage_bytes -= stage_reserved;
             --self.writer_frames;
             if (error && (!self.fault || frame.present < self.fault_present)) {
                 self.fault_present = frame.present;
@@ -362,6 +373,10 @@ struct fan_operation_writer {
             out << ",\"referenceMode\":\"selected_interval\",\"referenceTileBytes\":" << fan_reference_tile_bytes
                 << ",\"referenceQueueBytes\":" << reference_queue_limit
                 << ",\"referencePeakQueueBytes\":" << peak_reference_bytes
+                << ",\"referenceSampling\":" << (continuous ? "\"continuous\"" : "\"head_then_doubling\"")
+                << ",\"referenceHeadFrames\":" << head_frames << ",\"referenceIntervalHead\":" << interval_head
+                << ",\"referenceFinalStride\":" << stride
+                << ",\"referenceThinned\":" << thinned
                 << ",\"referenceDisabled\":" << std::quoted(reference_disabled ? reference_disabled : "")
                 << ",\"referenceCounts\":{";
             for (size_t i = 1; i < reference_counts.size(); ++i) {
@@ -373,6 +388,8 @@ struct fan_operation_writer {
         if (stage) {
             // Experimental, diagnostic only: rule C, not proof that an effect is complete.
             out << ",\"stageMode\":\"rule_c_blended_full_target_rgba16f\""
+                << ",\"stageQueueBytes\":" << stage_queue_limit << ",\"stagePeakQueueBytes\":" << peak_stage_bytes
+                << ",\"stageFinalStride\":" << stage_stride << ",\"stageHead\":" << stage_head
                 << ",\"stageDisabled\":" << std::quoted(stage_disabled ? stage_disabled : "") << ",\"stageCounts\":{";
             for (size_t i = 1; i < stage_counts.size(); ++i) {
                 if (i > 1) out << ',';
@@ -442,6 +459,25 @@ struct fan_operation_session {
     fan_reference_gpu ref;
     bool stage_enabled = false;   // experimental rule C window (diagnostic)
     fan_reference_gpu stage;
+    // Codex 2026-12-12: references are spread over the whole take instead of
+    // first come, first served. Every frame of the opening is kept; after it,
+    // frames on a stride that doubles whenever the budget fills, freeing the
+    // queued references that fall off the new grid. Strides are powers of two
+    // and the stage stride is never below the interval stride, so every stage
+    // window lands on a Present that also has an interval reference.
+    // The opening of each window may use at most half of that window's budget;
+    // past that it ends early for the window (stage_head <= interval_head <= head),
+    // while the grid keeps its origin at `head` so the pairing holds.
+    struct sampling_grid {
+        bool continuous = false;
+        unsigned head = 30, interval_head = 30, stage_head = 30, stride = 1, stage_stride = 1;
+        uint64_t interval_head_bytes = 0, stage_head_bytes = 0;
+        static constexpr unsigned max_stride = 1u << 12;
+        bool on(unsigned index, bool stage_window) const {
+            if (continuous || index < (stage_window ? stage_head : interval_head)) return true;
+            return index >= head && (index - head) % (stage_window ? stage_stride : stride) == 0;
+        }
+    } sampling;
     operation_trigger trigger;
     fan_operation_pacing pacing;
     std::array<unsigned, 3> roles{};
@@ -553,11 +589,13 @@ void finish_operation(std::unique_lock<std::mutex> &lock);
 
 void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapchain, int64_t qpc, bool paced, bool tower,
                      bool auto_start, bool manual_stop, const std::string *generic_keys = nullptr, bool reference = false,
-                     bool stage = false) {
+                     bool stage = false, bool continuous = false) {
     auto &s = operation_capture;
     s = {};
     s.reference = reference;
     s.stage_enabled = reference && stage;
+    s.sampling.continuous = continuous;
+    s.sampling.head = s.sampling.interval_head = s.sampling.stage_head = reference_head_frames;
     s.stage.stage_window = true;
     s.active = s.busy = true;
     s.paced = paced;
@@ -588,6 +626,9 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
     s.writer = std::make_shared<fan_operation_writer>(report_path, host_name(), request_token, session_shot,
         requested_sequence_frames, presents, qpc, frequency.QuadPart, width, height, byte_limit, budget, baseline,
         paced, tower, manual_stop, reference, reference_queue_bytes, s.stage_enabled);
+    s.writer->stage_queue_limit = std::min(stage_queue_bytes, reference_queue_bytes);
+    s.writer->continuous = continuous;
+    s.writer->head_frames = s.writer->interval_head = s.writer->stage_head = s.sampling.head;
     if (generic_keys) s.writer->generic_keys = *generic_keys;
     if (auto_start) {
         s.trigger.arm(presents, qpc, GetTickCount64());
@@ -878,10 +919,32 @@ const char *collect_reference(ID3D11DeviceContext *context, fan_reference_payloa
     return nullptr;
 }
 
+// Called with the writer mutex held and after the grid grew: frees the queued,
+// not yet written references that fall off the new grid. The writer thread
+// moves a frame out of pending under the same mutex before writing it.
+template<class Grid> void thin_references(fan_operation_writer &writer, const Grid &grid) {
+    for (size_t i = writer.write_cursor; i < writer.pending.size(); ++i) {
+        auto &frame = writer.pending[i];
+        for (auto *window : {&frame.ref, &frame.stage}) {
+            const bool stage_window = window == &frame.stage;
+            if (!window->bytes || grid.on(frame.index, stage_window)) continue;
+            writer.reference_bytes -= window->byte_count;
+            if (stage_window) writer.stage_bytes -= window->byte_count;
+            window->bytes.reset();
+            window->byte_count = 0;
+            window->state = fan_reference_state::skipped;
+            window->reason = stage_window ? "stage_sampled_out" : "reference_sampled_out";
+            ++writer.thinned;
+        }
+    }
+    writer.stride = grid.stride;
+    writer.stage_stride = grid.stage_stride;
+}
+
 // At Present: settle a window and, if its interval/stage stayed comparable,
 // dispatch its pack into a free slot. Called with the gate held.
 void dispatch_reference(std::unique_lock<std::mutex> &lock, ID3D11DeviceContext *context, fan_reference_gpu &gpu,
-                        fan_reference_payload &p) {
+                        fan_reference_payload &p, bool on_grid) {
     lock.unlock();
     gpu.settle(context);
     lock.lock();
@@ -893,6 +956,9 @@ void dispatch_reference(std::unique_lock<std::mutex> &lock, ID3D11DeviceContext 
         p.reason = gpu.incomparable;
     } else if (!gpu.started) {
         p.state = fan_reference_state::no_selection;
+    } else if (!on_grid) {
+        p.state = fan_reference_state::skipped;
+        p.reason = gpu.why("reference_sampled_out", "stage_sampled_out");
     } else {
         const auto open_slot = std::find_if(gpu.ring.begin(), gpu.ring.end(), [](const auto &c) { return !c.busy; });
         if (open_slot == gpu.ring.end()) {
@@ -1152,12 +1218,71 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                         return p.state == fan_reference_state::captured && !p.bytes ?
                             32 + size_t(p.tiles) * fan_reference_tile_bytes : size_t(0);
                     };
+                    const auto sample = [&] {
+                        // A grid may have grown since this frame was dispatched.
+                        if (need(head.stage) && !s.sampling.on(head.index, true))
+                            drop_reference(head.stage, s.stage, "stage_sampled_out");
+                        if (need(head.ref) && !s.sampling.on(head.index, false))
+                            drop_reference(head.ref, s.ref, "reference_sampled_out");
+                    };
+                    sample();
+                    if (!s.sampling.continuous && head.index < s.sampling.head) {
+                        // Opening: cap each window at half of its own budget.
+                        const auto interval_budget = s.writer->reference_queue_limit -
+                            (s.stage_enabled ? std::min(s.writer->stage_queue_limit, s.writer->reference_queue_limit / 2) : 0);
+                        if (need(head.stage) && head.index < s.sampling.stage_head &&
+                            s.sampling.stage_head_bytes + need(head.stage) > s.writer->stage_queue_limit / 2)
+                            s.sampling.stage_head = head.index;
+                        if (need(head.ref) && head.index < s.sampling.interval_head &&
+                            s.sampling.interval_head_bytes + need(head.ref) > interval_budget / 2)
+                            s.sampling.interval_head = head.index;
+                        s.sampling.stage_head = std::min(s.sampling.stage_head, s.sampling.interval_head);
+                        sample();
+                        s.sampling.stage_head_bytes += need(head.stage);
+                        s.sampling.interval_head_bytes += need(head.ref);
+                        s.writer->interval_head = s.sampling.interval_head;
+                        s.writer->stage_head = s.sampling.stage_head;
+                    }
+                    if (!s.sampling.continuous) {
+                        for (unsigned round = 0; round < 16; ++round) {
+                            const bool stage_over = need(head.stage) &&
+                                s.writer->stage_bytes + need(head.stage) > s.writer->stage_queue_limit;
+                            const bool total_over = (need(head.ref) || need(head.stage)) &&
+                                s.writer->reference_bytes + need(head.ref) + need(head.stage) > s.writer->reference_queue_limit;
+                            if (!stage_over && !total_over) break;
+                            // Grow only while the grid can still free something: the opening is
+                            // never thinned, and a run of it alone falls back to the plain limit.
+                            // Grow a window's stride only while that grows something it can free:
+                            // later references of the window, or this frame itself.
+                            const auto thinnable = [&](bool stage_only) {
+                                if (head.index >= s.sampling.head) return true;
+                                for (size_t i = s.writer->write_cursor; i < s.writer->pending.size(); ++i) {
+                                    const auto &f = s.writer->pending[i];
+                                    if (f.index >= s.sampling.head && (f.stage.bytes || (!stage_only && f.ref.bytes)))
+                                        return true;
+                                }
+                                return false;
+                            };
+                            const bool grow_total = total_over && thinnable(false) &&
+                                s.sampling.stride < s.sampling.max_stride;
+                            const bool grow_stage = stage_over && thinnable(true) &&
+                                s.sampling.stage_stride < s.sampling.max_stride;
+                            if (!grow_total && !grow_stage) break;
+                            if (grow_total) s.sampling.stride *= 2;
+                            s.sampling.stage_stride = std::max(grow_stage ? s.sampling.stage_stride * 2 : s.sampling.stage_stride,
+                                                               s.sampling.stride);
+                            thin_references(*s.writer, s.sampling);
+                            sample();
+                        }
+                    }
                     for (auto *window : {&head.stage, &head.ref}) {
                         auto &gpu = window == &head.stage ? s.stage : s.ref;
                         const auto own = need(*window);
                         if (!own) continue;
                         const auto other = need(window == &head.stage ? head.ref : head.stage);
-                        if (s.writer->reference_bytes + own + other > s.writer->reference_queue_limit)
+                        if (window == &head.stage && s.writer->stage_bytes + own > s.writer->stage_queue_limit)
+                            drop_reference(*window, gpu, "stage_queue_limit");
+                        else if (s.writer->reference_bytes + own + other > s.writer->reference_queue_limit)
                             drop_reference(*window, gpu, gpu.why("reference_queue_limit", "stage_queue_limit"));
                         else if (bytes + own + other > free_spool)
                             drop_reference(*window, gpu, gpu.why("reference_spool_limit", "stage_spool_limit"));
@@ -1258,8 +1383,8 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     lock.lock();
                 }
             }
-            if (s.reference) dispatch_reference(lock, context, s.ref, frame.ref);
-            if (s.stage_enabled) dispatch_reference(lock, context, s.stage, frame.stage);
+            if (s.reference) dispatch_reference(lock, context, s.ref, frame.ref, s.sampling.on(frame.index, false));
+            if (s.stage_enabled) dispatch_reference(lock, context, s.stage, frame.stage, s.sampling.on(frame.index, true));
             if (!s.fault) {
                 if (frame.tower_mask == tower_ground::complete_mask) ++s.tower_group_frames;
                 else if (frame.tower_mask) ++s.tower_partial_frames;

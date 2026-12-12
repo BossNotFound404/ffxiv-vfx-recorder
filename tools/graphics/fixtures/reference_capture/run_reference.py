@@ -20,9 +20,18 @@ selected). Checks, against truth planes the fixture rendered itself:
             incomparable (stage_multiple_targets), the interval stays captured;
             stage-glow (mode 7) frames with only the unselected spark: no
             interval reference, but a stage window holding ground -> spark;
-            empty (mode 8) a confirmed empty-scene control: with it the spark
-            difference of the standard pass reads 空场也变化, without it 原因待定
-  budget    ReferenceQueueMiB=1: references are skipped with reason
+            empty (mode 8) an operator-designated empty sample: the spark
+            difference of the standard pass is marked 与指定空场样本的变化区域重叠
+            with its raw counts kept (without the sample: 原因待定); the mode 7
+            take holds selected draws and is refused as a sample
+  sampling  ReferenceQueueMiB=8, StageQueueMiB=3, ReferenceHeadFrames=6, 120
+            frames with ":ref-stage": every main frame written; the opening
+            kept whole; later references on the final grid and spread to the
+            end of the take; every stage window paired with an interval
+            reference on the same Present; thinned frames say *_sampled_out.
+            The same take with ":ref-stage-burst" keeps the first frames
+            until the budget runs out (first come, first served)
+  budget    ReferenceQueueMiB=1, ":ref-burst": references are skipped with reason
             reference_queue_limit while every main frame is still written
   off       the same take without ":ref" has no reference field or file; with
             --old-addon its index keys and decoded layers equal the old add-on's
@@ -287,6 +296,9 @@ def stage_checks(session, keys, n, truth_before, truths, truth_spark, output):
             check(r.get("referenceStatus") == "captured", (r["index"], r.get("referenceStatus")))
             check_window(folder, r, "stage", stage_magic, truth_before, full)
     frames = cr.load_index(glow_path)
+    glow_control, glow_record = cr.load_index(glow_path, with_record=True)
+    refused, refusal = cr.empty_mask(glow_control, glow_record, (WIDTH, HEIGHT))
+    check(refused is None and "选中的绘制" in refusal, refusal)
     summary, rows = cr.compare_sequence(frames)
     glow_rows = [row for row in rows if row["index"] in {r["index"] for r in glow}]
     check(all(row["status"] == "compared" and "interval" not in row["references"] and
@@ -305,15 +317,69 @@ def stage_checks(session, keys, n, truth_before, truths, truth_spark, output):
     empty, why = cr.empty_mask(control, control_record, (WIDTH, HEIGHT))
     check(empty is not None, why)
     frames = cr.load_index(stage_path)
-    _, rows = cr.compare_sequence(frames)
+    plain_summary, rows = cr.compare_sequence(frames)
     plain = {c["cause"] for row in rows for c in row["causes"]}
+    raw = {r["index"]: {k: v["badPixels"] for k, v in r["references"].items()} for r in rows}
     summary, rows = cr.compare_sequence(frames, empty=empty)
     labelled = {c["cause"] for row in rows for c in row["causes"]}
     check(plain == {"原因待定"}, plain)
-    check(labelled == {"空场也变化"}, labelled)
-    cr.write_report(frames[:4], *cr.compare_sequence(frames[:4], empty=empty), output / "report-stage-empty")
+    check(labelled == {"与指定空场样本的变化区域重叠"}, labelled)
+    check(summary["framesWithDifferences"] == plain_summary["framesWithDifferences"], "the sample hid a difference")
+    for r in rows:
+        for kind, result in r["references"].items():
+            check(result["emptyOverlap"]["raw"] == raw[r["index"]][kind] == result["badPixels"], "raw counts changed")
+    cr.write_report(frames[:4], *cr.compare_sequence(frames[:4], empty=empty), output / "report-stage-empty", empty=empty)
     out["empty"] = {"frames": len(index["frames"]), "maskPixels": empty["pixels"], "causesWithout": sorted(plain),
-                    "causesWith": sorted(labelled)}
+                    "causesWith": sorted(labelled), "glowTakeRefused": refusal,
+                    "framesWithDifferences": len(summary["framesWithDifferences"])}
+    return out
+
+
+def sampling_checks(session, keys, n, head):
+    folder = session.folder
+    out = {}
+    _, index, _ = session.request(0, f":generic-manual60:{n}:{keys}:ref-stage", seconds=120)
+    check(index.get("status") == "complete", index.get("status"))
+    rows = index["frames"]
+    check(len(rows) == n and all((folder / r["file"]).is_file() for r in rows), "a main frame is missing")
+    check(index.get("referenceSampling") == "head_then_doubling", index.get("referenceSampling"))
+    stride, stage_stride = index["referenceFinalStride"], index["stageFinalStride"]
+    interval = [r["index"] for r in rows if "referenceFile" in r]
+    stage = [r["index"] for r in rows if "stageFile" in r]
+    check(stride > 1 and stage_stride >= stride, (stride, stage_stride))
+    interval_head, stage_head = index["referenceIntervalHead"], index["stageHead"]
+    check(0 < stage_head <= interval_head <= head, (stage_head, interval_head, head))
+    check(all(i in interval for i in range(interval_head)), f"the opening was thinned: {interval[:head]}")
+    check(all(i < interval_head or (i >= head and (i - head) % stride == 0) for i in interval),
+          "an interval reference is off the grid")
+    check(all(i < stage_head or (i >= head and (i - head) % stage_stride == 0) for i in stage),
+          "a stage window is off the grid")
+    check(max(stage) >= head, "the stage window covers only the opening")
+    check(set(stage) <= set(interval), "a stage window without an interval reference on the same Present")
+    check(max(interval) >= n - stride, f"the tail is not covered: last {max(interval)} of {n}, stride {stride}")
+    reasons = sorted({(r["referenceStatus"], r["referenceReason"]) for r in rows if "referenceFile" not in r})
+    check(("skipped", "reference_sampled_out") in reasons, reasons)
+    stage_reasons = sorted({(r["stageStatus"], r["stageReason"]) for r in rows if "stageFile" not in r})
+    check(index["referencePeakQueueBytes"] <= 8 << 20 and index["stagePeakQueueBytes"] <= 3 << 20,
+          (index["referencePeakQueueBytes"], index["stagePeakQueueBytes"]))
+    gaps = [b - a for a, b in zip(interval, interval[1:])]
+    out["sampled"] = {"interval": len(interval), "stage": len(stage), "pairs": len(set(stage) & set(interval)),
+                      "intervalHead": interval_head, "stageHead": stage_head,
+                      "stride": stride, "stageStride": stage_stride, "maxGapFrames": max(gaps),
+                      "lastInterval": max(interval), "lastStage": max(stage), "thinned": index["referenceThinned"],
+                      "intervalReasons": reasons, "stageReasons": stage_reasons}
+
+    _, index, _ = session.request(0, f":generic-manual60:{n}:{keys}:ref-stage-burst", seconds=120)
+    check(index.get("status") == "complete" and len(index["frames"]) == n, index.get("status"))
+    check(index.get("referenceSampling") == "continuous", index.get("referenceSampling"))
+    burst = [r["index"] for r in index["frames"] if "referenceFile" in r]
+    run = next((k for k in range(len(burst)) if burst[k] != k), len(burst))
+    # A frame retired after recording, once the writer has drained the queue, may fit again.
+    check(run >= 6 and len(burst) < n, f"continuous references do not start as one run: {burst}")
+    check(all(r["referenceReason"] == "reference_queue_limit" for r in index["frames"] if "referenceFile" not in r),
+          "a continuous take skipped for another reason")
+    out["continuous"] = {"interval": len(burst), "leadingRun": run, "afterRun": burst[run:],
+                         "stage": sum("stageFile" in r for r in index["frames"])}
     return out
 
 
@@ -393,10 +459,16 @@ def main():
                           "frameKeys": sorted(off["frames"][0])}
         off_layers = [decode_layers(folder / r["file"]) for r in off["frames"][:4]]
 
+    with launch(output / "sampling", exe, args.reshade, args.addon,
+                "ReferenceQueueMiB=8\nStageQueueMiB=3\nReferenceHeadFrames=6\n") as session:
+        crack, smoke = identity_keys(session)
+        results["sampling"] = sampling_checks(session, f"{crack},{smoke}", 120, 6)
+
     with launch(output / "budget", exe, args.reshade, args.addon, "ReferenceQueueMiB=1\n") as session:
         folder = session.folder
         crack, smoke = identity_keys(session)
-        _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref")
+        # Continuous (first come, first served): exercises the queue-limit yield path.
+        _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref-burst")
         check(index.get("status") == "complete", index.get("status"))
         statuses = [(r.get("referenceStatus"), r.get("referenceReason")) for r in index["frames"]]
         check(len(index["frames"]) == n and all((folder / r["file"]).is_file() for r in index["frames"]),

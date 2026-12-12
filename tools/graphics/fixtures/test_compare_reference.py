@@ -30,13 +30,14 @@ class CleanTests(unittest.TestCase):
     def test_clean_sequence_has_no_difference(self):
         summary, rows = cr.compare_sequence(rs.clean())
         self.assertEqual(summary["framesWithDifferences"], [])
-        self.assertTrue(all(r["verdict"] == "特效阶段一致" for r in rows))
+        self.assertTrue(all(r["verdict"] == "选中区间内未检出差异；特效阶段内未检出差异" for r in rows))
+        self.assertEqual(summary["framesWithoutDifferences"], rs.FRAMES)
         self.assertEqual(summary["blindSpots"], [])
 
     def test_clean_without_stage_lists_the_blind_spot_not_a_difference(self):
         summary, rows = cr.compare_sequence(rs.without_stage(rs.clean()))
         self.assertEqual(summary["framesWithDifferences"], [])
-        self.assertTrue(all(r["verdict"].startswith("选中区间一致；首尾未核对") for r in rows))
+        self.assertTrue(all(r["verdict"] == "选中区间内未检出差异；首尾未核对" for r in rows))
         self.assertEqual([g["what"] for g in summary["blindSpots"]], ["首尾盲区"])
 
     def test_half_float_rounding_is_tolerated(self):
@@ -85,7 +86,7 @@ class RecordingDefectTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["references"]["interval"]["badPixels"], 0)
             self.assertGreater(row["references"]["interval"]["exported"]["badPixels"], 0)
-            self.assertEqual(row["verdict"], "检测到差异（导出文件）")
+            self.assertTrue(row["verdict"].startswith("检测到差异：选中区间：导出文件检测到差异"), row["verdict"])
             self.assertEqual({c["cause"] for c in row["causes"]}, {"导出损失"})
 
     def test_affine_flag_is_evidence_for_a_blend_model_error(self):
@@ -110,7 +111,7 @@ class BlindSpotTests(unittest.TestCase):
         stage = rows[0]["references"]["stage"]
         self.assertEqual(rows[0]["references"]["interval"]["badPixels"], 0)
         self.assertTrue(inside(stage["classes"]["mismatch"]["bbox"], rs.FAN))
-        self.assertEqual(rows[0]["verdict"], "检测到差异（特效阶段）")
+        self.assertEqual(rows[0]["verdict"], "检测到差异：选中区间内未检出差异；特效阶段内有未解释差异")
 
     def test_unselected_tail_glow(self):
         frames = rs.unselected_tail_glow()
@@ -144,27 +145,128 @@ class BlindSpotTests(unittest.TestCase):
                          int(rs.GLOW.sum()))
 
 
-class EmptyControlTests(unittest.TestCase):
-    """空场也变化 only with a confirmed empty control; otherwise 原因待定."""
+def rule_c(frames):
+    """Mark synthetic stage windows as the recorder's rule C window."""
+    for f in frames:
+        f.stage_source = "rule_c"
+        if f.stage is None and not f.stage_status:
+            f.stage_status = "no_stage_draw"
+    return frames
 
-    def test_scene_change_is_labelled_only_with_an_empty_control(self):
-        frames = rs.scene_between_selected()
-        _, rows = cr.compare_sequence(frames)
+
+class ReferenceSourceTests(unittest.TestCase):
+    """Codex 2026-12-12: verdicts name the observation scope; unobserved frames are never 'without differences'."""
+
+    def test_rule_c_wording_without_and_with_differences(self):
+        _, rows = cr.compare_sequence(rule_c(rs.clean()))
+        self.assertTrue(all(r["verdict"] == "选中区间内未检出差异；规则 C 观察窗口内未检出差异" for r in rows))
+        _, rows = cr.compare_sequence(rule_c(rs.unselected_tail_glow()))
+        self.assertEqual(by_index(rows)[rs.GLOW_FRAME]["verdict"],
+                         "检测到差异：选中区间内未检出差异；规则 C 观察窗口内有未解释差异")
+        self.assertNotIn("一致", " ".join(r["verdict"] for r in rows))
+
+    def test_four_combinations(self):
+        frames = rule_c(rs.clean())[:4]
+        frames[1].stage, frames[1].stage_status, frames[1].stage_reason = None, "skipped", "stage_sampled_out"
+        frames[2].interval, frames[2].interval_status = None, "no_selection"
+        frames[3].interval, frames[3].interval_status, frames[3].interval_reason = None, "skipped", "reference_queue_limit"
+        frames[3].stage, frames[3].stage_status, frames[3].stage_reason = None, "skipped", "stage_queue_limit"
+        summary, rows = cr.compare_sequence(frames)
+        both, interval_only, stage_only, neither = rows
+        self.assertEqual(set(both["references"]), {"interval", "stage"})
+        self.assertEqual(interval_only["verdict"], "选中区间内未检出差异；规则 C 观察窗口：主动抽样跳过；首尾未核对")
+        self.assertEqual(stage_only["verdict"], "规则 C 观察窗口内未检出差异；选中区间：无选中绘制")
+        self.assertEqual(neither["status"], "reference_missing")
+        self.assertEqual(summary["framesWithoutDifferences"], 3)
+        self.assertEqual(summary["unobserved"], [3])
+        self.assertEqual(summary["absentByReference"],
+                         {"stage": {"主动抽样跳过": [1], "预算不足": [3]},
+                          "interval": {"无选中绘制": [2], "预算不足": [3]}})
+
+    def test_absence_reasons_are_kept_apart(self):
+        cases = [("skipped", "reference_sampled_out", "主动抽样跳过"), ("skipped", "reference_queue_limit", "预算不足"),
+                 ("skipped", "reference_disk_reserve", "预算不足"), ("no_selection", "", "无选中绘制"),
+                 ("incomparable", "reference_multiple_targets", "多目标不可比"),
+                 ("write_failed", "reference_publish_failed", "写入失败")]
+        for status, reason, label in cases:
+            self.assertEqual(cr.ABSENT_ZH[cr.absent_category(status, reason)], label, (status, reason))
+
+    def test_glow_only_frame_is_compared_through_rule_c(self):
+        frames = rule_c(rs.glow_only_unselected())
+        frames[rs.GLOW_FRAME].interval_status = "no_selection"
+        summary, rows = cr.compare_sequence(frames)
+        row = by_index(rows)[rs.GLOW_FRAME]
+        self.assertEqual(row["status"], "compared")
+        self.assertNotIn("interval", row["references"])
+        self.assertIn(rs.GLOW_FRAME, summary["framesWithDifferences"])
+        self.assertTrue(row["verdict"].startswith("检测到差异：规则 C 观察窗口内有未解释差异"), row["verdict"])
+        self.assertIn("选中区间：无选中绘制", row["verdict"])
+
+    def test_incomparable_interval_does_not_hide_a_valid_stage(self):
+        frames = rule_c(rs.clean())[:2]
+        frames[0].interval, frames[0].interval_status = None, "incomparable"
+        frames[0].interval_reason = "reference_multiple_targets"
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(rows[0]["status"], "compared")
+        self.assertIn("选中区间：多目标不可比", rows[0]["verdict"])
+        self.assertEqual(summary["incomparable"], [])
+
+    def test_missing_stage_window_is_named_in_the_blind_spot(self):
+        frames = rs.without_stage(rs.clean())
+        frames[0].stage_status, frames[0].stage_reason = "incomparable", "stage_multiple_targets"
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(rows[0]["absent"]["stage"]["label"], "多目标不可比")
+        gap = next(g for g in summary["blindSpots"] if g["what"] == "首尾盲区")
+        self.assertIn("多目标不可比", gap["detail"])
+
+
+class DesignatedEmptySampleTests(unittest.TestCase):
+    """The operator designates the empty sample; overlaps are marked, raw differences stay."""
+
+    CORNER_SAMPLE = {"mask": cr.dilate(rs.CORNER, 1), "frames": 4, "pixels": int(rs.CORNER.sum()),
+                     "checked": "尺寸、参考类型、有效帧、无选中绘制", "designated": True}
+
+    def test_without_a_sample_causes_stay_open(self):
+        _, rows = cr.compare_sequence(rs.scene_between_selected())
         self.assertTrue(all(c["cause"] == "原因待定" for r in rows for c in r["causes"]))
-        empty = {"mask": cr.dilate(rs.CORNER, 1), "frames": 4, "pixels": int(rs.CORNER.sum())}
-        summary, rows = cr.compare_sequence(frames, empty=empty)
-        self.assertEqual(summary["emptyControl"], {"frames": 4, "pixels": int(rs.CORNER.sum())})
+
+    def test_overlap_is_marked_and_the_raw_difference_kept(self):
+        frames = rs.scene_between_selected()
+        plain, _ = cr.compare_sequence(frames)
+        summary, rows = cr.compare_sequence(frames, empty=self.CORNER_SAMPLE)
+        self.assertEqual(summary["framesWithDifferences"], plain["framesWithDifferences"])
         for row in rows:
-            self.assertEqual({c["cause"] for c in row["causes"]}, {"空场也变化"})
+            self.assertEqual({c["cause"] for c in row["causes"]}, {"与指定空场样本的变化区域重叠"})
+            o = row["references"]["interval"]["emptyOverlap"]
+            self.assertEqual(o["raw"], row["references"]["interval"]["badPixels"])
+            self.assertEqual((o["overlap"], o["outside"]), (o["raw"], 0))
+            self.assertTrue(row["verdict"].startswith("检测到差异："))
 
-    def test_effect_difference_outside_the_empty_change_stays_open(self):
+    def test_partial_overlap_reports_three_counts(self):
         frames = rs.unselected_tail_glow()
-        empty = {"mask": cr.dilate(rs.CORNER, 1), "frames": 4, "pixels": int(rs.CORNER.sum())}
-        _, rows = cr.compare_sequence(frames, empty=empty)
-        causes = by_index(rows)[rs.GLOW_FRAME]["causes"]
-        self.assertEqual([c["cause"] for c in causes], ["原因待定"])
+        half = rs.GLOW.copy()
+        xs = np.nonzero(rs.GLOW.any(axis=0))[0]
+        half[:, : (xs.min() + xs.max()) // 2] = False
+        sample = dict(self.CORNER_SAMPLE, mask=half)
+        _, rows = cr.compare_sequence(frames, empty=sample)
+        row = by_index(rows)[rs.GLOW_FRAME]
+        o = row["references"]["stage"]["emptyOverlap"]
+        self.assertTrue(0 < o["overlap"] < o["raw"] and o["outside"] == o["raw"] - o["overlap"])
+        self.assertEqual([c["cause"] for c in row["causes"]], ["原因待定"])
 
-    def test_empty_control_needs_no_selected_draw(self):
+    def test_a_glow_sample_wrongly_designated_does_not_erase_the_glow(self):
+        """Counterexample: the 'empty' sample itself holds the unselected glow."""
+        frames = rule_c(rs.glow_only_unselected())
+        frames[rs.GLOW_FRAME].interval_status = "no_selection"
+        wrong = dict(self.CORNER_SAMPLE, mask=cr.dilate(rs.GLOW, 1))
+        summary, rows = cr.compare_sequence(frames, empty=wrong)
+        row = by_index(rows)[rs.GLOW_FRAME]
+        stage = row["references"]["stage"]
+        self.assertIn(rs.GLOW_FRAME, summary["framesWithDifferences"])
+        self.assertEqual(stage["classes"]["missing"]["pixels"], int(rs.GLOW.sum()))
+        self.assertEqual(stage["emptyOverlap"]["raw"], int(rs.GLOW.sum()))
+
+    def test_verifiable_conditions_refuse_a_sample(self):
         class Row:
             def __init__(self, status):
                 self.row, self.index, self.stage = {"referenceStatus": status}, 0, None
@@ -172,16 +274,9 @@ class EmptyControlTests(unittest.TestCase):
         mask, why = cr.empty_mask([Row("captured")], record, (rs.W, rs.H))
         self.assertIsNone(mask)
         self.assertIn("选中的绘制", why)
-        mask, why = cr.empty_mask([Row("no_selection")], dict(record, stageMode=None), (rs.W, rs.H))
-        self.assertIsNone(mask)
-
-    def test_missing_stage_window_is_named_in_the_blind_spot(self):
-        frames = rs.without_stage(rs.clean())
-        frames[0].stage_note = "incomparable：stage_multiple_targets"
-        summary, rows = cr.compare_sequence(frames)
-        self.assertEqual(rows[0]["stageNote"], "incomparable：stage_multiple_targets")
-        gap = next(g for g in summary["blindSpots"] if g["what"] == "首尾盲区")
-        self.assertIn("stage_multiple_targets", gap["detail"])
+        self.assertIsNone(cr.empty_mask([Row("no_selection")], dict(record, stageMode=None), (rs.W, rs.H))[0])
+        self.assertIsNone(cr.empty_mask([Row("no_selection")], record, (rs.W + 1, rs.H))[0])
+        self.assertIn("可用", cr.empty_mask([Row("no_selection")], record, (rs.W, rs.H))[1])
 
 
 class StatusAndOutputTests(unittest.TestCase):

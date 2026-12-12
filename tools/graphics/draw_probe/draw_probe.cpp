@@ -313,6 +313,9 @@ std::string requested_generic_keys;
 bool requested_reference = false;
 // ":ref-stage" also asks for the experimental rule C stage window (diagnostic).
 bool requested_stage = false;
+// ":ref-burst" / ":ref-stage-burst": every frame until the budget runs out
+// (short diagnostic takes, e.g. a one-frame glow); otherwise sampled.
+bool requested_continuous = false;
 std::shared_ptr<draw_identity::frame_cache> generic_identity_cache;
 // Per selected interval diagnostics: draw callbacks seen, identities that
 // produced a key, incomplete identities, and selected matches. The first
@@ -381,6 +384,12 @@ template<class First, class... Args> bool observed_mutation(First first, Args...
 constexpr uint64_t fan_reference_default_queue_bytes = 1536ull * 1024 * 1024;
 // A lab profile may lower it (ReferenceQueueMiB) to exercise the yield path.
 uint64_t reference_queue_bytes = fan_reference_default_queue_bytes;
+// Codex 2026-12-12: the experimental stage window uses at most a quarter of
+// the reference budget, charged as used (StageQueueMiB in a lab profile).
+uint64_t stage_queue_bytes = fan_reference_default_queue_bytes / 4;
+// Sampled references keep every frame of the opening (0.5 s at 60 Hz), then
+// thin out evenly (ReferenceHeadFrames in a lab profile).
+unsigned reference_head_frames = 30;
 // Lab only (ReferenceDiskReserveGiB): extra free space a reference write must
 // leave, to exercise the disk-yield path without filling a real disk.
 uint64_t reference_disk_extra_reserve = 0;
@@ -607,7 +616,8 @@ std::wstring_view trim_profile(std::wstring_view text) {
 
 std::filesystem::path profile_directory(const std::filesystem::path &profile, bool &capture_whole_tower,
                                         bool &capture_packet, bool &capture_shader_cache, bool &capture_fan,
-                                        uint64_t &reference_queue, uint64_t &reference_disk_extra) {
+                                        uint64_t &reference_queue, uint64_t &reference_disk_extra,
+                                        uint64_t &stage_queue, unsigned &reference_head) {
     std::wistringstream input(decode_profile(profile));
     std::wstring line, directory;
     bool in_capture = false;
@@ -655,6 +665,22 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
             reference_queue = uint64_t(mib) * 1024 * 1024;
             continue;
         }
+        if (_wcsicmp(key.c_str(), L"StageQueueMiB") == 0 || _wcsicmp(key.c_str(), L"ReferenceHeadFrames") == 0) {
+            const auto value = trim_profile(text.substr(equals + 1));
+            unsigned number = 0;
+            for (const auto c : value) {
+                if (c < L'0' || c > L'9' || number > 4096) return {};
+                number = number * 10 + unsigned(c - L'0');
+            }
+            if (number > 4096) return {};
+            if (_wcsicmp(key.c_str(), L"StageQueueMiB") == 0) {
+                if (!number) return {};
+                stage_queue = uint64_t(number) * 1024 * 1024;
+            } else {
+                reference_head = number;
+            }
+            continue;
+        }
         if (_wcsicmp(key.c_str(), L"DrawPacket") == 0) {
             const auto value = trim_profile(text.substr(equals + 1));
             if (has_packet_setting || (value != L"0" && value != L"1")) return {};
@@ -694,7 +720,8 @@ void init_profile(api::device *device) {
         bool capture_whole_tower = false, capture_packet = false, capture_shader_cache = false;
         bool capture_fan = false;
         const auto directory = profile_directory(profile, capture_whole_tower, capture_packet, capture_shader_cache,
-                                                 capture_fan, reference_queue_bytes, reference_disk_extra_reserve);
+                                                 capture_fan, reference_queue_bytes, reference_disk_extra_reserve,
+                                                 stage_queue_bytes, reference_head_frames);
         if (directory.empty()) {
             log::message(log::level::warning, "Draw probe lab profile needs a valid UTF-8 file and an existing local fixed-drive report directory.");
             return;
@@ -2087,7 +2114,9 @@ bool announce_ready() {
                << ",\"genericOperationMaxFrames\":" << fan_sequence_max_frames;
     if (fan_enabled || whole_tower)
         notice << ",\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\",\"stage_rule_c_experimental\"]"
-               << ",\"referenceQueueBytes\":" << reference_queue_bytes;
+               << ",\"referenceSampling\":[\"head_then_doubling\",\"continuous\"]"
+               << ",\"referenceQueueBytes\":" << reference_queue_bytes << ",\"stageQueueBytes\":" << stage_queue_bytes
+               << ",\"referenceHeadFrames\":" << reference_head_frames;
     if (pixel_capture_enabled) notice << ",\"drawMultiKeySupported\":true,\"drawMultiKeyMaxKeys\":" << max_multi_keys
         << ",\"drawMultiKeyMaxPairs\":" << max_multi_pairs;
     if (draw_packet_enabled) notice << ",\"requestedPacketLayer\":" << std::quoted(packet_layer());
@@ -2150,16 +2179,18 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
     auto suffix = command.substr(request_token.size());
     if (suffix.empty()) return arm_request::tower;
     // 0.8.0-dev: TOKEN:<manual mode>:...:ref asks for the same-frame reference.
-    bool wants_reference = false, wants_stage = false;
+    bool wants_reference = false, wants_stage = false, wants_continuous = false;
     for (const std::string_view manual_mode : {std::string_view(":generic-manual60:"), std::string_view(":fan-manual60:"),
                                                std::string_view(":tower-manual60:")}) {
         if (suffix.substr(0, manual_mode.size()) != manual_mode) continue;
-        for (const std::string_view reference_suffix : {std::string_view(":ref-stage"), std::string_view(":ref")}) {
+        for (const std::string_view reference_suffix : {std::string_view(":ref-stage-burst"), std::string_view(":ref-burst"),
+                                                        std::string_view(":ref-stage"), std::string_view(":ref")}) {
             if (suffix.size() > manual_mode.size() + reference_suffix.size() &&
                 suffix.substr(suffix.size() - reference_suffix.size()) == reference_suffix) {
                 suffix.remove_suffix(reference_suffix.size());
                 wants_reference = true;
-                wants_stage = reference_suffix.size() > 4;
+                wants_stage = reference_suffix.find("stage") != std::string_view::npos;
+                wants_continuous = reference_suffix.find("burst") != std::string_view::npos;
                 break;
             }
         }
@@ -2262,6 +2293,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
         requested_generic_keys = std::move(json);
         requested_reference = wants_reference;
         requested_stage = wants_stage;
+        requested_continuous = wants_continuous;
         return arm_request::generic_manual60;
     }
     if (fan_enabled && suffix == ":fan") return arm_request::fan;
@@ -2299,6 +2331,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
             requested_sequence_frames = frames;
             requested_reference = wants_reference && (fan_manual || tower_manual);
             requested_stage = wants_stage && requested_reference;
+            requested_continuous = wants_continuous && requested_reference;
             if (fan_manual) return arm_request::fan_manual60;
             if (tower_manual) return arm_request::tower_manual60;
             if (fan_auto) return arm_request::fan_auto60;
@@ -3108,8 +3141,9 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
             }
             begin_operation(lock, swapchain, present_time.QuadPart, paced_operation, tower_sequence, auto_start, manual_stop,
                             generic ? &requested_generic_keys : nullptr, manual_stop && requested_reference,
-                            manual_stop && requested_reference && requested_stage);
-            requested_reference = requested_stage = false;
+                            manual_stop && requested_reference && requested_stage,
+                            manual_stop && requested_reference && requested_continuous);
+            requested_reference = requested_stage = requested_continuous = false;
         } else {
             if (identity_request) {
                 requested_pair_packet = request == arm_request::draw_pair_packet || request == arm_request::draw_key_packet;
