@@ -236,11 +236,14 @@ class DesignatedEmptySampleTests(unittest.TestCase):
         summary, rows = cr.compare_sequence(frames, empty=self.CORNER_SAMPLE)
         self.assertEqual(summary["framesWithDifferences"], plain["framesWithDifferences"])
         for row in rows:
-            self.assertEqual({c["cause"] for c in row["causes"]}, {"与指定空场样本的变化区域重叠"})
+            # Overlap is a location, not an attribution: the difference stays unexplained.
+            self.assertEqual({c["cause"] for c in row["causes"]}, {"原因待定"})
             o = row["references"]["interval"]["emptyOverlap"]
             self.assertEqual(o["raw"], row["references"]["interval"]["badPixels"])
             self.assertEqual((o["overlap"], o["outside"]), (o["raw"], 0))
             self.assertTrue(row["verdict"].startswith("检测到差异："))
+            self.assertIn("有未解释差异", row["verdict"])
+            self.assertIn("与指定空场样本的变化区域重叠", row["verdict"])
 
     def test_partial_overlap_reports_three_counts(self):
         frames = rs.unselected_tail_glow()
@@ -277,6 +280,81 @@ class DesignatedEmptySampleTests(unittest.TestCase):
         self.assertIsNone(cr.empty_mask([Row("no_selection")], dict(record, stageMode=None), (rs.W, rs.H))[0])
         self.assertIsNone(cr.empty_mask([Row("no_selection")], record, (rs.W + 1, rs.H))[0])
         self.assertIn("可用", cr.empty_mask([Row("no_selection")], record, (rs.W, rs.H))[1])
+
+
+def encode_fanref(before, after, index, present, magic=b"FANREF01"):
+    """Every tile of a full RGB pair as a .fanref / .fanstage payload (test helper)."""
+    import struct
+    h, w = before.shape[:2]
+    e = cr.REF_EDGE
+    tx, ty = -(-w // e), -(-h // e)
+    pad = lambda a: np.pad(a, ((0, ty * e - h), (0, tx * e - w), (0, 0)))
+    b = pad(before).reshape(ty, e, tx, e, 3).swapaxes(1, 2).astype(np.float16)
+    a = pad(after).reshape(ty, e, tx, e, 3).swapaxes(1, 2).astype(np.float16)
+    out = bytearray(magic + struct.pack("<6I", w, h, e, tx * ty, index, present))
+    for y in range(ty):
+        for x in range(tx):
+            out += struct.pack("<I", y * tx + x) + np.concatenate([b[y, x], a[y, x]], axis=-1).tobytes()
+    return bytes(out)
+
+
+class InvalidReferenceTests(unittest.TestCase):
+    """S6c: a damaged or non-finite window only removes that window; caches never cross takes."""
+
+    def test_reference_cache_is_keyed_by_file(self):
+        import tempfile
+        folder = Path(tempfile.mkdtemp())
+        one, two = rs.clean()[0].interval, rs.clean()[1].interval
+        (folder / "a.fanref").write_bytes(encode_fanref(*one, index=0, present=10))
+        (folder / "b.fanref").write_bytes(encode_fanref(two[0], two[1] + 0.5, index=0, present=20))
+        rows = [{"index": 0, "present": p, "referenceStatus": "captured", "referenceFile": f, "file": "x.fanop"}
+                for p, f in ((10, "a.fanref"), (20, "b.fanref"))]
+        first = cr.IndexFrame(folder, rows[0], rs.W, rs.H).interval
+        second = cr.IndexFrame(folder, rows[1], rs.W, rs.H).interval
+        self.assertFalse(np.array_equal(first[1], second[1]), "the second take got the first take's frame 0")
+
+    def test_nonfinite_window_is_not_counted_as_without_differences(self):
+        frames = rule_c(rs.clean())[:2]
+        before, after = frames[0].stage
+        after = after.copy()
+        after[0, 0, 0] = np.nan
+        frames[0].stage = (before, after)
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(rows[0]["absent"]["stage"]["label"], "参考含非有限值")
+        self.assertIn("interval", rows[0]["references"])
+        self.assertNotIn("nan", json.dumps(rows, ensure_ascii=False).lower())
+        frames = rule_c(rs.clean())[:1]
+        frames[0].interval = None
+        frames[0].interval_status = "no_selection"
+        frames[0].stage_nonfinite = True
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(rows[0]["status"], "reference_missing")
+        self.assertEqual(summary["framesWithoutDifferences"], 0)
+
+    def test_unreadable_window_keeps_the_other_and_later_frames(self):
+        class Broken(cr.FrameInput):
+            @property
+            def stage(self):
+                raise OSError("stage file missing")
+
+            @stage.setter
+            def stage(self, value):
+                pass
+        frames = rule_c(rs.clean())[:3]
+        f = frames[1]
+        broken = Broken(index=f.index, gain=f.gain, emission=f.emission, interval=f.interval, stage=None)
+        frames[1] = broken
+        summary, rows = cr.compare_sequence(frames)
+        self.assertEqual(rows[1]["absent"]["stage"]["label"], "参考文件无法读取")
+        self.assertEqual(rows[1]["status"], "compared")
+        self.assertEqual(rows[2]["status"], "compared")
+
+    def test_new_native_reasons(self):
+        for status, reason, label in [("skipped", "stage_readback_busy", "回读未及时完成（让路主帧）"),
+                                      ("skipped", "stage_yields_to_interval", "预算不足"),
+                                      ("incomparable", "stage_does_not_contain_selection", "阶段窗口不含选中绘制的目标"),
+                                      ("skipped", "reference_pack_shader_failed", "参考初始化失败")]:
+            self.assertEqual(cr.ABSENT_ZH[cr.absent_category(status, reason)], label)
 
 
 class StatusAndOutputTests(unittest.TestCase):

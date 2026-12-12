@@ -31,6 +31,20 @@ selected). Checks, against truth planes the fixture rendered itself:
             reference on the same Present; thinned frames say *_sampled_out.
             The same take with ":ref-stage-burst" keeps the first frames
             until the budget runs out (first come, first served)
+  faults    (S6c) fault injection, lab keys only, ":ref-stage" takes; the main
+            take must stay complete with every frame written in each:
+            busy      readbacks of frames 10..29 never finish: those windows
+                      give up (*_readback_busy), later frames are captured
+                      again (no slot leak)
+            retry     every readback busy 3 tries, the sampling budget of the
+                      sampling launch: the openings are not shortened by the
+                      retries (charged once, when accepted)
+            memory    the periodic memory poll reports 0 bytes: the main take
+                      refreshes on demand and completes
+            disk      the disk holds only the main frames plus 1 MiB: every
+                      main frame is written, the references yield
+            disk2     main frames + interval references + 1 MiB: the stage
+                      window yields before the interval
   budget    ReferenceQueueMiB=1, ":ref-burst": references are skipped with reason
             reference_queue_limit while every main frame is still written
   off       the same take without ":ref" has no reference field or file; with
@@ -313,6 +327,10 @@ def stage_checks(session, keys, n, truth_before, truths, truth_spark, output):
     check({r.get("referenceStatus") for r in index["frames"]} == {"no_selection"}, "a selected draw in the empty take")
     for r in index["frames"]:
         check_window(folder, r, "stage", stage_magic, truth_before, [truth_spark])
+    # Without a selected draw the plates are stale: only real changes keep a tile (S6c, M01).
+    spark_tiles = int(np.unique((np.argwhere(np.abs(truth_spark - truth_before).max(axis=-1) > 0) // 16), axis=0).shape[0])
+    empty_tiles = sorted({r["stageTiles"] for r in index["frames"]})
+    check(max(empty_tiles) <= spark_tiles, (empty_tiles, spark_tiles))
     control, control_record = cr.load_index(empty_path, with_record=True)
     empty, why = cr.empty_mask(control, control_record, (WIDTH, HEIGHT))
     check(empty is not None, why)
@@ -323,13 +341,15 @@ def stage_checks(session, keys, n, truth_before, truths, truth_spark, output):
     summary, rows = cr.compare_sequence(frames, empty=empty)
     labelled = {c["cause"] for row in rows for c in row["causes"]}
     check(plain == {"原因待定"}, plain)
-    check(labelled == {"与指定空场样本的变化区域重叠"}, labelled)
+    check(labelled == {"原因待定"}, labelled)
+    check(all("与指定空场样本的变化区域重叠" in r["verdict"] and "未解释差异" in r["verdict"] for r in rows), "overlap note")
     check(summary["framesWithDifferences"] == plain_summary["framesWithDifferences"], "the sample hid a difference")
     for r in rows:
         for kind, result in r["references"].items():
             check(result["emptyOverlap"]["raw"] == raw[r["index"]][kind] == result["badPixels"], "raw counts changed")
     cr.write_report(frames[:4], *cr.compare_sequence(frames[:4], empty=empty), output / "report-stage-empty", empty=empty)
-    out["empty"] = {"frames": len(index["frames"]), "maskPixels": empty["pixels"], "causesWithout": sorted(plain),
+    out["empty"] = {"frames": len(index["frames"]), "maskPixels": empty["pixels"], "stageTiles": empty_tiles,
+                    "sparkTiles": spark_tiles, "causesWithout": sorted(plain),
                     "causesWith": sorted(labelled), "glowTakeRefused": refusal,
                     "framesWithDifferences": len(summary["framesWithDifferences"])}
     return out
@@ -346,24 +366,31 @@ def sampling_checks(session, keys, n, head):
     stride, stage_stride = index["referenceFinalStride"], index["stageFinalStride"]
     interval = [r["index"] for r in rows if "referenceFile" in r]
     stage = [r["index"] for r in rows if "stageFile" in r]
-    check(stride > 1 and stage_stride >= stride, (stride, stage_stride))
+    power = lambda v: v > 0 and v & (v - 1) == 0
+    check(stride > 1 and power(stride) and power(stage_stride) and stage_stride >= stride, (stride, stage_stride))
     interval_head, stage_head = index["referenceIntervalHead"], index["stageHead"]
     check(0 < stage_head <= interval_head <= head, (stage_head, interval_head, head))
     check(all(i in interval for i in range(interval_head)), f"the opening was thinned: {interval[:head]}")
-    check(all(i < interval_head or (i >= head and (i - head) % stride == 0) for i in interval),
-          "an interval reference is off the grid")
-    check(all(i < stage_head or (i >= head and (i - head) % stage_stride == 0) for i in stage),
-          "a stage window is off the grid")
-    check(max(stage) >= head, "the stage window covers only the opening")
+    check(all(i in stage for i in range(stage_head)), f"the stage opening was thinned: {stage[:head]}")
+    # Grid origin at frame 0 (S6c): no gap between a window's opening and its grid.
+    check(all(i < interval_head or i % stride == 0 for i in interval), "an interval reference is off the grid")
+    check(all(i < stage_head or i % stage_stride == 0 for i in stage), "a stage window is off the grid")
+    # The interval has priority in the shared budget (S6c, I02): once it fills the budget the stage
+    # window only gets room after the interval grid doubles, so late stage coverage is not guaranteed.
+    check(any(i >= head for i in stage), f"no stage window after the opening: {stage}")
+    # Planned stage samples lie on the interval grid; actual pairs are checked per Present.
     check(set(stage) <= set(interval), "a stage window without an interval reference on the same Present")
     check(max(interval) >= n - stride, f"the tail is not covered: last {max(interval)} of {n}, stride {stride}")
     reasons = sorted({(r["referenceStatus"], r["referenceReason"]) for r in rows if "referenceFile" not in r})
     check(("skipped", "reference_sampled_out") in reasons, reasons)
     stage_reasons = sorted({(r["stageStatus"], r["stageReason"]) for r in rows if "stageFile" not in r})
-    check(index["referencePeakQueueBytes"] <= 8 << 20 and index["stagePeakQueueBytes"] <= 3 << 20,
+    # The stage window is capped at a quarter of the reference budget whatever the profile asks (S6c, I04).
+    check(index["stageQueueBytes"] == 2 << 20, index["stageQueueBytes"])
+    check(index["referencePeakQueueBytes"] <= 8 << 20 and index["stagePeakQueueBytes"] <= 2 << 20,
           (index["referencePeakQueueBytes"], index["stagePeakQueueBytes"]))
     gaps = [b - a for a, b in zip(interval, interval[1:])]
     out["sampled"] = {"interval": len(interval), "stage": len(stage), "pairs": len(set(stage) & set(interval)),
+                      "intervalFrames": interval, "stageFrames": stage,
                       "intervalHead": interval_head, "stageHead": stage_head,
                       "stride": stride, "stageStride": stage_stride, "maxGapFrames": max(gaps),
                       "lastInterval": max(interval), "lastStage": max(stage), "thinned": index["referenceThinned"],
@@ -376,10 +403,81 @@ def sampling_checks(session, keys, n, head):
     run = next((k for k in range(len(burst)) if burst[k] != k), len(burst))
     # A frame retired after recording, once the writer has drained the queue, may fit again.
     check(run >= 6 and len(burst) < n, f"continuous references do not start as one run: {burst}")
-    check(all(r["referenceReason"] == "reference_queue_limit" for r in index["frames"] if "referenceFile" not in r),
-          "a continuous take skipped for another reason")
+    check(all(r["referenceReason"] in ("reference_queue_limit", "reference_readback_busy")
+              for r in index["frames"] if "referenceFile" not in r), "a continuous take skipped for another reason")
     out["continuous"] = {"interval": len(burst), "leadingRun": run, "afterRun": burst[run:],
                          "stage": sum("stageFile" in r for r in index["frames"])}
+    return out
+
+
+def complete_take(session, index, n):
+    check(index.get("status") == "complete", (index.get("status"), index.get("fault")))
+    rows = index["frames"]
+    check(len(rows) == n and [r["index"] for r in rows] == list(range(n)), "a main frame is missing")
+    check(all((session.folder / r["file"]).is_file() for r in rows), "a main frame file is missing")
+    return rows
+
+
+def fault_checks(output, exe, args, sampled):
+    out = {}
+    n = 48
+    with launch(output / "faults-busy", exe, args.reshade, args.addon, "TestReferenceBusy=3,10,20,0\n") as session:
+        crack, smoke = identity_keys(session)
+        _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref-stage", seconds=120)
+        rows = complete_take(session, index, n)
+        check("busy:3,10,20,0" in index.get("testFaults", ""), index.get("testFaults"))
+        stuck = [r for r in rows if 10 <= r["index"] < 30]
+        # Stuck readbacks hold their ring slots until they give up, so some frames find the ring full.
+        reasons = sorted({(r["referenceReason"], r["stageReason"]) for r in stuck})
+        check(all(i in ("reference_readback_busy", "reference_ring_full") and j in ("stage_readback_busy", "stage_ring_full")
+                  for i, j in reasons) and ("reference_readback_busy", "stage_readback_busy") in reasons, reasons)
+        later = [r["index"] for r in rows if r["index"] >= 30 and "referenceFile" in r and "stageFile" in r]
+        check(len(later) >= 10, f"references did not come back after the stuck readbacks: {later}")
+        out["busy"] = {"frames": len(rows), "stuckFrames": len(stuck), "reasons": reasons, "capturedAfter": len(later),
+                       "missedSlots": index.get("missedSlots")}
+
+    with launch(output / "faults-retry", exe, args.reshade, args.addon,
+                "ReferenceQueueMiB=8\nStageQueueMiB=3\nReferenceHeadFrames=6\nTestReferenceBusy=3,0,120,3\n") as session:
+        crack, smoke = identity_keys(session)
+        _, index, _ = session.request(0, f":generic-manual60:120:{crack},{smoke}:ref-stage", seconds=120)
+        rows = complete_take(session, index, 120)
+        heads = (index["referenceIntervalHead"], index["stageHead"])
+        gave_up = sum(r.get("referenceReason") == "reference_readback_busy" or
+                      r.get("stageReason") == "stage_readback_busy" for r in rows)
+        # Retries never shorten an opening: it is charged once, when a reference is accepted.
+        check(heads[0] >= sampled["intervalHead"] and heads[1] >= sampled["stageHead"],
+              (heads, sampled["intervalHead"], sampled["stageHead"]))
+        out["retry"] = {"intervalHead": heads[0], "stageHead": heads[1],
+                        "baseline": [sampled["intervalHead"], sampled["stageHead"]], "gaveUp": gave_up}
+
+    with launch(output / "faults-memory", exe, args.reshade, args.addon, "TestStaleMemory=1\n") as session:
+        crack, smoke = identity_keys(session)
+        _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref-stage", seconds=120)
+        rows = complete_take(session, index, n)
+        out["memory"] = {"frames": len(rows), "interval": sum("referenceFile" in r for r in rows),
+                         "stage": sum("stageFile" in r for r in rows), "testFaults": index.get("testFaults")}
+
+    # Disk: the sizes of this deterministic scene first, then nearly full disks.
+    with launch(output / "faults-size", exe, args.reshade, args.addon) as session:
+        crack, smoke = identity_keys(session)
+        _, index, _ = session.request(0, f":generic-manual60:24:{crack},{smoke}:ref-stage", seconds=120)
+        rows = complete_take(session, index, 24)
+        main = sum(r["bytes"] for r in rows)
+        interval = sum(r.get("referenceBytes", 0) for r in rows)
+    mib = lambda b: -(-b // (1 << 20))
+    for name, headroom in (("disk", mib(main) + 1), ("disk2", mib(main + interval) + 1)):
+        with launch(output / f"faults-{name}", exe, args.reshade, args.addon, f"TestDiskHeadroomMiB={headroom}\n") as session:
+            crack, smoke = identity_keys(session)
+            _, index, _ = session.request(0, f":generic-manual60:24:{crack},{smoke}:ref-stage", seconds=120)
+            rows = complete_take(session, index, 24)
+            disk = lambda key, reason: sum(r.get(key) == reason for r in rows)
+            kept = (sum("referenceFile" in r for r in rows), sum("stageFile" in r for r in rows))
+            out[name] = {"headroomMiB": headroom, "mainBytes": main, "intervalKept": kept[0], "stageKept": kept[1],
+                         "intervalDisk": disk("referenceReason", "reference_disk_reserve"),
+                         "stageDisk": disk("stageReason", "stage_disk_reserve")}
+            check(out[name]["stageDisk"] > 0, out[name])
+            if name == "disk2":
+                check(kept[0] > kept[1] and out[name]["stageDisk"] > out[name]["intervalDisk"], out[name])
     return out
 
 
@@ -463,6 +561,8 @@ def main():
                 "ReferenceQueueMiB=8\nStageQueueMiB=3\nReferenceHeadFrames=6\n") as session:
         crack, smoke = identity_keys(session)
         results["sampling"] = sampling_checks(session, f"{crack},{smoke}", 120, 6)
+
+    results["faults"] = fault_checks(output, exe, args, results["sampling"]["sampled"])
 
     with launch(output / "budget", exe, args.reshade, args.addon, "ReferenceQueueMiB=1\n") as session:
         folder = session.folder

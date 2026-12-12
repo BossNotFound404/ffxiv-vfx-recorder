@@ -42,8 +42,22 @@ def timeline(frames, freq, key, name):
             name + "Last": {"index": seen[-1]["index"], "ms": ms(seen[-1])},
             name + "LastToEndMs": round(ms(frames[-1]) - ms(seen[-1]), 1),
             name + "LongestUnobservedMs": round(max(spans), 1),
-            name + "ObservedInThirds": [sum(1 for f in seen if k * len(frames) // 3 <= f["index"] < (k + 1) * len(frames) // 3)
+            # By time third of the take, not by frame number.
+            name + "ObservedInThirds": [sum(1 for f in seen if min(2, int(ms(f) * 3 // max(ms(frames[-1]), 1))) == k)
                                         for k in range(3)]}
+
+
+def missed_by_time(frames, freq, last_ms=None):
+    """Missed 60 Hz slots (scheduleSlot gaps), by time: thirds of the take, or its last `last_ms`."""
+    t0, t1 = frames[0]["qpc"], frames[-1]["qpc"]
+    span = max(t1 - t0, 1)
+    if last_ms is not None:
+        return sum(b["scheduleSlot"] - a["scheduleSlot"] - 1 for a, b in zip(frames, frames[1:])
+                   if (t1 - b["qpc"]) * 1000 / freq <= last_ms)
+    out = [0, 0, 0]
+    for a, b in zip(frames, frames[1:]):
+        out[min(2, (b["qpc"] - t0) * 3 // span)] += b["scheduleSlot"] - a["scheduleSlot"] - 1
+    return out
 
 
 def take_stats(folder, index, seconds):
@@ -58,12 +72,14 @@ def take_stats(folder, index, seconds):
     out = {"status": index["status"], "frames": len(frames), "recordSeconds": round(seconds, 2),
            "missedSlots": index["sampleGrid"]["missedSlots"],
            "maxSampleGapMs": round(max(gaps), 2), "medianSampleGapMs": round(statistics.median(gaps), 2),
-           "sampleRateHz": round(1000 / statistics.median(gaps), 1),
-           # Missed main slots by time: where on the take the 60 Hz grid was not met.
-           "lateSamplesInThirds": [sum(1 for k, g in enumerate(gaps) if g > 25 and j * len(gaps) // 3 <= k < (j + 1) * len(gaps) // 3)
-                                   for j in range(3)],
-           "lateSamplesLastSecond": sum(1 for g in gaps[-60:] if g > 25),
-           "presentRateHz": round(1000 / statistics.median(present_gaps), 1) if present_gaps else None,
+           # Typical rate (median gap) and mean rate over the whole take (S6c, M04).
+           "sampleRateTypicalHz": round(1000 / statistics.median(gaps), 1),
+           "sampleRateMeanHz": round((len(frames) - 1) / (sum(gaps) / 1000), 2),
+           # Actual missed slots (scheduleSlot gaps) by time third of the take, and in its last second.
+           "missedSlotsInThirds": missed_by_time(frames, freq),
+           "missedSlotsLastSecond": missed_by_time(frames, freq, last_ms=1000),
+           "presentRateTypicalHz": round(1000 / statistics.median(present_gaps), 1) if present_gaps else None,
+           "presentRateMeanHz": round((len(presents) - 1) / (sum(present_gaps) / 1000), 1) if present_gaps else None,
            "maxPresentGapMs": round(max(present_gaps), 2) if present_gaps else None,
            "mainBytes": main_bytes, "referenceBytes": ref_bytes, "stageBytes": stage_bytes,
            "spill": index.get("writerMode"), "spillReason": index.get("spillReason")}

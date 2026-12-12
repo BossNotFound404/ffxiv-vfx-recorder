@@ -161,8 +161,12 @@ def _summary(masks, error, active):
 
 ABSENT_ZH = {"sampled_out": "主动抽样跳过", "budget": "预算不足", "no_selection": "无选中绘制",
              "no_stage_draw": "窗口内无规则 C 绘制", "incomparable": "不可比", "multiple_targets": "多目标不可比",
-             "write_failed": "写入失败", "read_failed": "回读失败", "skipped": "跳过", "not_requested": "未请求"}
-MISSING_KINDS = ("sampled_out", "budget", "write_failed", "read_failed", "skipped")
+             "write_failed": "写入失败", "read_failed": "回读失败", "readback_busy": "回读未及时完成（让路主帧）",
+             "not_contained": "阶段窗口不含选中绘制的目标", "setup_failed": "参考初始化失败",
+             "unreadable": "参考文件无法读取", "nonfinite": "参考含非有限值",
+             "skipped": "跳过", "not_requested": "未请求"}
+MISSING_KINDS = ("sampled_out", "budget", "write_failed", "read_failed", "readback_busy", "setup_failed",
+                 "unreadable", "nonfinite", "skipped")
 
 
 def absent_category(status, reason):
@@ -171,14 +175,21 @@ def absent_category(status, reason):
     if status in ("", None):
         return "not_requested"
     if status == "incomparable":
-        return "multiple_targets" if "multiple_targets" in reason else "incomparable"
+        if "multiple_targets" in reason:
+            return "multiple_targets"
+        return "not_contained" if "does_not_contain_selection" in reason else "incomparable"
     if status == "skipped":
         if "sampled_out" in reason:
             return "sampled_out"
-        if any(k in reason for k in ("limit", "reserve", "ring_full")):
+        if "readback_busy" in reason:
+            return "readback_busy"
+        if any(k in reason for k in ("limit", "reserve", "ring_full", "yields_to_interval")):
             return "budget"
         if any(k in reason for k in ("read_failed", "copy_failed", "unrepresentable")):
             return "read_failed"
+        if any(k in reason for k in ("texture_failed", "shader_failed", "create_failed", "command_list_failed",
+                                     "deferred_context_failed", "counter_failed", "output_failed", "plates_unavailable")):
+            return "setup_failed"
         return "skipped"
     return status if status in ABSENT_ZH else "skipped"
 
@@ -208,14 +219,29 @@ def compare_frame(frame: FrameInput, tol=Tolerance()):
     if not frame.comparable:
         row.update(status="incomparable", reason=frame.reason or "参考画面不是来自同一有效目标", verdict="不可比")
         return row
+    try:
+        frame.gain, frame.emission   # the main layers; their failure is the frame's, not a window's
+    except (OSError, ValueError, KeyError) as error:
+        row.update(status="incomparable", reason=f"主数据无法读取：{error}", verdict="不可比")
+        return row
     for kind in ("interval", "stage"):
-        pair = getattr(frame, kind)
+        try:
+            pair = getattr(frame, kind)
+        except (OSError, ValueError, KeyError) as error:
+            # A missing or damaged file only removes this window (S6c, I06).
+            row["absent"][kind] = {"category": "unreadable", "label": ABSENT_ZH["unreadable"], "reason": str(error)}
+            continue
         if pair is None:
             category, reason = _absence(frame, kind)
             if category != "not_requested":
                 row["absent"][kind] = {"category": category, "label": ABSENT_ZH[category], "reason": reason}
             continue
         before, after = pair
+        if getattr(frame, kind + "_nonfinite", False) or not (np.isfinite(before).all() and np.isfinite(after).all()):
+            # Non-finite values would slip through the thresholds: never "without differences".
+            row["absent"][kind] = {"category": "nonfinite", "label": ABSENT_ZH["nonfinite"],
+                                   "reason": f"{kind}_nonfinite"}
+            continue
         masks, error, active, _ = classify(before, after, frame.gain, frame.emission, tol)
         result = _summary(masks, error, active)
         if frame.exported is not None and result["badPixels"] == 0:
@@ -259,7 +285,10 @@ def verdict(row):
         label = ref_label(row, kind)
         if result["badPixels"]:
             named = [c["cause"] for c in row.get("causes", []) if c["reference"] == kind and c["cause"] != "原因待定"]
-            parts.append(f"{label}检测到差异（{'、'.join(named)}）" if named else f"{label}内有未解释差异")
+            overlap = result.get("emptyOverlap")
+            note = (f"（其中 {overlap['overlap']} 像素与指定空场样本的变化区域重叠）"
+                    if overlap and overlap["overlap"] else "")
+            parts.append(f"{label}检测到差异（{'、'.join(named)}）{note}" if named else f"{label}内有未解释差异{note}")
         elif result.get("exported", {}).get("badPixels"):
             parts.append(f"{label}：导出文件检测到差异")
         else:
@@ -298,8 +327,9 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
             if empty is not None:
                 masks, _, _, _ = classify(before, after, frame.gain, frame.emission, tol)
                 bad = masks["missing"] | masks["extra"] | masks["mismatch"]
-                raw, shared = int(bad.sum()), int((bad & empty).sum())
-                overlap = {"raw": raw, "overlap": shared, "outside": raw - shared}
+                raw, shared = int(bad.sum()), int((bad & empty["mask"]).sum())
+                overlap = {"raw": raw, "overlap": shared, "outside": raw - shared,
+                           "overlapWithin1px": int((bad & empty["tolerant"]).sum())}
                 result["emptyOverlap"] = overlap
             position = order.index(frame.index)
             best = None
@@ -318,15 +348,13 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
             elif frame.affine_mismatch and result["classes"]["mismatch"]["pixels"]:
                 found.append({"reference": kind, "cause": "疑似混合模型误差",
                               "evidence": "录制时灰底板检查也报告不一致，且差异落在图层改动的位置"})
-            elif overlap and overlap["overlap"] == overlap["raw"]:
-                found.append({"reference": kind, "cause": "与指定空场样本的变化区域重叠",
-                              "evidence": f"原始差异 {overlap['raw']} 像素全部落在操作者指定的空场样本也变化的区域；"
-                                          "这只说明位置重叠，原始差异照常计入"})
             else:
                 evidence = "只能确定差异的位置和大小；漏选、混合模型或其他原因需要另外的证据"
                 if overlap and overlap["overlap"]:
+                    # Overlap is a location, not an attribution: the cause stays open (S6c, M02).
                     evidence = (f"原始差异 {overlap['raw']} 像素，其中 {overlap['overlap']} 与指定空场样本的变化区域重叠，"
-                                f"{overlap['outside']} 不重叠；" + evidence)
+                                f"{overlap['outside']} 不重叠（放宽 1 像素时重叠 {overlap['overlapWithin1px']}）；"
+                                + evidence)
                 found.append({"reference": kind, "cause": "原因待定", "evidence": evidence})
         if found:
             hints[row["index"]] = found
@@ -335,7 +363,9 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
 
 def compare_sequence(frames, tol=Tolerance(), focus=(), empty=None):
     rows = [compare_frame(f, tol) for f in frames]
-    hints = cause_hints(frames, rows, tol, None if empty is None else empty["mask"])
+    if empty is not None and "tolerant" not in empty:
+        empty = dict(empty, tolerant=dilate(empty["mask"], 1))
+    hints = cause_hints(frames, rows, tol, empty)
     for row in rows:
         row["causes"] = hints.get(row["index"], [])
         if row["status"] == "compared":
@@ -365,7 +395,7 @@ def compare_sequence(frames, tol=Tolerance(), focus=(), empty=None):
         "framesWithDifferences": [r["index"] for r in flagged],
         "worst": [r["index"] for r in sorted(flagged, key=severity, reverse=True)[:5]],
         "blindSpots": blind_spots(rows),
-        "emptySample": None if empty is None else {k: v for k, v in empty.items() if k != "mask"},
+        "emptySample": None if empty is None else {k: v for k, v in empty.items() if k not in ("mask", "tolerant")},
         "sequenceOffset": (max(set(offsets), key=offsets.count)
                            if offsets and offsets.count(max(set(offsets), key=offsets.count)) * 2 > len(compared) else None),
     }
@@ -459,7 +489,7 @@ def write_report(frames, summary, rows, out, tol=Tolerance(), empty=None):
                   f"{e['frames']} 帧，样本中变化的像素 {e['pixels']}。与它重叠的差异只作标注，原始差异全部照常计入。", ""]
         if empty is not None:
             from PIL import Image
-            Image.fromarray((empty["mask"] * 255).astype(np.uint8)).save(out / "empty-sample-mask.png")
+            Image.fromarray((empty["mask"] * 255).astype(np.uint8)).save(out / "empty-sample-mask.png")   # raw, not widened
             lines += ["![指定空场样本的变化区域](empty-sample-mask.png)", ""]
     else:
         lines += ["没有指定空场样本：差异原因除有其他证据外一律为“原因待定”。", ""]
@@ -515,7 +545,7 @@ def _ranges(values):
 class IndexFrame:
     """One frame of a recording index, decoded lazily (full-target arrays are large)."""
 
-    def __init__(self, folder, row, width, height):
+    def __init__(self, folder, row, width, height, stage_source="rule_c"):
         self.folder, self.row, self.width, self.height = folder, row, width, height
         self.index, self.present = row["index"], row.get("present")
         status = row.get("referenceStatus", "")
@@ -524,7 +554,9 @@ class IndexFrame:
         self.comparable, self.reason, self.missing, self.stage_note = True, "", "", ""
         self.interval_status, self.interval_reason = status, row.get("referenceReason", "")
         self.stage_status, self.stage_reason = row.get("stageStatus", ""), row.get("stageReason", "")
-        self.stage_source = "rule_c"
+        self.stage_source = stage_source
+        self.interval_nonfinite = bool(row.get("referenceNonFinite", False))
+        self.stage_nonfinite = bool(row.get("stageNonFinite", False))
         self.affine_mismatch = bool(row.get("affineMismatch", False))
         self.exported = None
         self._captured = status == "captured" and "referenceFile" in row
@@ -532,23 +564,25 @@ class IndexFrame:
 
     @property
     def gain(self):
-        return _lazy(("layers", self.folder, self.index), self._layers)[0]
+        return _lazy(("layers", str(self.folder / self.row["file"])), self._layers)[0]
 
     @property
     def emission(self):
-        return _lazy(("layers", self.folder, self.index), self._layers)[1]
+        return _lazy(("layers", str(self.folder / self.row["file"])), self._layers)[1]
 
     @property
     def interval(self):
         if not self._captured:
             return None
-        return _lazy(("reference", self.folder, self.index), self._reference)
+        # Keyed by file, never by frame number: two takes in one folder share
+        # frame numbers (S6c, I05).
+        return _lazy(("reference", str(self.folder / self.row["referenceFile"])), self._reference)
 
     @property
     def stage(self):
         if not self._stage:
             return None
-        return _lazy(("stage", self.folder, self.index), self._stage_window)
+        return _lazy(("stage", str(self.folder / self.row["stageFile"])), self._stage_window)
 
     def _stage_window(self):
         import raw_pack
@@ -616,7 +650,8 @@ def load_index(path, with_record=False):
     if record.get("referenceMode") != "selected_interval":
         raise ValueError("this recording was made without the same-frame reference")
     w, h = record["fullTargetWidth"], record["fullTargetHeight"]
-    frames = [IndexFrame(path.parent, row, w, h) for row in record["frames"]]
+    source = "rule_c" if record.get("stageMode") else "none"
+    frames = [IndexFrame(path.parent, row, w, h, source) for row in record["frames"]]
     return (frames, record) if with_record else frames
 
 
@@ -643,7 +678,7 @@ def empty_mask(frames, record, size, tol=Tolerance()):
         used += 1
     if not used:
         return None, "指定空场样本没有可用的阶段窗口帧"
-    return {"mask": dilate(mask, 1), "frames": used, "pixels": int(mask.sum()),
+    return {"mask": mask, "tolerant": dilate(mask, 1), "frames": used, "pixels": int(mask.sum()),
             "checked": "尺寸、参考类型、有效帧、无选中绘制", "designated": True}, ""
 
 

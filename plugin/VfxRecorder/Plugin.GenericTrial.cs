@@ -218,14 +218,14 @@ public sealed partial class Plugin
                 changed = true;
             }
             bool continuous = shortcutSettings.ReferenceContinuousDiagnostic;
-            if (ImGui.Checkbox("诊断：参考逐帧连续采集（只适合几秒的短段，用来找一闪而过的辉光；之后的帧不再有参考）", ref continuous))
+            if (ImGui.Checkbox("诊断：参考逐帧尝试（只适合几秒的短段，用来找一闪而过的辉光；预算不足时会出现缺口）", ref continuous))
             {
                 shortcutSettings.ReferenceContinuousDiagnostic = continuous;
                 FanSequenceBridge.ContinuousRequested = continuous;
                 changed = true;
             }
             if (!continuous)
-                WrappedPresetText("参考按时间抽样：开头 0.5 秒逐帧，之后均匀分布到整段；两次参考之间的变化无法核对。");
+                WrappedPresetText("参考按时间抽样：开头最多连续保留约 0.5 秒（实际长度受参考预算影响），之后按间隔抽样；两次参考之间的变化无法核对。");
             ImGui.Unindent();
         }
         if (h264 || prores) DrawFfmpegSetting();

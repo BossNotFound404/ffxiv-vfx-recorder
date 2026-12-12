@@ -390,6 +390,20 @@ uint64_t stage_queue_bytes = fan_reference_default_queue_bytes / 4;
 // Sampled references keep every frame of the opening (0.5 s at 60 Hz), then
 // thin out evenly (ReferenceHeadFrames in a lab profile).
 unsigned reference_head_frames = 30;
+// Fault injection for the offline fixture only (lab profile keys; never set by
+// the plugin). Every take that used one says so in its index ("testFaults").
+struct reference_test_faults {
+    // TestReferenceBusy=mask,first,count,attempts: the readback of the windows in
+    // mask (1 interval, 2 stage) of frames [first, first+count) reports busy for
+    // `attempts` tries (0: forever).
+    unsigned busy_mask = 0, busy_first = 0, busy_count = 0, busy_attempts = 0;
+    // TestStaleMemory=1: the periodic memory poll reports a stale 32 MiB.
+    bool stale_memory = false;
+    // TestDiskHeadroomMiB=n: the writer sees the disk as reserve + n MiB minus
+    // the bytes this take has written.
+    uint64_t disk_headroom = 0;
+    bool any() const { return busy_mask || stale_memory || disk_headroom; }
+} reference_test;
 // Lab only (ReferenceDiskReserveGiB): extra free space a reference write must
 // leave, to exercise the disk-yield path without filling a real disk.
 uint64_t reference_disk_extra_reserve = 0;
@@ -678,6 +692,41 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
                 stage_queue = uint64_t(number) * 1024 * 1024;
             } else {
                 reference_head = number;
+            }
+            continue;
+        }
+        if (_wcsicmp(key.c_str(), L"TestReferenceBusy") == 0 || _wcsicmp(key.c_str(), L"TestStaleMemory") == 0 ||
+            _wcsicmp(key.c_str(), L"TestDiskHeadroomMiB") == 0) {
+            const auto value = trim_profile(text.substr(equals + 1));
+            std::array<unsigned, 4> numbers{};
+            size_t count = 0;
+            unsigned number = 0;
+            bool digits = false;
+            for (const auto c : std::wstring(value) + L",") {
+                if (c == L',') {
+                    if (!digits || count == numbers.size()) return {};
+                    numbers[count++] = number;
+                    number = 0;
+                    digits = false;
+                } else if (c >= L'0' && c <= L'9' && number <= 100000000) {
+                    number = number * 10 + unsigned(c - L'0');
+                    digits = true;
+                } else {
+                    return {};
+                }
+            }
+            if (_wcsicmp(key.c_str(), L"TestReferenceBusy") == 0) {
+                if (count != 4 || !numbers[0] || numbers[0] > 3) return {};
+                reference_test.busy_mask = numbers[0];
+                reference_test.busy_first = numbers[1];
+                reference_test.busy_count = numbers[2];
+                reference_test.busy_attempts = numbers[3];
+            } else if (_wcsicmp(key.c_str(), L"TestStaleMemory") == 0) {
+                if (count != 1 || numbers[0] > 1) return {};
+                reference_test.stale_memory = numbers[0] == 1;
+            } else {
+                if (count != 1 || !numbers[0]) return {};
+                reference_test.disk_headroom = uint64_t(numbers[0]) << 20;
             }
             continue;
         }

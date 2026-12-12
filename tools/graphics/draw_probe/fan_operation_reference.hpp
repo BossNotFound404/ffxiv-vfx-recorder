@@ -40,6 +40,9 @@ struct fan_reference_payload {
     const char *reason = nullptr;
     unsigned slot = fan_reference_ring_size, tiles = 0;   // ring size: no slot
     bool staged = false, nonfinite = false, accounted = false;
+    // Retire attempts that found this window's readback still busy, and the
+    // fixture's injected busy tries (TestReferenceBusy).
+    unsigned waits = 0, test_busy_tries = 0;
     size_t byte_count = 0;
     std::unique_ptr<char[]> bytes;
 };
@@ -76,7 +79,11 @@ void main(uint3 pixel : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane
         a = after.Load(int3(pixel.xy, 0)).rgb;
         const float4 e = emission.Load(int3(pixel.xy, 0));
         const float4 g = gain.Load(int3(pixel.xy, 0));
-#ifdef GENERIC_AFFINE
+#if defined(NO_PLATES)
+        // A window without a selected draw this frame: the private plates hold
+        // nothing of this frame, so only real changes keep a tile.
+        const bool recorded = false;
+#elif defined(GENERIC_AFFINE)
         const bool recorded = any(e.rgb != 0) || any(g.rgb - e.rgb != 1);
 #else
         const bool recorded = any(e != float4(0, 0, 0, 1)) || any(g != float4(1, 1, 1, 1));
@@ -98,7 +105,7 @@ void main(uint3 pixel : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane
 
 struct fan_reference_slot {
     ComPtr<ID3D11Buffer> packed, status, staging;
-    ComPtr<ID3D11CommandList> pack;
+    ComPtr<ID3D11CommandList> pack, pack_plain;   // with / without the private plates
     bool busy = false;
 };
 
@@ -154,13 +161,19 @@ struct fan_reference_gpu {
             FAILED(device->CreateShaderResourceView(before.Get(), &srv, &before_view)) ||
             FAILED(device->CreateShaderResourceView(after.Get(), &srv, &after_view)))
             return "reference_copy_texture_failed";
-        ComPtr<ID3DBlob> bytecode;
-        ComPtr<ID3D11ComputeShader> shader;
+        ComPtr<ID3DBlob> bytecode, plain_bytecode;
+        ComPtr<ID3D11ComputeShader> shader, plain_shader;
         const D3D_SHADER_MACRO generic_macros[] = {{"GENERIC_AFFINE", "1"}, {nullptr, nullptr}};
+        const D3D_SHADER_MACRO plain_macros[] = {{"NO_PLATES", "1"}, {nullptr, nullptr}};
         if (FAILED(D3DCompile(fan_reference_pack_shader, sizeof(fan_reference_pack_shader) - 1, "fan_reference_pack",
                               generic ? generic_macros : nullptr, nullptr, "main", "cs_5_0",
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, nullptr)) ||
-            FAILED(device->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, &shader)))
+            FAILED(device->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, &shader)) ||
+            FAILED(D3DCompile(fan_reference_pack_shader, sizeof(fan_reference_pack_shader) - 1, "fan_reference_pack_plain",
+                              plain_macros, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &plain_bytecode,
+                              nullptr)) ||
+            FAILED(device->CreateComputeShader(plain_bytecode->GetBufferPointer(), plain_bytecode->GetBufferSize(), nullptr,
+                                               &plain_shader)))
             return "reference_pack_shader_failed";
         const UINT tiles_x = (desc.Width + 15) / 16, tiles_y = (desc.Height + 15) / 16;
         tile_capacity = tiles_x * tiles_y;
@@ -191,19 +204,22 @@ struct fan_reference_gpu {
             if (FAILED(device->CreateUnorderedAccessView(slot.packed.Get(), &uav, &counter))) return "reference_counter_failed";
             uav.Buffer.NumElements = buffer.ByteWidth / 4;
             if (FAILED(device->CreateUnorderedAccessView(slot.packed.Get(), &uav, &output))) return "reference_output_failed";
-            const UINT zeros[4]{};
-            deferred_context->ClearUnorderedAccessViewUint(counter.Get(), zeros);
-            deferred_context->CSSetShader(shader.Get(), nullptr, 0);
-            deferred_context->CSSetShaderResources(0, 4, views);
-            deferred_context->CSSetUnorderedAccessViews(0, 1, output.GetAddressOf(), nullptr);
-            deferred_context->Dispatch(tiles_x, tiles_y, 1);
-            ID3D11UnorderedAccessView *none = nullptr;
-            ID3D11ShaderResourceView *no_views[4]{};
-            deferred_context->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
-            deferred_context->CSSetShaderResources(0, 4, no_views);
-            const D3D11_BOX first_bytes{0, 0, 0, fan_reference_status_bytes, 1, 1};
-            deferred_context->CopySubresourceRegion(slot.status.Get(), 0, 0, 0, 0, slot.packed.Get(), 0, &first_bytes);
-            if (FAILED(deferred_context->FinishCommandList(FALSE, &slot.pack))) return "reference_command_list_failed";
+            for (const bool plates : {true, false}) {
+                auto &list = plates ? slot.pack : slot.pack_plain;
+                const UINT zeros[4]{};
+                deferred_context->ClearUnorderedAccessViewUint(counter.Get(), zeros);
+                deferred_context->CSSetShader(plates ? shader.Get() : plain_shader.Get(), nullptr, 0);
+                deferred_context->CSSetShaderResources(0, 4, views);
+                deferred_context->CSSetUnorderedAccessViews(0, 1, output.GetAddressOf(), nullptr);
+                deferred_context->Dispatch(tiles_x, tiles_y, 1);
+                ID3D11UnorderedAccessView *none = nullptr;
+                ID3D11ShaderResourceView *no_views[4]{};
+                deferred_context->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
+                deferred_context->CSSetShaderResources(0, 4, no_views);
+                const D3D11_BOX first_bytes{0, 0, 0, fan_reference_status_bytes, 1, 1};
+                deferred_context->CopySubresourceRegion(slot.status.Get(), 0, 0, 0, 0, slot.packed.Get(), 0, &first_bytes);
+                if (FAILED(deferred_context->FinishCommandList(FALSE, &list))) return "reference_command_list_failed";
+            }
         }
         ready = true;
         return nullptr;
