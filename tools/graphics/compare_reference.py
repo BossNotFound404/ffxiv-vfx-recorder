@@ -162,12 +162,12 @@ def _summary(masks, error, active):
 import struct as _struct
 import zlib as _zlib
 # Every way reading a file can fail: missing, truncated, corrupt compression, wrong identity.
-READ_ERRORS = (OSError, ValueError, KeyError, _struct.error, _zlib.error)
+READ_ERRORS = (OSError, ValueError, KeyError, TypeError, _struct.error, _zlib.error)
 
 ABSENT_ZH = {"sampled_out": "主动抽样跳过", "budget": "预算不足", "no_selection": "无选中绘制",
              "no_stage_draw": "窗口内无规则 C 绘制", "incomparable": "不可比", "multiple_targets": "多目标不可比",
              "write_failed": "写入失败", "read_failed": "回读失败", "readback_busy": "回读未及时完成（让路主帧）",
-             "not_contained": "阶段窗口不含选中绘制的目标", "setup_failed": "参考初始化失败",
+             "not_contained": "阶段窗口未完整包含选中绘制", "setup_failed": "参考初始化失败",
              "unreadable": "参考文件无法读取", "nonfinite": "参考含非有限值",
              "skipped": "跳过", "not_requested": "未请求"}
 MISSING_KINDS = ("sampled_out", "budget", "write_failed", "read_failed", "readback_busy", "setup_failed",
@@ -188,7 +188,7 @@ def absent_category(status, reason):
             return "sampled_out"
         if "readback_busy" in reason:
             return "readback_busy"
-        if any(k in reason for k in ("limit", "reserve", "ring_full", "yields_to_interval")):
+        if any(k in reason for k in ("limit", "reserve", "ring_full", "yields_to_interval", "reclaimed")):
             return "budget"
         if any(k in reason for k in ("read_failed", "copy_failed", "unrepresentable")):
             return "read_failed"
@@ -328,7 +328,15 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
                     found.append({"reference": kind, "cause": "导出损失",
                                   "evidence": "用录制图层重组一致，用导出文件解出的图层重组不一致"})
                 continue
-            before, after = getattr(frame, kind)
+            try:
+                # Read again (the cache may have evicted it); a file that fails now only
+                # leaves the cause open (S6e, I04).
+                before, after = getattr(frame, kind)
+                frame.gain, frame.emission
+            except READ_ERRORS as error:
+                found.append({"reference": kind, "cause": "原因待定",
+                              "evidence": f"复核时数据无法再次读取（{error}），未做进一步判断"})
+                continue
             overlap = None
             if empty is not None:
                 masks, _, _, _ = classify(before, after, frame.gain, frame.emission, tol)
@@ -511,7 +519,11 @@ def write_report(frames, summary, rows, out, tol=Tolerance(), empty=None):
             if not result["badPixels"]:
                 continue
             name = f"frame-{index:06}-{kind}.png"
-            scale = triptych(by_index[index], kind, out / name, tol)
+            try:
+                scale = triptych(by_index[index], kind, out / name, tol)
+            except READ_ERRORS as error:
+                scale = None   # the verdict stands; only the picture is missing (S6e, I04)
+                picture_error = str(error)
             parts = [f"{CLASS_ZH[c]} {result['classes'][c]['pixels']} 像素（范围 {result['classes'][c]['bbox']}）"
                      for c in CLASSES if result["classes"][c]["pixels"]]
             overlap = result.get("emptyOverlap")
@@ -521,7 +533,8 @@ def write_report(frames, summary, rows, out, tol=Tolerance(), empty=None):
                       *([f"与指定空场样本的变化区域：原始 {overlap['raw']}、重叠 {overlap['overlap']}、"
                          f"不重叠 {overlap['outside']} 像素。"] if overlap else []),
                       "原因：" + "；".join(f"{c['cause']}（{c['evidence']}）" for c in row["causes"] if c["reference"] == kind),
-                      f"热度图满量程 {scale:.4f}。", "", f"![]({name})", ""]
+                      *([f"热度图满量程 {scale:.4f}。", "", f"![]({name})"] if scale is not None else
+                        [f"图片无法生成：数据无法再次读取（{picture_error}）。"]), ""]
     lines += ["## 看不到的部分", ""]
     for kind, by in summary.get("absentByReference", {}).items():
         name = "选中区间" if kind == "interval" else "阶段窗口"
@@ -571,31 +584,42 @@ class IndexFrame:
         self._captured = status == "captured"
         self._stage = self.stage_status == "captured"
 
+    def _file(self, field, what):
+        """The index's file name for `field`; a missing or non-string name is a read error."""
+        name = self.row.get(field)
+        if not isinstance(name, str) or not name:
+            raise KeyError(f"索引声明{what}已采集，但文件名缺失或无效") if name is None else \
+                TypeError(f"索引中{what}的文件名不是有效字符串：{name!r}")
+        return self.folder / name
+
+    def _key(self, kind, path):
+        # Keyed by file, size and the identity the file must carry (S6c I05, S6d, S6e):
+        # a cached payload is never handed to another frame or another target size.
+        return (kind, str(path), self.width, self.height, self.index, self.present)
+
     @property
     def gain(self):
-        return _lazy(("layers", str(self.folder / self.row["file"]), self.index, self.present), self._layers)[0]
+        path = self._file("file", "主帧")
+        return _lazy(self._key("layers", path), self._layers)[0]
 
     @property
     def emission(self):
-        return _lazy(("layers", str(self.folder / self.row["file"]), self.index, self.present), self._layers)[1]
+        path = self._file("file", "主帧")
+        return _lazy(self._key("layers", path), self._layers)[1]
 
     @property
     def interval(self):
         if not self._captured:
             return None
-        # Keyed by file and the identity the file must carry (S6c I05, S6d): a cached
-        # payload is never handed to another frame.
-        if "referenceFile" not in self.row:
-            raise KeyError("索引声明区间参考已采集，但缺少文件名")
-        return _lazy(("reference", str(self.folder / self.row["referenceFile"]), self.index, self.present), self._reference)
+        path = self._file("referenceFile", "区间参考")
+        return _lazy(self._key("reference", path), self._reference)
 
     @property
     def stage(self):
         if not self._stage:
             return None
-        if "stageFile" not in self.row:
-            raise KeyError("索引声明阶段参考已采集，但缺少文件名")
-        return _lazy(("stage", str(self.folder / self.row["stageFile"]), self.index, self.present), self._stage_window)
+        path = self._file("stageFile", "阶段参考")
+        return _lazy(self._key("stage", path), self._stage_window)
 
     def _stage_window(self):
         import raw_pack
@@ -619,12 +643,14 @@ _ORDER = []
 
 
 def _lazy(key, load, keep=8):
-    if key not in _CACHE:
-        _CACHE[key] = load()
-        _ORDER.append(key)
-        while len(_ORDER) > keep:
-            _CACHE.pop(_ORDER.pop(0), None)
-    return _CACHE[key]
+    if key in _CACHE:
+        return _CACHE[key]
+    value = load()
+    _CACHE[key] = value
+    _ORDER.append(key)
+    while len(_ORDER) > keep:
+        _CACHE.pop(_ORDER.pop(0), None)
+    return value
 
 
 REF_MAGIC, STAGE_MAGIC, REF_EDGE = b"FANREF01", b"FANSTG01", 16
@@ -683,6 +709,8 @@ def empty_mask(frames, record, size, tol=Tolerance()):
         return None, "指定空场样本的画面尺寸不同"
     if not record.get("stageMode"):
         return None, "指定空场样本没有阶段窗口"
+    if record.get("stageMode") != RULE_C_MODE:
+        return None, "指定空场样本的阶段窗口不是规则 C 观察窗口，不能作为空场样本"
     selected = [f.index for f in frames if f.row.get("referenceStatus") not in ("no_selection",)]
     if selected:
         return None, f"指定空场样本中有 {len(selected)} 帧出现了选中的绘制，不能作为空场样本"

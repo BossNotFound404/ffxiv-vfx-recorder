@@ -404,7 +404,9 @@ struct reference_test_faults {
     // TestDiskHeadroomMiB=n: the writer sees the disk as reserve + n MiB minus
     // the bytes this take has written.
     uint64_t disk_headroom = 0;
-    bool any() const { return busy_mask || stale_memory || disk_headroom; }
+    // TestMemoryCeilingMiB=n: the take sees at most n MiB of memory, less what it holds.
+    uint64_t memory_ceiling = 0;
+    bool any() const { return busy_mask || stale_memory || disk_headroom || memory_ceiling; }
     // The keys work only in a process started with GREEN_SCREEN_TEST_FAULTS=1
     // (the offline fixture sets it; the game never does). Otherwise they are
     // ignored and the ready marker says so (S6d).
@@ -707,7 +709,13 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
             continue;
         }
         if (_wcsicmp(key.c_str(), L"TestReferenceBusy") == 0 || _wcsicmp(key.c_str(), L"TestStaleMemory") == 0 ||
-            _wcsicmp(key.c_str(), L"TestDiskHeadroomMiB") == 0) {
+            _wcsicmp(key.c_str(), L"TestDiskHeadroomMiB") == 0 || _wcsicmp(key.c_str(), L"TestMemoryCeilingMiB") == 0) {
+            // Checked before the value is parsed (S6e): without the flag a test key,
+            // even a malformed one, is ignored and never breaks the profile.
+            if (!reference_test.allowed) {
+                reference_test.ignored = true;
+                continue;
+            }
             const auto value = trim_profile(text.substr(equals + 1));
             std::array<unsigned, 5> numbers{};
             size_t count = 0;
@@ -726,10 +734,6 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
                     return {};
                 }
             }
-            if (!reference_test.allowed) {
-                reference_test.ignored = true;
-                continue;
-            }
             if (_wcsicmp(key.c_str(), L"TestReferenceBusy") == 0) {
                 if ((count != 4 && count != 5) || !numbers[0] || numbers[0] > 3) return {};
                 reference_test.busy_mask = numbers[0];
@@ -740,6 +744,9 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
                     if (!numbers[4] || numbers[4] > 3) return {};
                     reference_test.busy_phase = numbers[4];
                 }
+            } else if (_wcsicmp(key.c_str(), L"TestMemoryCeilingMiB") == 0) {
+                if (count != 1 || !numbers[0]) return {};
+                reference_test.memory_ceiling = uint64_t(numbers[0]) << 20;
             } else if (_wcsicmp(key.c_str(), L"TestStaleMemory") == 0) {
                 if (count != 1 || numbers[0] > 1) return {};
                 reference_test.stale_memory = numbers[0] == 1;

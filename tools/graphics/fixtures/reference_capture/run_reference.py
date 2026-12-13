@@ -44,7 +44,10 @@ selected). Checks, against truth planes the fixture rendered itself:
             disk      the disk holds only the main frames plus 1 MiB: every
                       main frame is written, the references yield
             disk2     main frames + interval references + 1 MiB: the stage
-                      window yields before the interval
+                      window yields before the interval (both: exact kept counts)
+            memory-ceiling  TestMemoryCeilingMiB a little above the main frames:
+                      kept references are reclaimed, stage windows first, and every
+                      main frame is written (S6e)
   budget    ReferenceQueueMiB=1, ":ref-burst": references are skipped with reason
             reference_queue_limit while every main frame is still written
   off       the same take without ":ref" has no reference field or file; with
@@ -452,7 +455,8 @@ def fault_checks(output, exe, args, sampled):
         check(all(r["stageReason"] in ("stage_readback_busy", "stage_ring_full") for r in stuck),
               sorted({r["stageReason"] for r in stuck}))
         kept = sum("referenceFile" in r for r in stuck)
-        check(kept >= len(stuck) // 2, f"interval references lost while only the stage pixels were stuck: {kept}")
+        # S6e: only the stage pixels are stuck, so every interval of those frames is kept.
+        check(kept == len(stuck) == 20, f"interval references lost while only the stage pixels were stuck: {kept}")
         later = [r["index"] for r in rows if r["index"] >= 34 and "stageFile" in r]
         check(len(later) >= 10, later)
         out["busyStagePixels"] = {"frames": len(rows), "intervalKeptWhileStuck": kept, "stageAfter": len(later)}
@@ -475,6 +479,9 @@ def fault_checks(output, exe, args, sampled):
         # One busy try per readback phase, then success: the interval opening is kept whole.
         check(prefix("referenceFile") >= sampled["intervalHead"],
               (prefix("referenceFile"), sampled["intervalHead"]))
+        # S6e: with one busy try per phase nothing gives up, and the stage opening is whole too.
+        check(gave_up == 0 and prefix("stageFile") >= sampled["stageHead"],
+              (gave_up, prefix("stageFile"), sampled["stageHead"]))
         out["retry"] = {"intervalHead": heads[0], "stageHead": heads[1],
                         "baseline": [sampled["intervalHead"], sampled["stageHead"]], "gaveUp": gave_up,
                         "intervalPrefix": prefix("referenceFile"), "stagePrefix": prefix("stageFile"),
@@ -485,8 +492,11 @@ def fault_checks(output, exe, args, sampled):
         crack, smoke = identity_keys(session)
         _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref-stage", seconds=120)
         rows = complete_take(session, index, n)
+        # A stale poll is refreshed on demand: the take does not spill (S6e).
+        check(not index.get("spillReason"), index.get("spillReason"))
         out["memory"] = {"frames": len(rows), "interval": sum("referenceFile" in r for r in rows),
-                         "stage": sum("stageFile" in r for r in rows), "testFaults": index.get("testFaults")}
+                         "stage": sum("stageFile" in r for r in rows), "testFaults": index.get("testFaults"),
+                         "spillReason": index.get("spillReason")}
 
     # Disk: the sizes of this deterministic scene first, then nearly full disks.
     with launch(output / "faults-size", exe, args.reshade, args.addon) as session:
@@ -496,6 +506,23 @@ def fault_checks(output, exe, args, sampled):
         cluster = lambda b: -(-b // 4096) * 4096
         main = sum(cluster(r["bytes"]) for r in rows)
         interval = sum(cluster(r.get("referenceBytes", 0)) for r in rows if "referenceFile" in r)
+        interval_sizes = [cluster(r["referenceBytes"]) for r in rows if "referenceFile" in r]
+        stage_sizes = [cluster(r["stageBytes"]) for r in rows if "stageFile" in r]
+
+    def expected_kept(headroom):
+        """What the writer keeps on a disk with `headroom` MiB (S6e, exact): main frames first,
+        then every interval in frame order, then every stage window, each only if it fits
+        with the 4 MiB index reserve left over (greedy, skipping what does not fit)."""
+        room = (headroom << 20) - main
+        kept = []
+        for sizes in (interval_sizes, stage_sizes):
+            count = 0
+            for size in sizes:
+                if room >= size + index_room:
+                    room -= size
+                    count += 1
+            kept.append(count)
+        return kept
     mib = lambda b: -(-b // (1 << 20))
     index_room = 4 << 20   # the writer keeps 4 MiB for the take's index
     for name, headroom in (("disk", mib(main + index_room) + 1), ("disk2", mib(main + index_room + interval) + 1)):
@@ -509,7 +536,9 @@ def fault_checks(output, exe, args, sampled):
             out[name] = {"headroomMiB": headroom, "mainBytes": main, "intervalKept": kept[0], "stageKept": kept[1],
                          "intervalDisk": disk("referenceReason", "reference_disk_reserve"),
                          "stageDisk": disk("stageReason", "stage_disk_reserve")}
+            out[name]["expectedKept"] = expected_kept(headroom)
             check(out[name]["stageDisk"] > 0, out[name])
+            check(list(kept) == out[name]["expectedKept"], out[name])
             if name == "disk2":
                 # References go to disk after every main frame, all intervals before any stage
                 # window (S6d): with room for main + interval references, every interval is kept.
@@ -533,6 +562,29 @@ def fault_checks(output, exe, args, sampled):
         check(reasons == [("incomparable", "stage_does_not_contain_selection")], reasons)
         out["containment"] = {"frames": len(rows), "stage": reasons,
                               "interval": sorted({r.get("referenceStatus") for r in rows})}
+        # The interval reference is unaffected by the stage window's refusal (S6e).
+        check(sum("referenceFile" in r for r in rows) == 24, out["containment"])
+
+    # Real low memory (S6e, I01): a ceiling a little above the main frames. Kept references
+    # give their memory back (stage windows first) and every main frame is still written.
+    ceiling = mib(main + (interval + sum(stage_sizes)) // 3)
+    with launch(output / "faults-memory-ceiling", exe, args.reshade, args.addon, f"TestMemoryCeilingMiB={ceiling}\n",
+                test_faults=True) as session:
+        crack, smoke = identity_keys(session)
+        _, index, _ = session.request(0, f":generic-manual60:24:{crack},{smoke}:ref-stage", seconds=120)
+        rows = complete_take(session, index, 24)
+        check(f"memory_ceiling_mib:{ceiling}" in index.get("testFaults", ""), index.get("testFaults"))
+        reclaimed = (sum(r.get("referenceReason") == "reference_memory_reclaimed" for r in rows),
+                     sum(r.get("stageReason") == "stage_memory_reclaimed" for r in rows))
+        out["memoryCeiling"] = {"ceilingMiB": ceiling, "frames": len(rows), "writerMode": index.get("writerMode"),
+                                "spillReason": index.get("spillReason"),
+                                "intervalKept": sum("referenceFile" in r for r in rows),
+                                "stageKept": sum("stageFile" in r for r in rows),
+                                "intervalReclaimed": reclaimed[0], "stageReclaimed": reclaimed[1],
+                                "otherMemory": sorted({(r.get("referenceReason"), r.get("stageReason")) for r in rows
+                                                       if "memory" in (r.get("referenceReason") or "") +
+                                                       (r.get("stageReason") or "")})}
+        check(sum(reclaimed) > 0, out["memoryCeiling"])
     return out
 
 
@@ -643,11 +695,16 @@ def main():
             check(sorted(old) == results["off"]["indexKeys"], (sorted(old), results["off"]["indexKeys"]))
             check(sorted(old["frames"][0]) == results["off"]["frameKeys"], "frame keys differ from the old add-on")
             old_layers = [decode_layers(folder / r["file"]) for r in old["frames"][:4]]
-            same = all(any(np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]) for b in old_layers)
-                       for a in off_layers)
-            check(same, "decoded layers differ from the old add-on")
-            results["offVsOld"] = {"indexKeysEqual": True, "frameKeysEqual": True, "layersEqual": True,
-                                   "oldAddonSha256": digest(args.old_addon)}
+            equal = lambda a, b: np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+            # Frame by frame, in order (S6e): one common offset (the two takes may start a
+            # Present apart) must align every compared frame, not merely find each somewhere.
+            offsets = [k for k in sorted(range(-2, 3), key=abs)
+                       if sum(0 <= i + k < len(old_layers) for i in range(len(off_layers))) >= 2 and
+                       all(equal(off_layers[i], old_layers[i + k]) for i in range(len(off_layers))
+                           if 0 <= i + k < len(old_layers))]
+            check(offsets, "decoded layers differ from the old add-on frame by frame")
+            results["offVsOld"] = {"indexKeysEqual": True, "frameKeysEqual": True, "layersEqualFrameByFrame": True,
+                                   "frameOffset": offsets[0], "validOffsets": offsets, "oldAddonSha256": digest(args.old_addon)}
 
     results["adapter"] = (output / "session" / "stdout.txt").read_text(errors="replace").strip()
     (output / "results.json").write_text(json.dumps(results, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")

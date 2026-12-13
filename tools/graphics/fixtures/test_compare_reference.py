@@ -273,13 +273,17 @@ class DesignatedEmptySampleTests(unittest.TestCase):
         class Row:
             def __init__(self, status):
                 self.row, self.index, self.stage = {"referenceStatus": status}, 0, None
-        record = {"fullTargetWidth": rs.W, "fullTargetHeight": rs.H, "stageMode": "rule_c"}
+        record = {"fullTargetWidth": rs.W, "fullTargetHeight": rs.H, "stageMode": cr.RULE_C_MODE}
         mask, why = cr.empty_mask([Row("captured")], record, (rs.W, rs.H))
         self.assertIsNone(mask)
         self.assertIn("选中的绘制", why)
         self.assertIsNone(cr.empty_mask([Row("no_selection")], dict(record, stageMode=None), (rs.W, rs.H))[0])
         self.assertIsNone(cr.empty_mask([Row("no_selection")], record, (rs.W + 1, rs.H))[0])
         self.assertIn("可用", cr.empty_mask([Row("no_selection")], record, (rs.W, rs.H))[1])
+        # S6e: only a rule C window can serve as the empty sample.
+        mask, why = cr.empty_mask([Row("no_selection")], dict(record, stageMode="other_stage_mode"), (rs.W, rs.H))
+        self.assertIsNone(mask)
+        self.assertIn("规则 C", why)
 
 
 def encode_fanref(before, after, index, present, magic=b"FANREF01"):
@@ -362,6 +366,83 @@ class InvalidReferenceTests(unittest.TestCase):
         with self.assertRaises(cr.READ_ERRORS):
             cr.IndexFrame(folder, row, rs.W, rs.H).interval
         self.assertTrue(issubclass(zlib.error, cr.READ_ERRORS))
+        for bad in ("", 17, ["a.fanref"]):   # S6e: a file name must be a non-empty string
+            row = {"index": 0, "present": 10, "referenceStatus": "captured", "referenceFile": bad, "file": "x"}
+            with self.assertRaises(cr.READ_ERRORS):
+                cr.IndexFrame(folder, row, rs.W, rs.H).interval
+
+    def test_corrupt_fanpack_only_removes_its_window(self):
+        """A reference read from a damaged .fanpack archive (S6e, M04): the deflate stream
+        and the checksum are both checked; either failure removes only that window."""
+        import tempfile, hashlib, raw_pack
+        pair = rs.clean()[0].interval
+        payload = encode_fanref(*pair, index=0, present=10)
+        for damage in ("stream", "checksum"):
+            folder = Path(tempfile.mkdtemp())
+            name = "take.json.frame-0.fanref"
+            blob = bytearray(raw_pack._encode(payload))
+            if damage == "stream":
+                blob[len(blob) // 2] ^= 0xFF
+            entry = {"file": name, "offset": len(raw_pack.MAGIC), "length": len(blob), "bytes": len(payload),
+                     "sha256": hashlib.sha256(payload if damage == "stream" else payload + b"x").hexdigest()}
+            table = json.dumps({"schema": raw_pack.SCHEMA, "codec": raw_pack.CODEC, "frames": [entry]}).encode()
+            body = raw_pack.MAGIC + bytes(blob)
+            (folder / "take.json.fanpack").write_bytes(
+                body + table + raw_pack.TAIL.pack(len(body), len(table), raw_pack.END))
+            row = {"index": 0, "present": 10, "referenceStatus": "captured", "referenceFile": name, "file": "x"}
+            frame = cr.IndexFrame(folder, row, rs.W, rs.H)
+            with self.assertRaises(cr.READ_ERRORS, msg=damage):
+                frame.interval
+            frame._layers = lambda: (pair[1], pair[1])
+            _, rows = cr.compare_sequence([frame])
+            self.assertEqual(rows[0]["absent"]["interval"]["label"], "参考文件无法读取", damage)
+
+    def test_cache_key_includes_target_size(self):
+        import tempfile
+        cr._CACHE.clear(); cr._ORDER.clear()
+        folder = Path(tempfile.mkdtemp())
+        pair = rs.clean()[0].interval
+        (folder / "a.fanref").write_bytes(encode_fanref(*pair, index=0, present=10))
+        row = {"index": 0, "present": 10, "referenceStatus": "captured", "referenceFile": "a.fanref", "file": "x"}
+        cr.IndexFrame(folder, row, rs.W, rs.H).interval
+        with self.assertRaises(cr.READ_ERRORS):   # another size must decode again, and the header disagrees
+            cr.IndexFrame(folder, row, rs.W + 16, rs.H).interval
+
+    def test_read_error_during_review_and_report_is_contained(self):
+        """A file that becomes unreadable after the comparison (zlib.error from raw_pack)
+        leaves the cause open and the picture out; the run still finishes (S6e, I04)."""
+        import tempfile, zlib, raw_pack
+        folder = Path(tempfile.mkdtemp())
+        frames = rs.layers_lost_glow()
+        glow = frames[rs.GLOW_FRAME]
+        (folder / "g.fanref").write_bytes(encode_fanref(*glow.interval, index=glow.index, present=5))
+        row = {"index": glow.index, "present": 5, "referenceStatus": "captured", "referenceFile": "g.fanref",
+               "file": "x.fanop"}
+        frame = cr.IndexFrame(folder, row, rs.W, rs.H)
+        cr._CACHE.clear(); cr._ORDER.clear()
+        frame._layers = lambda: (glow.gain, glow.emission)
+        calls = {"n": 0}
+        real = raw_pack.frame_bytes
+
+        def flaky(path):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise zlib.error("stream damaged")
+            return real(path)
+        raw_pack.frame_bytes = flaky
+        old_keep = cr._lazy.__defaults__
+        try:
+            cr._lazy.__defaults__ = (0,)   # nothing stays cached: every use reads again
+            summary, rows = cr.compare_sequence([frame])
+            self.assertTrue(rows[0]["references"]["interval"]["badPixels"])
+            self.assertEqual(rows[0]["causes"][0]["cause"], "原因待定")
+            self.assertIn("无法再次读取", rows[0]["causes"][0]["evidence"])
+            out = Path(tempfile.mkdtemp())
+            cr.write_report([frame], summary, rows, out)
+            self.assertIn("图片无法生成", (out / "report.md").read_text(encoding="utf-8"))
+        finally:
+            raw_pack.frame_bytes = real
+            cr._lazy.__defaults__ = old_keep
 
     def test_empty_sample_skips_unreadable_and_nonfinite_frames(self):
         class Bad:
@@ -391,13 +472,17 @@ class InvalidReferenceTests(unittest.TestCase):
         frames[0].stage_reason = "stage_does_not_contain_selection"
         summary, rows = cr.compare_sequence(frames)
         self.assertEqual(rows[0]["status"], "incomparable")
-        self.assertEqual(summary["incomparable"][0]["index"] if summary["incomparable"] and isinstance(summary["incomparable"][0], dict)
-                         else rows[0]["index"], 0)
+        self.assertEqual(rows[0]["absent"]["stage"]["label"], "阶段窗口未完整包含选中绘制")
+        self.assertEqual(summary["incomparable"],
+                         [{"index": 0, "present": rows[0]["present"], "reason": "stage_does_not_contain_selection"}])
+        self.assertEqual(summary["framesWithoutDifferences"], 0)
 
     def test_new_native_reasons(self):
         for status, reason, label in [("skipped", "stage_readback_busy", "回读未及时完成（让路主帧）"),
                                       ("skipped", "stage_yields_to_interval", "预算不足"),
-                                      ("incomparable", "stage_does_not_contain_selection", "阶段窗口不含选中绘制的目标"),
+                                      ("skipped", "stage_memory_reclaimed", "预算不足"),
+                                      ("skipped", "reference_memory_reclaimed", "预算不足"),
+                                      ("incomparable", "stage_does_not_contain_selection", "阶段窗口未完整包含选中绘制"),
                                       ("skipped", "reference_pack_shader_failed", "参考初始化失败")]:
             self.assertEqual(cr.ABSENT_ZH[cr.absent_category(status, reason)], label)
 

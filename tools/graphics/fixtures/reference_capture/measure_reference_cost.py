@@ -48,13 +48,22 @@ def timeline(frames, freq, key, name):
                                         for k in range(3)]}
 
 
-def missed_by_time(frames, freq, last_ms=None):
-    """Missed 60 Hz slots by their planned time (S6d): each missing slot between two samples is
-    placed on the grid (slot - first slot) / 60 s after the first sample, not at the next sample;
-    by thirds of the take, or within its last `last_ms`. Integer QPC throughout."""
-    t0, t1, s0 = frames[0]["qpc"], frames[-1]["qpc"], frames[0]["scheduleSlot"]
+def planned_slot_time(grid, freq):
+    """Slot -> its planned QPC from the recorder's own grid (S6e, M01): the grid's phase
+    (phaseQpc, phaseSlot) and rate, not the first sample's time. Older indexes without the
+    phase fall back to originQpc with slot 0 there."""
+    rate = int(grid["rate"])
+    qpc0 = int(grid.get("phaseQpc", grid["originQpc"]))
+    slot0 = int(grid.get("phaseSlot", 0))
+    return lambda slot: qpc0 + (slot - slot0) * freq // rate
+
+
+def missed_by_time(frames, freq, grid, last_ms=None):
+    """Missed slots by their planned time on the recorder's grid; by thirds of the take,
+    or within its last `last_ms`. Integer QPC throughout."""
+    t0, t1 = frames[0]["qpc"], frames[-1]["qpc"]
     span = max(t1 - t0, 1)
-    planned = lambda slot: t0 + (slot - s0) * freq // 60
+    planned = planned_slot_time(grid, freq)
     missing = [slot for a, b in zip(frames, frames[1:]) for slot in range(a["scheduleSlot"] + 1, b["scheduleSlot"])]
     if last_ms is not None:
         return sum(1 for slot in missing if (t1 - planned(slot)) * 1000 <= last_ms * freq)
@@ -83,8 +92,9 @@ def take_stats(folder, index, seconds):
            "sampleRateTypicalHz": round(1000 / statistics.median(gaps), 1),
            "sampleRateMeanHz": round((len(frames) - 1) / (sum(gaps) / 1000), 2),
            # Actual missed slots (scheduleSlot gaps) by time third of the take, and in its last second.
-           "missedSlotsInThirds": missed_by_time(frames, freq),
-           "missedSlotsLastSecond": missed_by_time(frames, freq, last_ms=1000),
+           "missedSlotsInThirds": missed_by_time(frames, freq, index["sampleGrid"]),
+           "missedSlotsLastSecond": missed_by_time(frames, freq, index["sampleGrid"], last_ms=1000),
+           "sampleGridPhase": {k: index["sampleGrid"].get(k) for k in ("originQpc", "phaseQpc", "phaseSlot", "rate")},
            "presentRateTypicalHz": round(1000 / statistics.median(present_gaps), 1) if present_gaps else None,
            "presentRateMeanHz": round((len(presents) - 1) / (sum(present_gaps) / 1000), 1) if present_gaps else None,
            "maxPresentGapMs": round(max(present_gaps), 2) if present_gaps else None,

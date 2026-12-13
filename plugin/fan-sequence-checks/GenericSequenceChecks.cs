@@ -137,6 +137,11 @@ internal static class GenericSequenceChecks
             Require(!FanSequenceBridge.WantsReference(supported.RootElement, true), "未开启参考时不应请求参考。");
         }
         finally { FanSequenceBridge.ReferenceRequested = saved; }
+        using var faulted = System.Text.Json.JsonDocument.Parse("{\"testFaultsActive\":true}");
+        Require(FanSequenceBridge.ReadTestFaults(faulted.RootElement), "准备信号声明了测试故障注入时应提示。");
+        Require(!FanSequenceBridge.ReadTestFaults(old.RootElement), "旧扩展没有该字段时不应提示。");
+        using var allowedOnly = System.Text.Json.JsonDocument.Parse("{\"testFaultsAllowed\":true,\"testFaultsActive\":false}");
+        Require(!FanSequenceBridge.ReadTestFaults(allowedOnly.RootElement), "只允许而未启用故障注入时不应提示。");
         using var staged = System.Text.Json.JsonDocument.Parse(
             "{\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\",\"stage_rule_c_experimental\"]}");
         bool savedStage = FanSequenceBridge.StageRequested;

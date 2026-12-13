@@ -201,6 +201,8 @@ public sealed partial class Plugin
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
         bool reference = shortcutSettings.ReferenceCapture;
+        if (FanSequenceBridge.TestFaultsActive)
+            WrappedPresetText("注意：采集扩展正在运行测试故障注入（实验室设置）。这时录到的素材和参考不是正常录制，请勿用于成品。");
         if (ImGui.Checkbox("手动录制时同时保存核对用参考画面（文件会变大；不影响导出，用于核对已观察范围内图层重组与游戏画面的差异）", ref reference))
         {
             shortcutSettings.ReferenceCapture = reference;

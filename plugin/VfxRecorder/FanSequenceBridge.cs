@@ -153,6 +153,7 @@ internal static class FanSequenceBridge
         var ready = ReadReady(session);
         if (ready == null) return null;
         var (request, notice) = ready.Value;
+        TestFaultsActive = ReadTestFaults(notice);
         if (!ReadFlag(notice, "fanCastSupported") || !ReadFlag(notice, "fanSequenceSupported") ||
             ReadInt(notice, "fanSequenceMaxFrames") < count || !ReadFlag(notice, "fanSequenceRequestTokenBound"))
             throw new InvalidOperationException("当前采集扩展不支持这版蓝扇序列。请更新扩展并启用 FanCast。");
@@ -171,6 +172,12 @@ internal static class FanSequenceBridge
 
     // 0.8.0-dev: set by the panel from the saved setting; read when a manual take is requested.
     internal static volatile bool ReferenceRequested;
+
+    // S6e: the add-on runs with lab fault injection (GREEN_SCREEN_TEST_FAULTS=1 and a Test* key).
+    // Takes from such a session are not normal recordings; the panel says so.
+    internal static volatile bool TestFaultsActive;
+
+    internal static bool ReadTestFaults(JsonElement notice) => ReadFlag(notice, "testFaultsActive");
 
     internal static bool WantsReference(JsonElement notice, bool manualStop) =>
         manualStop && ReferenceRequested && ReadFlag(notice, "referenceSupported");
