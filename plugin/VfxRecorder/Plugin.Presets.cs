@@ -183,8 +183,8 @@ public sealed partial class Plugin
         WrappedPresetText(selected.Path);
         WrappedPresetText(selected.CaptureKind switch
         {
-            PresetCaptureKind.Tower => "本机支持录制。固定机位，只播放一个 m0119 分摊塔地面预览。",
-            PresetCaptureKind.Fan => "本机支持录制。固定机位，让蓝扇从出现到消失都在画面里。",
+            PresetCaptureKind.Tower => "在下面验证后录制。固定机位，只播放一个 m0119 分摊塔地面预览。",
+            PresetCaptureKind.Fan => "在下面验证后录制。固定机位，让蓝扇从出现到消失都在画面里。",
             _ => "待验证。可以在下面采样，检查播放时出现的绘制差异。",
         });
         DrawPresetTextures(selected);

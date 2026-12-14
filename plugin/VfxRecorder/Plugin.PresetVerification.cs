@@ -190,7 +190,7 @@ public sealed partial class Plugin
             verificationRun = null;
         }
 
-        string? path = pickedPreset is { CaptureKind: PresetCaptureKind.Unverified } selected ? selected.Path : null;
+        string? path = pickedPreset?.Path;
         if (verificationLookup is { IsCompleted: true } done)
         {
             verificationLookup = null;

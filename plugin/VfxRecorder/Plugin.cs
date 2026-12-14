@@ -123,14 +123,15 @@ public sealed partial class Plugin : IDalamudPlugin
             ImGui.BeginDisabled(IsBusy());
             DrawPresetPicker();
             ImGui.EndDisabled();
-            if (pickedPreset is { CaptureKind: PresetCaptureKind.Unverified } candidate) DrawPresetVerification(candidate);
-            // 0.6: the blue-fan / tower specific recorders predate generic recording.
+            // Every preset takes the generic path (S6h); the blue fan and the tower used to skip it.
+            if (pickedPreset is { } candidate) DrawPresetVerification(candidate);
+            // 0.6: the blue-fan / tower specific recorders predate generic recording. Kept as a fallback.
             bool legacy = SelectedPresetCanRecord || job != null || result != null;
             if (legacy)
             {
                 ImGui.Separator();
                 if (job != null) ImGui.SetNextItemOpen(true);
-                if (ImGui.TreeNode("专用录制（蓝扇 / 分摊塔，旧流程）###legacyCapture"))
+                if (ImGui.TreeNode("专用录制（蓝扇 / 分摊塔，旧流程，备选）###legacyCapture"))
                 {
                     if (SelectedPresetCanRecord && job == null) DrawCaptureControls();
                     DrawResult();
@@ -173,6 +174,9 @@ public sealed partial class Plugin : IDalamudPlugin
     private void DrawCaptureControls()
     {
         ImGui.Separator();
+        // The fixed recorder selects known textures only; S6 found the glow at the fan's tip missing.
+        WrappedPresetText(selectTower ? "不用验证就能录，但只录预先登记的绘制。一般请用上面的通用录制。"
+            : "不用验证就能录，但只录预先登记的绘制：实测缺少扇尖的紫色光晕。一般请用上面的通用录制。");
         ImGui.BeginDisabled(IsBusy());
         ImGui.TextUnformatted("录制方式");
         if (ImGui.RadioButton("手动开始 / 停止", captureMode == CaptureMode.Manual)) captureMode = CaptureMode.Manual;
