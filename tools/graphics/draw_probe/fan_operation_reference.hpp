@@ -131,12 +131,24 @@ struct fan_reference_gpu {
     D3D11_RENDER_TARGET_VIEW_DESC view{};
     bool started = false, after_due = false;
     const char *incomparable = nullptr;
+    // The thread of the last selected draw, and whether another thread's event
+    // closed that run (S6f).
+    DWORD run_thread = 0;
+    bool foreign_end = false;
 
-    void reset_interval() {
+    // The members above are read and written only with the gate held; the ring
+    // and the GPU objects only while holding the context (see reference_selected).
+    //
+    // Returns the target: this can be its last reference (the application may
+    // release it before Present), and ReShade reports a destroyed resource to
+    // this add-on, which takes the gate. Drop it after the gate is released.
+    ComPtr<ID3D11Resource> reset_interval() {
+        auto released = std::move(target);
         target.Reset();
         view = {};
-        started = after_due = false;
+        started = after_due = foreign_end = false;
         incomparable = nullptr;
+        return released;
     }
 
     // Allocated when the take starts for the expected RT0 (the swapchain size,
@@ -252,7 +264,7 @@ struct fan_reference_gpu {
         if (started) {
             if (resource.Get() != target.Get() || current.Format != view.Format)
                 incomparable = why("reference_multiple_targets", "stage_multiple_targets");
-            else after_due = true;
+            else run_started();
             return;
         }
         const bool matches = ready && texture_desc.Width == desc.Width && texture_desc.Height == desc.Height &&
@@ -277,13 +289,29 @@ struct fan_reference_gpu {
         view = current;
         started = true;
         context->CopyResource(before.Get(), target.Get());
+        run_started();
+    }
+
+    void run_started() {
         after_due = true;
+        foreign_end = false;
+        run_thread = GetCurrentThreadId();
     }
 
     // Before any other event that could write the target, and at Present.
-    void settle(ID3D11DeviceContext *context) {
+    void settle(ID3D11DeviceContext *context, bool event = true) {
         if (!started || !after_due || incomparable) return;
         context->CopyResource(after.Get(), target.Get());
         after_due = false;
+        // Callbacks come before the call itself. From the drawing thread the
+        // selected draw has executed by now; from another thread it may not have.
+        foreign_end = event && GetCurrentThreadId() != run_thread;
+    }
+
+    // An event while Present is between its two locks: `after` can no longer be
+    // placed for certain.
+    void interrupted() {
+        if (started && after_due && !incomparable)
+            incomparable = why("reference_mutation_during_present", "stage_mutation_during_present");
     }
 };

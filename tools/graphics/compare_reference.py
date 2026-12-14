@@ -226,7 +226,7 @@ def compare_frame(frame: FrameInput, tol=Tolerance()):
         row.update(status="incomparable", reason=frame.reason or "参考画面不是来自同一有效目标", verdict="不可比")
         return row
     try:
-        frame.gain, frame.emission   # the main layers; their failure is the frame's, not a window's
+        gain, emission = frame.gain, frame.emission   # read once; a failure is the frame's, not a window's
     except READ_ERRORS as error:
         row.update(status="incomparable", reason=f"主数据无法读取：{error}", verdict="不可比")
         return row
@@ -248,7 +248,7 @@ def compare_frame(frame: FrameInput, tol=Tolerance()):
             row["absent"][kind] = {"category": "nonfinite", "label": ABSENT_ZH["nonfinite"],
                                    "reason": f"{kind}_nonfinite"}
             continue
-        masks, error, active, _ = classify(before, after, frame.gain, frame.emission, tol)
+        masks, error, active, _ = classify(before, after, gain, emission, tol)
         result = _summary(masks, error, active)
         if frame.exported is not None and result["badPixels"] == 0:
             emasks, eerror, eactive, _ = classify(before, after, *frame.exported, tol)
@@ -332,14 +332,14 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
                 # Read again (the cache may have evicted it); a file that fails now only
                 # leaves the cause open (S6e, I04).
                 before, after = getattr(frame, kind)
-                frame.gain, frame.emission
+                gain, emission = frame.gain, frame.emission
             except READ_ERRORS as error:
                 found.append({"reference": kind, "cause": "原因待定",
                               "evidence": f"复核时数据无法再次读取（{error}），未做进一步判断"})
                 continue
             overlap = None
             if empty is not None:
-                masks, _, _, _ = classify(before, after, frame.gain, frame.emission, tol)
+                masks, _, _, _ = classify(before, after, gain, emission, tol)
                 bad = masks["missing"] | masks["extra"] | masks["mismatch"]
                 raw, shared = int(bad.sum()), int((bad & empty["mask"]).sum())
                 overlap = {"raw": raw, "overlap": shared, "outside": raw - shared,
@@ -379,6 +379,8 @@ def cause_hints(frames, rows, tol=Tolerance(), empty=None):
 
 
 def compare_sequence(frames, tol=Tolerance(), focus=(), empty=None):
+    _CACHE.clear()   # nothing decoded for an earlier comparison is reused (S6f)
+    _ORDER.clear()
     rows = [compare_frame(f, tol) for f in frames]
     if empty is not None and "tolerant" not in empty:
         empty = dict(empty, tolerant=dilate(empty["mask"], 1))
@@ -570,11 +572,15 @@ class IndexFrame:
     def __init__(self, folder, row, width, height, stage_source="rule_c"):
         self.folder, self.row, self.width, self.height = folder, row, width, height
         self.index, self.present = row["index"], row.get("present")
-        status = row.get("referenceStatus", "")
+        # A take with a reference names a status for every frame. The recorder leaves the
+        # fields out only when it could not write them (S6f): never read that as "no selected draw".
+        status = row.get("referenceStatus", "write_failed")
         # Each reference carries its own status: an incomparable or skipped interval
         # does not hide a valid stage window of the same frame.
         self.comparable, self.reason, self.missing, self.stage_note = True, "", "", ""
-        self.interval_status, self.interval_reason = status, row.get("referenceReason", "")
+        self.interval_status, self.interval_reason = status, row.get("referenceReason",
+                                                                          "" if "referenceStatus" in row else
+                                                                          "reference_fields_missing")
         self.stage_status, self.stage_reason = row.get("stageStatus", ""), row.get("stageReason", "")
         self.stage_source = stage_source
         self.interval_nonfinite = bool(row.get("referenceNonFinite", False))
@@ -593,9 +599,21 @@ class IndexFrame:
         return self.folder / name
 
     def _key(self, kind, path):
-        # Keyed by file, size and the identity the file must carry (S6c I05, S6d, S6e):
-        # a cached payload is never handed to another frame or another target size.
-        return (kind, str(path), self.width, self.height, self.index, self.present)
+        # Keyed by file, its version on disk, size and the identity the file must carry
+        # (S6c I05, S6d, S6e, S6f): a cached payload is never handed to another frame or
+        # target size, nor used after the file was replaced or packed.
+        import raw_pack
+        return (kind, str(path), raw_pack.frame_version(path), self.width, self.height, self.index, self.present)
+
+    def _payload(self, field):
+        """The file named by `field`, checked against the size and tile count the index declares."""
+        import raw_pack
+        data = raw_pack.frame_bytes(self.folder / self.row[field + "File"])
+        size, tiles = self.row.get(field + "Bytes"), self.row.get(field + "Tiles")
+        if size is not None and size != len(data) or \
+                tiles is not None and len(data) >= 32 and tiles != _struct.unpack_from("<I", data, 20)[0]:
+            raise ValueError(f"{self.row[field + 'File']} 与索引声明的大小或区块数不符")
+        return data
 
     @property
     def gain(self):
@@ -622,9 +640,7 @@ class IndexFrame:
         return _lazy(self._key("stage", path), self._stage_window)
 
     def _stage_window(self):
-        import raw_pack
-        data = raw_pack.frame_bytes(self.folder / self.row["stageFile"])
-        return decode_fanref(data, self.width, self.height, self.row, STAGE_MAGIC)
+        return decode_fanref(self._payload("stage"), self.width, self.height, self.row, STAGE_MAGIC)
 
     def _layers(self):
         import pack_fan_operations
@@ -633,9 +649,7 @@ class IndexFrame:
         return gain.astype(np.float32), emission.astype(np.float32)
 
     def _reference(self):
-        import raw_pack
-        data = raw_pack.frame_bytes(self.folder / self.row["referenceFile"])
-        return decode_fanref(data, self.width, self.height, self.row)
+        return decode_fanref(self._payload("reference"), self.width, self.height, self.row)
 
 
 _CACHE = {}

@@ -45,13 +45,20 @@ selected). Checks, against truth planes the fixture rendered itself:
                       main frame is written, the references yield
             disk2     main frames + interval references + 1 MiB: the stage
                       window yields before the interval (both: exact kept counts)
-            memory-ceiling  TestMemoryCeilingMiB a little above the main frames:
-                      kept references are reclaimed, stage windows first, and every
-                      main frame is written (S6e)
+            memory-reclaim  TestMemoryCeilingMiB with room for every main frame but not
+                      for the references: kept references are reclaimed, stage windows
+                      past the opening first, newest first; the main take never starts
+                      writing early (S6f)
+            memory-spill  room for a third of the main frames: references are reclaimed
+                      first, then the main take starts writing early and is complete
+            write-fail  TestReferenceWriteFail on frame 5: its file, the rest of the pass,
+                      its index fields; every main frame stays in the index (S6f)
   budget    ReferenceQueueMiB=1, ":ref-burst": references are skipped with reason
             reference_queue_limit while every main frame is still written
   off       the same take without ":ref" has no reference field or file; with
-            --old-addon its index keys and decoded layers equal the old add-on's
+            --old-addon its index keys equal the old add-on's, and so do the decoded
+            layers on every sampling slot both takes have, either slot for slot or with
+            the scene's two alternating pictures exactly swapped (missed slots listed)
 
 Needs numpy (run with the build venv) and an x64 Native Tools prompt.
 """
@@ -120,7 +127,7 @@ class Session:
     def mode(self, number):
         write_signal(self.folder / "mode.txt", str(number))
         await_value(self.process, lambda: True if (self.folder / "mode.ack").read_text() == str(number) else None,
-                    "render mode " + str(number))
+                    "render mode " + str(number), 60)   # ReShade's own start-up once took 26 s
 
     def ready(self):
         def find():
@@ -204,6 +211,11 @@ def decode_layers(path):
         add[ys, xs] = lanes[:hh, :ww, :3]
         mul[ys, xs] = control[:hh, :ww, 1:]
     return mul, add
+
+
+def digest_layers(path):
+    mul, add = decode_layers(path)
+    return hashlib.sha256(mul.tobytes() + add.tobytes()).hexdigest()
 
 
 def decode_reference(path, magic=b"FANREF01"):
@@ -503,6 +515,8 @@ def fault_checks(output, exe, args, sampled):
         crack, smoke = identity_keys(session)
         _, index, _ = session.request(0, f":generic-manual60:24:{crack},{smoke}:ref-stage", seconds=120)
         rows = complete_take(session, index, 24)
+        bytes_of = lambda key: sum(r.get(key, 0) for r in rows)
+        raw = {"main": bytes_of("bytes"), "references": bytes_of("referenceBytes") + bytes_of("stageBytes")}
         cluster = lambda b: -(-b // 4096) * 4096
         main = sum(cluster(r["bytes"]) for r in rows)
         interval = sum(cluster(r.get("referenceBytes", 0)) for r in rows if "referenceFile" in r)
@@ -544,7 +558,8 @@ def fault_checks(output, exe, args, sampled):
                 # window (S6d): with room for main + interval references, every interval is kept.
                 check(kept[0] == 24 and out[name]["intervalDisk"] == 0, out[name])
     # A lab profile with a fault key, in a process without the flag: ignored, no mark, normal take.
-    with launch(output / "faults-ignored", exe, args.reshade, args.addon, "TestDiskHeadroomMiB=1\n") as session:
+    with launch(output / "faults-ignored", exe, args.reshade, args.addon,
+                "TestDiskHeadroomMiB=1\nTestMemoryCeilingMiB=abc\nTestReferenceBusy=,,\nTestStaleMemory=x\n") as session:
         crack, smoke = identity_keys(session)
         path, index, marker = session.request(0, f":generic-manual60:24:{crack},{smoke}", seconds=120)
         complete_take(session, index, 24)
@@ -565,26 +580,64 @@ def fault_checks(output, exe, args, sampled):
         # The interval reference is unaffected by the stage window's refusal (S6e).
         check(sum("referenceFile" in r for r in rows) == 24, out["containment"])
 
-    # Real low memory (S6e, I01): a ceiling a little above the main frames. Kept references
-    # give their memory back (stage windows first) and every main frame is still written.
-    ceiling = mib(main + (interval + sum(stage_sizes)) // 3)
-    with launch(output / "faults-memory-ceiling", exe, args.reshade, args.addon, f"TestMemoryCeilingMiB={ceiling}\n",
-                test_faults=True) as session:
-        crack, smoke = identity_keys(session)
-        _, index, _ = session.request(0, f":generic-manual60:24:{crack},{smoke}:ref-stage", seconds=120)
-        rows = complete_take(session, index, 24)
-        check(f"memory_ceiling_mib:{ceiling}" in index.get("testFaults", ""), index.get("testFaults"))
-        reclaimed = (sum(r.get("referenceReason") == "reference_memory_reclaimed" for r in rows),
-                     sum(r.get("stageReason") == "stage_memory_reclaimed" for r in rows))
-        out["memoryCeiling"] = {"ceilingMiB": ceiling, "frames": len(rows), "writerMode": index.get("writerMode"),
-                                "spillReason": index.get("spillReason"),
-                                "intervalKept": sum("referenceFile" in r for r in rows),
-                                "stageKept": sum("stageFile" in r for r in rows),
-                                "intervalReclaimed": reclaimed[0], "stageReclaimed": reclaimed[1],
-                                "otherMemory": sorted({(r.get("referenceReason"), r.get("stageReason")) for r in rows
-                                                       if "memory" in (r.get("referenceReason") or "") +
-                                                       (r.get("stageReason") or "")})}
-        check(sum(reclaimed) > 0, out["memoryCeiling"])
+    # Low memory (S6f): 120 frames with an opening of 6, so all four classes exist.
+    n, head = 120, 6
+    largest = 32 + ((WIDTH + 15) // 16) * ((HEIGHT + 15) // 16) * (4 + EDGE * EDGE * 16)
+    main, references = raw["main"] * n // 24, raw["references"] * n // 24
+    for name, ceiling in (("memoryReclaim", mib(main + 3 * largest + references // 8)), ("memorySpill", mib(main // 3))):
+        folder = output / ("faults-memory-" + name[6:].lower())
+        with launch(folder, exe, args.reshade, args.addon,
+                    f"ReferenceHeadFrames={head}\nTestMemoryCeilingMiB={ceiling}\n", test_faults=True) as session:
+            crack, smoke = identity_keys(session)
+            _, index, _ = session.request(0, f":generic-manual60:{n}:{crack},{smoke}:ref-stage", seconds=120)
+            rows = complete_take(session, index, n)
+            check(f"memory_ceiling_mib:{ceiling}" in index.get("testFaults", ""), index.get("testFaults"))
+            kept = {k: [r["index"] for r in rows if k + "File" in r] for k in ("reference", "stage")}
+            given = {k: [r["index"] for r in rows if r.get(k + "Reason") == k + "_memory_reclaimed"] for k in kept}
+            item = out[name] = {
+                "ceilingMiB": ceiling, "frames": len(rows), "writerMode": index["writerMode"],
+                "reclaimPresent": index["referenceReclaimPresent"], "spillPresent": index["spillStartedPresent"],
+                "spillReason": index["spillReason"], "reclaimedWindows": index["referenceReclaimedWindows"],
+                "reclaimedBytes": index["referenceReclaimedBytes"], "kept": kept,
+                "reclaimed": {k: len(v) for k, v in given.items()},
+                "otherReasons": sorted({r[k + "Reason"] for r in rows for k in kept} - {""})}
+            check(item["reclaimPresent"] > 0 and item["reclaimedBytes"] > 0, item)
+            check(item["reclaimedWindows"] == sum(map(len, given.values())), item)
+            if name == "memoryReclaim":
+                check(item["spillPresent"] == 0 and item["writerMode"] == "deferred_burst", item)
+                # Interval references were needed too, so no stage window past the opening is left;
+                # neither opening was touched, and what is left is the older part. The last frames
+                # are retired after recording ended: no room has to be held for later ones.
+                stages = [i for i in kept["stage"] if i < n - 4]
+                check(given["reference"] and stages == list(range(head)), item)
+                run = next((k for k, v in enumerate(kept["reference"]) if v != k), len(kept["reference"]))
+                check(run >= head and max(kept["reference"][:run]) < min(given["reference"]), item)
+            else:
+                check(item["reclaimPresent"] <= item["spillPresent"] and
+                      item["spillReason"] == "system_memory_reserve", item)
+
+    # Publication failures (S6f): whatever breaks, the main frames keep their entries, in order.
+    out["writeFail"] = {}
+    for kind, label in ((1, "file"), (2, "pass"), (3, "fields")):
+        with launch(output / f"faults-write-{label}", exe, args.reshade, args.addon,
+                    f"TestReferenceWriteFail=5,{kind}\n", test_faults=True) as session:
+            crack, smoke = identity_keys(session)
+            path, index, _ = session.request(0, f":generic-manual60:24:{crack},{smoke}:ref-stage", seconds=120)
+            rows = complete_take(session, index, 24)
+            got = [(r.get("referenceStatus"), r.get("referenceReason"), r.get("stageStatus")) for r in rows]
+            good = ("captured", "", "captured")
+            if label == "file":
+                expected = [good] * 5 + [("write_failed", "reference_write_exception", "captured")] + [good] * 18
+            elif label == "pass":
+                expected = [("captured", "", "write_failed")] * 5 + \
+                           [("write_failed", "reference_publish_stopped", "write_failed")] * 19
+            else:
+                expected = [good] * 5 + [(None, None, None)] + [good] * 18
+            check(got == expected, (label, got))
+            summary, _ = cr.compare_sequence(cr.load_index(path))
+            missing = [m["index"] for m in summary["referenceMissing"]]
+            check(5 in missing or label == "file", (label, missing))   # "file" still has its stage window
+            out["writeFail"][label] = {"frames": len(rows), "compared": summary["compared"], "missing": missing}
     return out
 
 
@@ -662,7 +715,7 @@ def main():
         check(not list(folder.glob(off_path.name + ".frame-*.fanref")), "an off take wrote .fanref files")
         results["off"] = {"frames": len(off["frames"]), "indexKeys": sorted(off),
                           "frameKeys": sorted(off["frames"][0])}
-        off_layers = [decode_layers(folder / r["file"]) for r in off["frames"][:4]]
+        off_slots = {r["scheduleSlot"]: digest_layers(folder / r["file"]) for r in off["frames"]}
 
     with launch(output / "sampling", exe, args.reshade, args.addon,
                 "ReferenceQueueMiB=8\nStageQueueMiB=3\nReferenceHeadFrames=6\n") as session:
@@ -694,17 +747,23 @@ def main():
             check(old.get("status") == "complete", old.get("status"))
             check(sorted(old) == results["off"]["indexKeys"], (sorted(old), results["off"]["indexKeys"]))
             check(sorted(old["frames"][0]) == results["off"]["frameKeys"], "frame keys differ from the old add-on")
-            old_layers = [decode_layers(folder / r["file"]) for r in old["frames"][:4]]
-            equal = lambda a, b: np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
-            # Frame by frame, in order (S6e): one common offset (the two takes may start a
-            # Present apart) must align every compared frame, not merely find each somewhere.
-            offsets = [k for k in sorted(range(-2, 3), key=abs)
-                       if sum(0 <= i + k < len(old_layers) for i in range(len(off_layers))) >= 2 and
-                       all(equal(off_layers[i], old_layers[i + k]) for i in range(len(off_layers))
-                           if 0 <= i + k < len(old_layers))]
-            check(offsets, "decoded layers differ from the old add-on frame by frame")
-            results["offVsOld"] = {"indexKeysEqual": True, "frameKeysEqual": True, "layersEqualFrameByFrame": True,
-                                   "frameOffset": offsets[0], "validOffsets": offsets, "oldAddonSha256": digest(args.old_addon)}
+            # By sampling slot over the whole take (S6f). The scene alternates two pictures
+            # per Present, so the two takes agree or are exactly one Present out of phase.
+            old_slots = {r["scheduleSlot"]: digest_layers(folder / r["file"]) for r in old["frames"]}
+            common = sorted(set(off_slots) & set(old_slots))
+            check(len(common) >= n * 3 // 4, (sorted(off_slots), sorted(old_slots)))
+            pairs = {(off_slots[k], old_slots[k]) for k in common}
+            pictures = {a for a, _ in pairs}
+            same = all(a == b for a, b in pairs)
+            swapped = len(pictures) == 2 and len(pairs) == 2 and {b for _, b in pairs} == pictures
+            check(same or swapped, "decoded layers differ from the old add-on on a common sampling slot")
+            check(set(off_slots.values()) == set(old_slots.values()), "the two takes do not hold the same pictures")
+            span = lambda slots: [k for k in range(min(slots), max(slots) + 1) if k not in slots]
+            results["offVsOld"] = {"indexKeysEqual": True, "frameKeysEqual": True, "commonSlots": len(common),
+                                   "layersEqualOnCommonSlots": same,
+                                   "equalOnePresentApart": swapped and not same,
+                                   "missedSlots": {"new": span(off_slots), "old": span(old_slots)},
+                                   "oldAddonSha256": digest(args.old_addon)}
 
     results["adapter"] = (output / "session" / "stdout.txt").read_text(errors="replace").strip()
     (output / "results.json").write_text(json.dumps(results, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")

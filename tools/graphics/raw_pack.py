@@ -85,15 +85,36 @@ def _read_table(path):
     with path.open("rb") as f:
         if f.read(len(MAGIC)) != MAGIC:
             raise ValueError(f"Not a raw frame archive: {path.name}")
-        f.seek(-TAIL.size, os.SEEK_END)
+        size = f.seek(0, os.SEEK_END)
+        if size < len(MAGIC) + TAIL.size:
+            raise ValueError(f"Raw frame archive is incomplete: {path.name}")
+        f.seek(size - TAIL.size)
         offset, length, end = TAIL.unpack(f.read(TAIL.size))
-        if end != END:
+        if end != END or offset < len(MAGIC) or offset + length + TAIL.size != size:
             raise ValueError(f"Raw frame archive is incomplete: {path.name}")
         f.seek(offset)
         table = json.loads(f.read(length))
-    if table.get("schema") != SCHEMA or table.get("codec") != CODEC:
+    if not isinstance(table, dict) or table.get("schema") != SCHEMA or table.get("codec") != CODEC:
         raise ValueError(f"Unsupported raw frame archive: {path.name}")
+    _check_entries(table.get("frames"), offset, path.name)
     return table
+
+
+def _check_entries(entries, data_end, archive):
+    """Every reader may rely on the table's types and ranges (a damaged table is a ValueError)."""
+    if not isinstance(entries, list):
+        raise ValueError(f"Damaged raw frame archive table: {archive}")
+    names = set()
+    for entry in entries:
+        ok = isinstance(entry, dict) and isinstance(entry.get("file"), str) and \
+            all(type(entry.get(k)) is int for k in ("offset", "length", "bytes")) and \
+            isinstance(entry.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", entry["sha256"]) and \
+            entry["offset"] >= len(MAGIC) and entry["length"] > 0 and \
+            entry["offset"] + entry["length"] <= data_end and entry["bytes"] >= HEADER_BYTES and \
+            entry["file"] not in names
+        if not ok:
+            raise ValueError(f"Damaged raw frame archive table: {archive}")
+        names.add(entry["file"])
 
 
 @lru_cache(maxsize=8)
@@ -120,6 +141,21 @@ def _missing(frame_path):
     if match and deleted_marker(frame_path.with_name(match["index"])).exists():
         raise RawDataDeleted("这次录制的原始数据已在导出后删除，无法重新导出。")
     raise ValueError(f"Missing or mismatched frame payload: {frame_path.name}")
+
+
+def frame_version(frame_path):
+    """Changes when the payload behind this name is replaced, damaged or moved into the archive."""
+    match = FRAME.fullmatch(frame_path.name)
+    sources = [("file", frame_path)]
+    if match:
+        sources.append(("pack", frame_path.with_name(match["index"] + ".fanpack")))
+    for kind, path in sources:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        return kind, stat.st_size, stat.st_mtime_ns
+    return "missing", 0, 0
 
 
 def frame_size(frame_path):

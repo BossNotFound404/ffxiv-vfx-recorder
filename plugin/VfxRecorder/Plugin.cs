@@ -194,6 +194,7 @@ public sealed partial class Plugin : IDalamudPlugin
         if (captureMode == CaptureMode.Fixed && !selectTower)
             ImGui.TextWrapped("旧版中央取样模式录 240 个连续游戏画面，时长随游戏帧率变化。");
         bool canBegin = CanBegin();
+        DrawLabWarning();
         ImGui.BeginDisabled(!canBegin);
         if (ImGui.Button(captureMode == CaptureMode.Automatic ? "准备录制" : "开始录制")) BeginCapture(selectTower, count);
         ImGui.EndDisabled();

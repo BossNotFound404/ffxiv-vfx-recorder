@@ -397,6 +397,118 @@ class InvalidReferenceTests(unittest.TestCase):
             _, rows = cr.compare_sequence([frame])
             self.assertEqual(rows[0]["absent"]["interval"]["label"], "参考文件无法读取", damage)
 
+    def _pack(self, folder, entries, table=None):
+        """take.json.fanpack holding (name, payload) entries; `table` edits the decoded table."""
+        import hashlib, raw_pack
+        body, rows = raw_pack.MAGIC, []
+        for name, payload in entries:
+            blob = raw_pack._encode(payload)
+            rows.append({"file": name, "offset": len(body), "length": len(blob), "bytes": len(payload),
+                         "sha256": hashlib.sha256(payload).hexdigest()})
+            body += blob
+        value = {"schema": raw_pack.SCHEMA, "codec": raw_pack.CODEC, "frames": rows}
+        data = json.dumps(table(value) if table else value).encode()
+        (folder / "take.json.fanpack").write_bytes(body + data + raw_pack.TAIL.pack(len(body), len(data), raw_pack.END))
+
+    def test_damaged_archive_table_is_a_read_error(self):
+        """Valid JSON with a wrong structure never escapes as another exception (S6f)."""
+        import tempfile
+        pair = rs.clean()[0].interval
+        payload = encode_fanref(*pair, index=0, present=10)
+        name = "take.json.frame-0.fanref"
+        row = {"index": 0, "present": 10, "referenceStatus": "captured", "referenceFile": name, "file": "x"}
+
+        def entry(**changes):
+            return lambda t: {**t, "frames": [{**t["frames"][0], **changes}]}
+        damages = {"list": lambda t: [t], "text": lambda t: "x", "no frames": lambda t: {**t, "frames": None},
+                   "row": lambda t: {**t, "frames": [3]}, "twice": lambda t: {**t, "frames": t["frames"] * 2},
+                   "offset": entry(offset=-1), "offset type": entry(offset="8"), "length": entry(length=1 << 40),
+                   "bytes": entry(bytes=True), "sha": entry(sha256=None), "file": entry(file=7)}
+        for label, damage in damages.items():
+            folder = Path(tempfile.mkdtemp())
+            self._pack(folder, [(name, payload)], damage)
+            frame = cr.IndexFrame(folder, row, rs.W, rs.H)
+            with self.assertRaises(ValueError, msg=label):
+                frame.interval
+            frame._layers = lambda: (pair[1], pair[1])
+            _, rows = cr.compare_sequence([frame])
+            self.assertEqual(rows[0]["absent"]["interval"]["label"], "参考文件无法读取", label)
+
+    def test_one_damaged_archived_window_leaves_the_others(self):
+        import tempfile
+        pair = rs.clean()[0].interval
+        folder = Path(tempfile.mkdtemp())
+        names = [f"take.json.frame-{i}.fanref" for i in range(3)]
+        self._pack(folder, [(n, encode_fanref(*pair, index=i, present=10 + i)) for i, n in enumerate(names)],
+                   lambda t: {**t, "frames": [{**e, "sha256": "0" * 64} if i == 1 else e
+                                              for i, e in enumerate(t["frames"])]})
+        frames = []
+        for i, n in enumerate(names):
+            frame = cr.IndexFrame(folder, {"index": i, "present": 10 + i, "referenceStatus": "captured",
+                                           "referenceFile": n, "file": "x"}, rs.W, rs.H)
+            frame._layers = lambda: (pair[1], pair[1])
+            frames.append(frame)
+        _, rows = cr.compare_sequence(frames)
+        self.assertEqual([r["status"] for r in rows], ["compared", "reference_missing", "compared"])
+
+    def test_replaced_payload_is_read_again(self):
+        """Same path, frame, Present and size, other bytes: never the cached picture (S6f)."""
+        import os, tempfile
+        folder = Path(tempfile.mkdtemp())
+        before, after = rs.clean()[0].interval
+        row = {"index": 0, "present": 10, "referenceStatus": "captured", "referenceFile": "a.fanref", "file": "x"}
+        path = folder / "a.fanref"
+        path.write_bytes(encode_fanref(before, after, index=0, present=10))
+        frame = cr.IndexFrame(folder, row, rs.W, rs.H)
+        self.assertTrue(np.allclose(frame.interval[1], after, atol=2e-3))
+        stat = path.stat()
+        path.write_bytes(encode_fanref(before, after * 0.5, index=0, present=10))
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        self.assertTrue(np.allclose(frame.interval[1], after * 0.5, atol=2e-3))
+
+    def test_payload_must_match_what_the_index_declares(self):
+        import tempfile
+        folder = Path(tempfile.mkdtemp())
+        data = encode_fanref(*rs.clean()[0].interval, index=0, present=10)
+        (folder / "a.fanref").write_bytes(data)
+        row = {"index": 0, "present": 10, "referenceStatus": "captured", "referenceFile": "a.fanref", "file": "x",
+               "referenceBytes": len(data), "referenceTiles": int.from_bytes(data[20:24], "little")}
+        cr.IndexFrame(folder, row, rs.W, rs.H).interval
+        for key in ("referenceBytes", "referenceTiles"):
+            cr._CACHE.clear(); cr._ORDER.clear()
+            with self.assertRaises(cr.READ_ERRORS, msg=key):
+                cr.IndexFrame(folder, {**row, key: row[key] + 1}, rs.W, rs.H).interval
+
+    def test_main_layers_are_read_once_per_comparison(self):
+        """A main file that fails after the first read cannot interrupt the frame (S6f)."""
+        import tempfile, zlib
+        folder = Path(tempfile.mkdtemp())
+        pair = rs.clean()[0].interval
+        (folder / "a.fanref").write_bytes(encode_fanref(*pair, index=0, present=10))
+        row = {"index": 0, "present": 10, "referenceStatus": "captured", "referenceFile": "a.fanref", "file": "x"}
+        frame, calls = cr.IndexFrame(folder, row, rs.W, rs.H), {"n": 0}
+
+        def layers():
+            calls["n"] += 1
+            if calls["n"] > 2:   # gain and emission of the first read
+                raise zlib.error("stream damaged")
+            return pair[1], pair[1]
+        frame._layers = layers
+        old_keep = cr._lazy.__defaults__
+        try:
+            cr._lazy.__defaults__ = (0,)
+            _, rows = cr.compare_sequence([frame])
+        finally:
+            cr._lazy.__defaults__ = old_keep
+        self.assertEqual(rows[0]["status"], "compared")
+        self.assertIn("无法再次读取", rows[0]["causes"][0]["evidence"])
+
+    def test_frame_without_reference_fields_is_missing_not_unselected(self):
+        frame = cr.IndexFrame(Path("."), {"index": 0, "present": 10, "file": "x"}, rs.W, rs.H)
+        frame._layers = lambda: (np.ones((rs.H, rs.W, 3)), np.zeros((rs.H, rs.W, 3)))
+        row = cr.compare_frame(frame)
+        self.assertEqual((row["status"], row["reason"]), ("reference_missing", "reference_fields_missing"))
+
     def test_cache_key_includes_target_size(self):
         import tempfile
         cr._CACHE.clear(); cr._ORDER.clear()

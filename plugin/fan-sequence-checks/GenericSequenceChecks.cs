@@ -142,6 +142,10 @@ internal static class GenericSequenceChecks
         Require(!FanSequenceBridge.ReadTestFaults(old.RootElement), "旧扩展没有该字段时不应提示。");
         using var allowedOnly = System.Text.Json.JsonDocument.Parse("{\"testFaultsAllowed\":true,\"testFaultsActive\":false}");
         Require(!FanSequenceBridge.ReadTestFaults(allowedOnly.RootElement), "只允许而未启用故障注入时不应提示。");
+        using var labReserve = System.Text.Json.JsonDocument.Parse("{\"testFaultsActive\":false,\"labReferenceDiskReserveGiB\":900}");
+        Require(FanSequenceBridge.ReadTestFaults(labReserve.RootElement), "实验室磁盘限制也应提示。");
+        using var noReserve = System.Text.Json.JsonDocument.Parse("{\"testFaultsActive\":false,\"labReferenceDiskReserveGiB\":0}");
+        Require(!FanSequenceBridge.ReadTestFaults(noReserve.RootElement), "没有实验室限制时不应提示。");
         using var staged = System.Text.Json.JsonDocument.Parse(
             "{\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\",\"stage_rule_c_experimental\"]}");
         bool savedStage = FanSequenceBridge.StageRequested;

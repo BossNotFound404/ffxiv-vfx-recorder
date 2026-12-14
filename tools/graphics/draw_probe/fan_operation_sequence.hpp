@@ -2,6 +2,7 @@
 
 #include "fan_operation_gpu.hpp"
 #include "fan_operation_reference.hpp"
+#include "reference_sampling.hpp"
 
 constexpr uint64_t operation_gib = 1024ull * 1024 * 1024;
 constexpr uint64_t operation_spool_ceiling = 6 * operation_gib;
@@ -99,7 +100,7 @@ inline uint64_t fan_disk_size(uint64_t bytes) { return (bytes + fan_disk_cluster
 // the take is written (S6d): references can never use disk space a main frame needs.
 struct fan_deferred_references {
     unsigned index = 0;
-    std::string entry;   // the frame's index entry up to its reference fields
+    std::string entry;   // the frame's index entry, complete without its reference fields
     fan_reference_payload ref, stage;
 };
 
@@ -141,6 +142,9 @@ struct fan_operation_writer {
     bool continuous = false;
     unsigned head_frames = 0, stride = 1, stage_stride = 1, thinned = 0, interval_head = 0, stage_head = 0;
     std::string test_faults;          // fixture-only fault injection used by this take
+    // Kept references given back to the main take under memory pressure (S6f).
+    unsigned reclaim_present = 0, reclaimed_windows = 0;
+    uint64_t reclaimed_bytes = 0;
     uint64_t test_disk_written = 0;   // TestDiskHeadroomMiB: bytes this take has written
     // Set once before the first frame by generic sessions only: a JSON array
     // of the selected session-scoped generic draw keys.
@@ -256,8 +260,8 @@ struct fan_operation_writer {
                             if (self.tower)
                                 out << ",\"towerDrawMask\":" << frame.tower_mask
                                     << ",\"towerMissingMask\":" << (frame.tower_mask ? tower_ground::complete_mask ^ frame.tower_mask : 0);
-                            // References are published after the last main frame (publish_deferred).
-                            if (!self.reference) out << '}';
+                            // Complete as it stands; publish_deferred adds the reference fields.
+                            out << '}';
                             entry = out.str();
                         }
                     }
@@ -299,17 +303,8 @@ struct fan_operation_writer {
                         window->reason = stage_window ? "stage_sampled_out" : "reference_sampled_out";
                         ++self.thinned;
                     }
-                    fan_deferred_references item{frame.index, std::move(entry), std::move(frame.ref), std::move(frame.stage)};
-                    try {
-                        self.deferred.push_back(std::move(item));
-                    } catch (...) {
-                        // No room to keep the references: the main frame's entry stands alone.
-                        self.reference_bytes -= item.ref.byte_count + item.stage.byte_count;
-                        self.stage_bytes -= item.stage.byte_count;
-                        item.ref.bytes.reset();
-                        item.stage.bytes.reset();
-                        self.published.emplace_back(item.entry + "}");
-                    }
+                    // `deferred` and `published` were reserved for the whole take: nothing is allocated here.
+                    self.deferred.push_back({frame.index, std::move(entry), std::move(frame.ref), std::move(frame.stage)});
                 }
                 else
                     self.published.emplace_back(std::move(entry));
@@ -317,18 +312,7 @@ struct fan_operation_writer {
         }
         if (self.sealed) {
             lock.unlock();
-            if (self.reference) {
-                try {
-                    self.publish_deferred();
-                } catch (...) {
-                    // Never leaves the take without its index: what could not be completed
-                    // is published as the main frame's entry alone.
-                    log::message(log::level::error, "Draw probe could not publish the reference files.");
-                    std::lock_guard guard(self.mutex);
-                    for (auto &d : self.deferred) self.published.emplace_back(d.entry + "}");
-                    self.deferred.clear();
-                }
-            }
+            if (self.reference) self.publish_deferred();
             try {
                 if (!self.publish_index()) log::message(log::level::error, "Draw probe could not publish the operation sequence index.");
             } catch (const std::exception &) {
@@ -355,18 +339,55 @@ struct fan_operation_writer {
     // After the last main frame of the take is on disk: write the references,
     // every interval reference before any stage window, each only if the disk
     // keeps its reserve and the index's room; then complete the index entries.
-    // A reference failure only ever marks that window.
+    // A reference failure only ever marks that window, and whatever else fails
+    // here, every main frame's entry reaches the index (S6f): it was complete
+    // before this started, and the last loop only moves it.
     void publish_deferred() {
         std::vector<fan_deferred_references> work;
         {
             std::lock_guard lock(mutex);
             work.swap(deferred);
         }
+        const auto injected = [](const fan_deferred_references &d, unsigned kind) {
+            return reference_test.write_fail_kind == kind && d.index == reference_test.write_fail_frame;
+        };
+        try {
+            write_references(work, injected);
+        } catch (...) {
+            log::message(log::level::error, "Draw probe stopped publishing the reference files.");
+        }
+        for (auto &d : work)
+            for (auto *p : {&d.ref, &d.stage})
+                if (p->bytes) {   // the pass ended before this window
+                    p->bytes.reset();
+                    p->state = fan_reference_state::write_failed;
+                    p->reason = p == &d.stage ? "stage_publish_stopped" : "reference_publish_stopped";
+                }
+        for (auto &d : work) {
+            std::string entry;
+            try {
+                if (injected(d, 3)) throw std::bad_alloc();
+                entry = entry_with_references(d);
+            } catch (...) {
+                entry.clear();
+            }
+            std::lock_guard lock(mutex);
+            reference_bytes -= d.ref.byte_count + d.stage.byte_count;
+            stage_bytes -= d.stage.byte_count;
+            ++reference_counts[static_cast<size_t>(d.ref.state)];
+            if (stage) ++stage_counts[static_cast<size_t>(d.stage.state)];
+            published.emplace_back(std::move(entry.empty() ? d.entry : entry));
+        }
+    }
+
+    template<class Injected> void write_references(std::vector<fan_deferred_references> &work, const Injected &injected) {
         for (const bool stage_pass : {false, true}) {
             for (auto &d : work) {
                 auto &p = stage_pass ? d.stage : d.ref;
                 if (!p.bytes) continue;
+                if (!stage_pass && injected(d, 2)) throw std::bad_alloc();
                 try {
+                    if (!stage_pass && injected(d, 1)) throw std::bad_alloc();
                     uint64_t available = 0;
                     if (!disk_available(available) ||
                         available < sequence_free_reserve + fan_disk_size(p.byte_count) + fan_index_disk_reserve +
@@ -394,38 +415,28 @@ struct fan_operation_writer {
                 p.bytes.reset();
             }
         }
-        for (auto &d : work) {
-            std::string entry;
-            try {
-                std::ostringstream out;
-                out << d.entry;
-                const auto window_entry = [&](const fan_reference_payload &p, const wchar_t *extension, const char *key,
-                                              bool stage_window) {
-                    const char *state = stage_window && p.state == fan_reference_state::no_selection ?
-                        "no_stage_draw" : fan_reference_state_name(p.state);
-                    out << ",\"" << key << "Status\":" << std::quoted(state)
-                        << ",\"" << key << "Reason\":" << std::quoted(p.reason ? p.reason : "");
-                    if (p.published)
-                        out << ",\"" << key << "File\":"
-                            << std::quoted(std::filesystem::path(path + L".frame-" + std::to_wstring(d.index) + extension)
-                                               .filename().u8string())
-                            << ",\"" << key << "Bytes\":" << p.byte_count << ",\"" << key << "Tiles\":" << p.tiles
-                            << ",\"" << key << "NonFinite\":" << (p.nonfinite ? "true" : "false");
-                };
-                window_entry(d.ref, L".fanref", "reference", false);
-                if (stage) window_entry(d.stage, L".fanstage", "stage", true);
-                out << '}';
-                entry = out.str();
-            } catch (const std::exception &) {
-                entry = d.entry + "}";   // the main frame's entry stands without its reference fields
-            }
-            std::lock_guard lock(mutex);
-            reference_bytes -= d.ref.byte_count + d.stage.byte_count;
-            stage_bytes -= d.stage.byte_count;
-            ++reference_counts[static_cast<size_t>(d.ref.state)];
-            if (stage) ++stage_counts[static_cast<size_t>(d.stage.state)];
-            published.emplace_back(std::move(entry));
-        }
+    }
+
+    std::string entry_with_references(const fan_deferred_references &d) const {
+        std::ostringstream out;
+        out << std::string_view(d.entry).substr(0, d.entry.size() - 1);   // reopened before its closing brace
+        const auto window_entry = [&](const fan_reference_payload &p, const wchar_t *extension, const char *key,
+                                      bool stage_window) {
+            const char *state = stage_window && p.state == fan_reference_state::no_selection ?
+                "no_stage_draw" : fan_reference_state_name(p.state);
+            out << ",\"" << key << "Status\":" << std::quoted(state)
+                << ",\"" << key << "Reason\":" << std::quoted(p.reason ? p.reason : "");
+            if (p.published)
+                out << ",\"" << key << "File\":"
+                    << std::quoted(std::filesystem::path(path + L".frame-" + std::to_wstring(d.index) + extension)
+                                       .filename().u8string())
+                    << ",\"" << key << "Bytes\":" << p.byte_count << ",\"" << key << "Tiles\":" << p.tiles
+                    << ",\"" << key << "NonFinite\":" << (p.nonfinite ? "true" : "false");
+        };
+        window_entry(d.ref, L".fanref", "reference", false);
+        if (stage) window_entry(d.stage, L".fanstage", "stage", true);
+        out << '}';
+        return out.str();
     }
 
     bool publish_index() const {
@@ -491,6 +502,9 @@ struct fan_operation_writer {
                 << ",\"referenceHeadFrames\":" << head_frames << ",\"referenceIntervalHead\":" << interval_head
                 << ",\"referenceFinalStride\":" << stride
                 << ",\"referenceThinned\":" << thinned
+                << ",\"referenceReclaimPresent\":" << reclaim_present
+                << ",\"referenceReclaimedWindows\":" << reclaimed_windows
+                << ",\"referenceReclaimedBytes\":" << reclaimed_bytes
                 << ",\"referenceDisabled\":" << std::quoted(reference_disabled ? reference_disabled : "")
                 << ",\"referenceCounts\":{";
             for (size_t i = 1; i < reference_counts.size(); ++i) {
@@ -586,18 +600,7 @@ struct fan_operation_session {
     // charged once per accepted reference; past that it ends early for the
     // window (stage_head <= interval_head <= head). Planned stage samples lie
     // on the interval grid; actual pairs are checked per Present.
-    struct sampling_grid {
-        bool continuous = false;
-        unsigned head = 30, interval_head = 30, stage_head = 30, stride = 1, stage_stride = 1;
-        uint64_t interval_head_bytes = 0, stage_head_bytes = 0;
-        static constexpr unsigned max_stride = 1u << 12;
-        // Grid origin is frame 0 (S6c): a window whose opening ended early goes on
-        // straight onto the grid, without a gap up to `head`.
-        bool on(unsigned index, bool stage_window) const {
-            if (continuous || index < (stage_window ? stage_head : interval_head)) return true;
-            return index % (stage_window ? stage_stride : stride) == 0;
-        }
-    } sampling;
+    reference_grid sampling;
     // Per sampled frame (stage window containment, S6d): whether a selected draw
     // was replayed, its RT0 resource (compared by identity only, never
     // dereferenced), and the draw order of the first and last selected and
@@ -613,8 +616,13 @@ struct fan_operation_session {
 };
 fan_operation_session operation_capture;
 
-// Called with the gate held, right after a selected draw's private replay.
-void reference_selected(std::unique_lock<std::mutex> &lock, ID3D11DeviceContext *context, ID3D11RenderTargetView *target) {
+// Locking of the reference windows (S6f). Draw callbacks and Present hold the
+// context (its D3D11 multithread lock) first and the gate second, so everything
+// here does the same: taking the context while holding the gate can deadlock
+// with them (the game draws and presents on different threads).
+
+// Called with the context and the gate held, right after a selected draw's private replay.
+void reference_selected(ID3D11DeviceContext *context, ID3D11RenderTargetView *target) {
     auto &s = operation_capture;
     reference_selected_in_callback = true;
     s.selection_seen = true;
@@ -625,30 +633,38 @@ void reference_selected(std::unique_lock<std::mutex> &lock, ID3D11DeviceContext 
         else if (s.selection_target != resource.Get()) s.selection_target = reinterpret_cast<const void *>(uintptr_t(1));
     }
     if (!s.reference || s.fault || s.ref.disabled) return;
-    lock.unlock();
+    reference_pause(4);
     s.ref.selected(context, target, s.gpu.plate_views[0].Get(), s.gpu.plate_views[1].Get(), s.generic);
-    lock.lock();
+}
+
+// With the gate held: this list is the sampled context of a recording reference take.
+bool reference_recording(api::command_list *list) {
+    const auto &s = operation_capture;
+    return s.active && s.reference && recording && immediate == list;
 }
 
 // Any event on the immediate context that is not a selected draw: if a run of
 // selected draws just ended, copy `after` before this event can write it.
 void reference_event(api::command_list *list) {
     if (!list || !reference_armed.load(std::memory_order_relaxed)) return;
-    // The whole callback holds the gate (S6e): Present, its window resets, the
-    // take's seal and teardown all need the gate, so none of them can run while
-    // a reference window is being settled; while Present itself has released
-    // the gate around GPU work it keeps s.busy set, and this callback returns.
-    counted_reference_callback callback;
-    std::unique_lock lock(gate);
     auto &s = operation_capture;
-    if (!s.active || !s.reference || !recording || immediate != list || s.busy ||
-        !(s.ref.after_due || s.stage.after_due)) return;
+    const auto due = [&] { return reference_recording(list) && (s.ref.after_due || s.stage.after_due); };
+    {
+        std::lock_guard lock(gate);   // most events end here, without touching the context's lock
+        if (!due()) return;
+    }
     auto *context = reinterpret_cast<ID3D11DeviceContext *>(list->get_native());
     if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
-    ++active_reference_callbacks;
-    callback.active = true;
-    s.ref.settle(context);
-    s.stage.settle(context);
+    reference_pause(2);
+    native_draw_scope scope(context, true);
+    std::lock_guard lock(gate);
+    if (!due()) return;
+    reference_pause(3);
+    for (auto *window : {&s.ref, &s.stage}) {
+        // Busy here: Present has released the gate and does not hold the context yet.
+        if (s.busy) window->interrupted();
+        else window->settle(context);
+    }
 }
 
 // Rule C (experimental stage window): a draw with blending enabled whose RT0
@@ -681,14 +697,22 @@ bool stage_rule_draw(ID3D11DeviceContext *context, ID3D11RenderTargetView *rtv, 
 // closes a run of rule C draws.
 void reference_draw(api::command_list *list, bool selected) {
     if (!list || !reference_armed.load(std::memory_order_relaxed)) return;
-    counted_reference_callback callback;   // released after the gate (declared first)
-    std::unique_lock lock(gate);           // held for the whole callback, see reference_event
     auto &s = operation_capture;
-    if (!s.active || !s.reference || !recording || immediate != list || s.busy) return;
+    {
+        std::lock_guard lock(gate);
+        if (!reference_recording(list)) return;
+    }
     auto *context = reinterpret_cast<ID3D11DeviceContext *>(list->get_native());
     if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
-    ++active_reference_callbacks;
-    callback.active = true;
+    native_draw_scope scope(context, true);   // the context first, see reference_selected
+    std::lock_guard lock(gate);
+    if (!reference_recording(list)) return;
+    if (s.busy) {
+        // A draw between Present's two locks: not part of either window for certain.
+        s.ref.interrupted();
+        if (s.stage_enabled && !s.stage.incomparable) s.stage.incomparable = "stage_mutation_during_present";
+        return;
+    }
     const bool stage = s.stage_enabled && !s.stage.disabled && !s.fault;
     const unsigned ordinal = ++s.draw_ordinal;
     if (selected) {
@@ -777,6 +801,9 @@ void begin_operation(std::unique_lock<std::mutex> &lock, api::swapchain *swapcha
                    << reference_test.busy_count << ',' << reference_test.busy_attempts << ',' << reference_test.busy_phase << ';';
         if (reference_test.stale_memory) faults << "stale_memory;";
         if (reference_test.memory_ceiling) faults << "memory_ceiling_mib:" << (reference_test.memory_ceiling >> 20) << ';';
+        if (reference_test.pause_point) faults << "pause:" << reference_test.pause_point << ',' << reference_test.pause_ms << ';';
+        if (reference_test.write_fail_kind)
+            faults << "reference_write_fail:" << reference_test.write_fail_frame << ',' << reference_test.write_fail_kind << ';';
         if (reference_test.disk_headroom) faults << "disk_headroom_mib:" << (reference_test.disk_headroom >> 20) << ';';
         s.writer->test_faults = faults.str();
     }
@@ -871,7 +898,7 @@ void record_operation(std::unique_lock<std::mutex> &lock, api::command_list *lis
     if (fault) stop_operation(fault, interval + 1);
     else {
         ++s.roles[index];
-        reference_selected(lock, context, target);
+        reference_selected(context, target);
     }
 }
 
@@ -903,7 +930,7 @@ void record_tower_operation(std::unique_lock<std::mutex> &lock, api::command_lis
         if (!fault) {
             s.tower_group.accept(member);
             ++s.roles[static_cast<unsigned>(role)];
-            reference_selected(lock, context, target);
+            reference_selected(context, target);
         }
     }
     if (fault) stop_operation(fault, interval + 1, s.tower_group.mask, row.draw_ordinal);
@@ -930,7 +957,7 @@ void record_generic_operation(std::unique_lock<std::mutex> &lock, api::command_l
     if (fault) stop_operation(fault, interval + 1);
     else {
         ++s.roles[2];
-        reference_selected(lock, context, target);
+        reference_selected(context, target);
     }
 }
 
@@ -1117,12 +1144,12 @@ template<class Grid> void thin_references(fan_operation_writer &writer, const Gr
 }
 
 // At Present: settle a window and, if its interval/stage stayed comparable,
-// dispatch its pack into a free slot. Called with the gate held.
+// dispatch its pack into a free slot. Called with the context and the gate held.
 void dispatch_reference(std::unique_lock<std::mutex> &lock, ID3D11DeviceContext *context, fan_reference_gpu &gpu,
                         fan_reference_payload &p, bool on_grid, bool plates = true, const char *conflict = nullptr) {
-    lock.unlock();
-    gpu.settle(context);
-    lock.lock();
+    gpu.settle(context, false);
+    if (gpu.foreign_end && !gpu.incomparable)
+        gpu.incomparable = gpu.why("reference_cross_thread_event", "stage_cross_thread_event");
     if (gpu.disabled) {
         p.state = fan_reference_state::skipped;
         p.reason = gpu.disabled;
@@ -1213,7 +1240,7 @@ void finish_retired_operation_after_draw() {
     // There might never be another Present to retire the GPU state.
     std::unique_lock lock(gate);
     auto &s = operation_capture;
-    if (!s.active || !s.retired || s.busy || active_fan_callbacks.load() || active_reference_callbacks.load()) return;
+    if (!s.active || !s.retired || s.busy || active_fan_callbacks.load()) return;
     s.queued.clear();
     seal_operation(true);
     finish_operation(lock);
@@ -1285,11 +1312,12 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
         return;
     }
     if (s.writer->finished.load()) {
-        if (!active_reference_callbacks.load()) finish_operation(lock);
+        finish_operation(lock);
         return;
     }
     if (s.sealed) return;
     s.busy = true;
+    std::array<ComPtr<ID3D11Resource>, 2> released_targets;   // dropped after the gate, see reset_interval
     const unsigned current_present = presents;
     const bool selected = s.accepting && recording.load();
     if (!s.fault && s.writer->fault) stop_operation(s.writer->fault, current_present);
@@ -1338,36 +1366,83 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     const bool need_gpu = recording || !s.queued.empty();
     if (need_gpu && (!context || list != immediate)) stop_operation("operation_present_context_changed", current_present);
     bool writer_full = false, memory_reserve_reached = false, writer_busy = false;
+    const bool pause_gap = recording;
     lock.unlock();
+    if (pause_gap) reference_pause(1);
     if (need_gpu && context && list == immediate) {
         native_draw_scope scope(context, true);
         if (scope.protected_context()) {
-            const auto poll_memory = [&] {
+            const auto poll_memory = [&](bool writer_locked) {
                 const auto memory = operation_memory_status();
-                s.remaining_memory = operation_spool_headroom({memory.ullAvailPhys, memory.ullAvailPageFile,
+                uint64_t remaining = operation_spool_headroom({memory.ullAvailPhys, memory.ullAvailPageFile,
                     s.writer->startup_memory.physical_reserve, s.writer->startup_memory.commit_reserve});
                 if (const auto ceiling = reference_test.memory_ceiling) {
-                    // Fixture: a machine with only `ceiling` bytes for this take; what the take
-                    // holds (main frames and references) counts against it.
-                    const uint64_t held = s.writer->writer_bytes + s.writer->reference_bytes;
-                    s.remaining_memory = std::min<uint64_t>(s.remaining_memory, ceiling - std::min(ceiling, held));
+                    // Fixture: a machine with only `ceiling` bytes for this take. Counted are the
+                    // writer's frames and references and what is read back but not handed over yet.
+                    uint64_t held = 0;
+                    for (const auto &f : s.queued)
+                        held += (f.bytes ? f.byte_count : 0) + (f.ref.bytes ? f.ref.byte_count : 0) +
+                                (f.stage.bytes ? f.stage.byte_count : 0);
+                    std::unique_lock guard(s.writer->mutex, std::defer_lock);
+                    if (!writer_locked && !guard.try_lock()) return;   // the earlier estimate stands
+                    held += s.writer->writer_bytes + s.writer->reference_bytes;
+                    remaining = std::min<uint64_t>(remaining, ceiling - std::min(ceiling, held));
                 }
+                s.remaining_memory = remaining;
             };
             if (now >= s.next_memory_poll) {
                 s.next_memory_poll = now + 250;
-                poll_memory();
+                poll_memory(false);
                 if (reference_test.stale_memory) s.remaining_memory = 0;   // fixture: a stale, too low estimate
             }
             // The cached estimate is refreshed at most once per Present, when it
             // alone would hold a main frame or drop a reference (S6c, B03).
             bool memory_refreshed = false;
+            // Called with the writer's mutex held.
             const auto fits_memory = [&](uint64_t need) {
                 if (need <= s.remaining_memory) return true;
                 if (!memory_refreshed) {
                     memory_refreshed = true;
-                    poll_memory();
+                    poll_memory(true);
                 }
                 return need <= s.remaining_memory;
+            };
+            // Kept references give their memory back until `goal` bytes are free: stage
+            // windows before interval references, past the opening before the opening.
+            // Within each of those newest first, no more than is missing, and the
+            // system is asked again after every batch (S6f).
+            const auto reclaim_references = [&](uint64_t goal) {
+                auto &writer = *s.writer;
+                poll_memory(true);
+                for (const auto &[stage_window, opening_too] : {std::pair{true, false}, std::pair{false, false},
+                                                                 std::pair{true, true}, std::pair{false, true}}) {
+                    const bool stages = stage_window, openings = opening_too;
+                    const unsigned opening = stages ? s.sampling.stage_head : s.sampling.interval_head;
+                    while (goal > s.remaining_memory) {
+                        const uint64_t missing = goal - s.remaining_memory;
+                        uint64_t freed = 0;
+                        const auto take = [&](unsigned index, fan_reference_payload &p) {
+                            if (freed >= missing || !p.bytes || (!openings && index < opening)) return;
+                            freed += p.byte_count;
+                            ++writer.reclaimed_windows;
+                            writer.reference_bytes -= p.byte_count;
+                            if (stages) writer.stage_bytes -= p.byte_count;
+                            p.bytes.reset();
+                            p.byte_count = 0;
+                            p.state = fan_reference_state::skipped;
+                            p.reason = stages ? "stage_memory_reclaimed" : "reference_memory_reclaimed";
+                        };
+                        // Everything in pending is newer than everything in deferred.
+                        for (size_t i = writer.pending.size(); i-- > writer.write_cursor;)
+                            take(writer.pending[i].index, stages ? writer.pending[i].stage : writer.pending[i].ref);
+                        for (auto it = writer.deferred.rbegin(); it != writer.deferred.rend(); ++it)
+                            take(it->index, stages ? it->stage : it->ref);
+                        if (!freed) break;
+                        writer.reclaimed_bytes += freed;
+                        if (!writer.reclaim_present) writer.reclaim_present = current_present;
+                        poll_memory(true);
+                    }
+                }
             };
             for (auto next = s.queued.begin(); next != s.queued.end(); ++next) {
                 auto *fault = stage_operation_payload(context, *next, s.gpu);
@@ -1419,8 +1494,12 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                 }
                 const auto free_spool = s.writer->max_writer_bytes - s.writer->writer_bytes;
                 const auto refill_threshold = bytes + 2ull * (32 + size_t(s.gpu.tile_capacity) * fan_operation_tile_bytes);
-                if (recording && s.writer->writer_frames && !s.writer->spill_present &&
-                    (free_spool < refill_threshold || !fits_memory(refill_threshold))) {
+                const uint64_t frame_need = head.bytes ? 0 : bytes;
+                const auto holding_burst = [&] { return recording && s.writer->writer_frames && !s.writer->spill_present; };
+                // Short of memory, the references yield before the main take starts writing early.
+                const uint64_t memory_goal = holding_burst() && free_spool >= refill_threshold ? refill_threshold : frame_need;
+                if (!fits_memory(memory_goal)) reclaim_references(memory_goal);
+                if (holding_burst() && (free_spool < refill_threshold || !fits_memory(refill_threshold))) {
                     // Normally hold the burst until the final captured Present.
                     // Start disk work early only to protect an actual memory bound.
                     if (fan_operation_writer::wake(s.writer)) {
@@ -1432,7 +1511,9 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                 {
                     // The references yield to the main take before they are read back;
                     // the experimental stage window yields first.
-                    const auto main_need = head.bytes ? 0 : bytes;
+                    // A new reference must also leave the room the burst needs, or it would
+                    // only be reclaimed at the next frame.
+                    const uint64_t margin = holding_burst() ? refill_threshold - bytes : 0;
                     const auto need = [](const fan_reference_payload &p) {
                         return p.state == fan_reference_state::captured && !p.bytes ?
                             32 + size_t(p.tiles) * fan_reference_tile_bytes : size_t(0);
@@ -1459,127 +1540,40 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                         s.writer->stage_head = s.sampling.stage_head;
                         sample();
                     }
-                    if (!s.sampling.continuous) {
-                        // A grid grows only if the grown grid demonstrably makes room for this
-                        // frame (S6e): the bytes that would remain are computed first, counting
-                        // the opening, frame 0 and every reference that stays on the grid, plus
-                        // what the writer holds out of reach (in flight). Otherwise only this
-                        // frame's window is dropped and the grid and the kept references stay.
-                        const auto kept_after = [&](bool stage_window, unsigned stride) {
-                            const unsigned opening = stage_window ? s.sampling.stage_head : s.sampling.interval_head;
-                            uint64_t listed = 0, kept = 0;
-                            const auto add = [&](unsigned index, const fan_reference_payload &p) {
-                                if (!p.bytes) return;
-                                listed += p.byte_count;
-                                if (index < opening || index % stride == 0) kept += p.byte_count;
-                            };
-                            for (size_t i = s.writer->write_cursor; i < s.writer->pending.size(); ++i)
-                                add(s.writer->pending[i].index, stage_window ? s.writer->pending[i].stage : s.writer->pending[i].ref);
-                            for (const auto &d : s.writer->deferred) add(d.index, stage_window ? d.stage : d.ref);
-                            const uint64_t held = stage_window ? s.writer->stage_bytes :
-                                s.writer->reference_bytes - std::min<uint64_t>(s.writer->reference_bytes, s.writer->stage_bytes);
-                            return kept + (held - std::min(held, listed));   // in flight: not freeable
-                        };
-                        const auto on = [&](bool stage_window, unsigned stride) {
-                            return head.index < (stage_window ? s.sampling.stage_head : s.sampling.interval_head) ||
-                                   head.index % stride == 0;
-                        };
-                        // Smallest power-of-two growth of the stage grid that fits, or 0.
-                        const auto stage_fit = [&](uint64_t limit, uint64_t others) -> unsigned {
-                            for (unsigned stride = s.sampling.stage_stride * 2; stride <= s.sampling.max_stride; stride *= 2)
-                                if (kept_after(true, stride) + others + (on(true, stride) ? need(head.stage) : 0) <= limit)
-                                    return stride;
-                            return 0;
-                        };
-                        for (unsigned round = 0; round < 4; ++round) {
-                            const auto stage_need = need(head.stage), interval_need = need(head.ref);
-                            const bool stage_over = stage_need &&
-                                s.writer->stage_bytes + stage_need > s.writer->stage_queue_limit;
-                            const bool total_over = (stage_need || interval_need) &&
-                                s.writer->reference_bytes + stage_need + interval_need > s.writer->reference_queue_limit;
-                            if (!stage_over && !total_over) break;
-                            if (stage_over) {
-                                // Over its own cap: a coarser stage grid only if it makes room.
-                                if (const unsigned stride = stage_fit(s.writer->stage_queue_limit, 0)) {
-                                    s.sampling.stage_stride = stride;
-                                    thin_references(*s.writer, s.sampling);
-                                    sample();
-                                } else {
-                                    drop_reference(head.stage, s.stage, "stage_queue_limit");
-                                }
-                                continue;
-                            }
-                            if (stage_need) {
-                                // Over the total: this frame's stage window yields first, before the
-                                // interval grid is touched (S6c). Stage windows already kept stay.
-                                drop_reference(head.stage, s.stage, "stage_yields_to_interval");
-                                continue;
-                            }
-                            // Only the interval is over: the smallest interval growth (the stage grid
-                            // following it) after which this frame fits; none, and only it is dropped.
-                            unsigned chosen = 0;
-                            for (unsigned stride = s.sampling.stride * 2; stride <= s.sampling.max_stride; stride *= 2) {
-                                const unsigned stage_stride = std::max(s.sampling.stage_stride, stride);
-                                if (kept_after(false, stride) + kept_after(true, stage_stride) +
-                                    (on(false, stride) ? interval_need : 0) <= s.writer->reference_queue_limit) {
-                                    chosen = stride;
-                                    break;
-                                }
-                            }
-                            if (!chosen) break;   // dropped below with reference_queue_limit, grid unchanged
-                            s.sampling.stride = chosen;
-                            s.sampling.stage_stride = std::max(s.sampling.stage_stride, chosen);
-                            thin_references(*s.writer, s.sampling);
-                            sample();
-                        }
-                    }
                     for (auto *window : {&head.stage, &head.ref}) {
                         auto &gpu = window == &head.stage ? s.stage : s.ref;
                         const auto own = need(*window);
                         if (!own) continue;
                         const auto other = need(window == &head.stage ? head.ref : head.stage);
-                        if (window == &head.stage && s.writer->stage_bytes + own > s.writer->stage_queue_limit)
-                            drop_reference(*window, gpu, "stage_queue_limit");
-                        else if (s.writer->reference_bytes + own + other > s.writer->reference_queue_limit)
-                            drop_reference(*window, gpu, gpu.why("reference_queue_limit", "stage_queue_limit"));
-                        else if (bytes + own + other > free_spool)
+                        if (bytes + own + other > free_spool)
                             drop_reference(*window, gpu, gpu.why("reference_spool_limit", "stage_spool_limit"));
-                        else if (!fits_memory(main_need + own + other))
+                        else if (!fits_memory(frame_need + own + other + margin))
                             drop_reference(*window, gpu, gpu.why("reference_memory_reserve", "stage_memory_reserve"));
                     }
-                }
-                if (!head.bytes && bytes <= free_spool && !fits_memory(bytes)) {
-                    // Real memory pressure (the refreshed estimate still does not fit the
-                    // main frame): kept references give their memory back first (S6e),
-                    // stage windows before interval references, past the opening before
-                    // the opening, newest first; then the estimate is read again.
-                    const auto reclaim = [&](bool stage_window, bool opening_too) {
-                        const unsigned opening = stage_window ? s.sampling.stage_head : s.sampling.interval_head;
-                        const auto take = [&](unsigned index, fan_reference_payload &p) {
-                            if (!p.bytes || (!opening_too && index < opening)) return;
-                            s.writer->reference_bytes -= p.byte_count;
-                            if (stage_window) s.writer->stage_bytes -= p.byte_count;
-                            p.bytes.reset();
-                            p.byte_count = 0;
-                            p.state = fan_reference_state::skipped;
-                            p.reason = stage_window ? "stage_memory_reclaimed" : "reference_memory_reclaimed";
-                        };
-                        for (auto it = s.writer->deferred.rbegin(); it != s.writer->deferred.rend(); ++it)
-                            take(it->index, stage_window ? it->stage : it->ref);
-                        for (size_t i = s.writer->pending.size(); i-- > s.writer->write_cursor;)
-                            take(s.writer->pending[i].index, stage_window ? s.writer->pending[i].stage : s.writer->pending[i].ref);
-                    };
-                    for (const auto [stage_window, opening_too] : {std::pair{true, false}, std::pair{false, false},
-                                                                    std::pair{true, true}, std::pair{false, true}}) {
-                        if (!s.writer->reference_bytes) break;
-                        reclaim(stage_window, opening_too);
-                        poll_memory();
-                        if (bytes <= s.remaining_memory) break;
+                    if (need(head.ref) || need(head.stage)) {
+                        auto &writer = *s.writer;
+                        const reference_budget budget{writer.reference_queue_limit, writer.stage_queue_limit,
+                                                      writer.reference_bytes, writer.stage_bytes};
+                        const auto decision = decide_reference(s.sampling, budget, head.index, need(head.ref), need(head.stage),
+                            [&](const auto &visit) {
+                                const auto give = [&](const auto &f) {
+                                    visit(f.index, f.ref.bytes ? f.ref.byte_count : 0, f.stage.bytes ? f.stage.byte_count : 0);
+                                };
+                                for (size_t i = writer.write_cursor; i < writer.pending.size(); ++i) give(writer.pending[i]);
+                                for (const auto &d : writer.deferred) give(d);
+                            });
+                        if (decision.stride != s.sampling.stride || decision.stage_stride != s.sampling.stage_stride) {
+                            s.sampling.stride = decision.stride;
+                            s.sampling.stage_stride = decision.stage_stride;
+                            thin_references(writer, s.sampling);
+                        }
+                        if (need(head.stage) && !decision.stage) drop_reference(head.stage, s.stage, decision.stage_reason);
+                        if (need(head.ref) && !decision.interval) drop_reference(head.ref, s.ref, "reference_queue_limit");
                     }
                 }
-                if (bytes > free_spool || (!head.bytes && !fits_memory(bytes))) {
+                if (bytes > free_spool || !fits_memory(frame_need)) {
                     writer_full = true;
-                    memory_reserve_reached = !head.bytes && bytes > s.remaining_memory;
+                    memory_reserve_reached = frame_need > s.remaining_memory;
                     if (!recording && s.writer->writer_frames) fan_operation_writer::wake(s.writer);
                     break;
                 }
@@ -1680,16 +1674,9 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     lock.lock();
                 }
             }
-            // A reference callback still running here (another thread) would race the
-            // windows' GPU objects: this frame's windows are skipped, the main take goes on.
-            const bool reference_overlap = active_reference_callbacks.load() != 0;
-            if (reference_overlap) {
-                if (s.reference) { frame.ref.state = fan_reference_state::skipped; frame.ref.reason = "reference_callback_overlap"; }
-                if (s.stage_enabled) { frame.stage.state = fan_reference_state::skipped; frame.stage.reason = "stage_callback_overlap"; }
-            }
-            if (s.reference && !reference_overlap)
+            if (s.reference)
                 dispatch_reference(lock, context, s.ref, frame.ref, s.sampling.on(frame.index, false));
-            if (s.stage_enabled && !reference_overlap) {
+            if (s.stage_enabled) {
                 // A stage window must hold the selected draws' target (S6c, I07);
                 // without a selected draw the plates are stale, so only real
                 // changes keep a tile (M01).
@@ -1729,8 +1716,7 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     s.roles = {};
     s.tower_group = {};
     s.gpu.source_id = 0;
-    s.ref.reset_interval();
-    s.stage.reset_interval();
+    released_targets = {s.ref.reset_interval(), s.stage.reset_interval()};
     s.selection_target = nullptr;
     s.selection_seen = false;
     s.selection_first = s.stage_first = UINT_MAX;
@@ -1751,5 +1737,8 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
     if (!s.accepting && s.queued.empty()) seal_operation(s.retired);
     if (s.paced && s.accepting) recording = s.pacing.choose_next(qpc);
     s.busy = false;
-    if (s.retired && s.sealed && !active_reference_callbacks.load()) finish_operation(lock);
+    // No Present follows once the swapchain is gone, also when the writer could not
+    // be started. A draw callback still unwinding finishes the take itself.
+    if (s.retired && (s.sealed || s.writer->finished.load()) && !active_fan_callbacks.load()) finish_operation(lock);
+    if (lock.owns_lock()) lock.unlock();
 }

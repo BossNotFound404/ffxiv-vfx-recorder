@@ -157,6 +157,7 @@ public sealed partial class Plugin
         if (MemoryWarning() is { } warning) WrappedPresetText(warning);
         string[] keys = candidates.Where(k => genericChecked.Contains(k.Key)).Select(k => k.Key).ToArray();
         if (genericNotice.Length > 0) WrappedPresetText(genericNotice);
+        DrawLabWarning();
         ImGui.BeginDisabled(keys.Length == 0 || !CanBegin());
         if (ImGui.Button($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
         ImGui.EndDisabled();
@@ -182,6 +183,24 @@ public sealed partial class Plugin
     private Task<GenericSequence.FfmpegInfo>? ffmpegCheck;
     private string ffmpegNotice = "";
 
+    private long labCheckTicks = long.MinValue;
+    private Task? labCheck;
+
+    // Next to the record buttons of all three recorders. The ready marker is read in the
+    // background every few seconds, so the warning is there before the first recording.
+    private void DrawLabWarning()
+    {
+        long now = Environment.TickCount64;
+        if (labCheck is not { IsCompleted: false } && client.IsLoggedIn && !IsBusy() && now - 5000 > labCheckTicks)
+        {
+            labCheckTicks = now;
+            labCheck = Task.Run(FanSequenceBridge.RefreshTestFaults);
+        }
+        if (FanSequenceBridge.TestFaultsActive)
+            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f),
+                "注意：采集扩展启用了实验室测试设置。\n这时录到的素材和参考不是正常录制，请勿用于成品。");
+    }
+
     private void DrawExportOptions()
     {
         if (!ImGui.TreeNode("导出设置###genericExport")) return;
@@ -201,8 +220,6 @@ public sealed partial class Plugin
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
         bool reference = shortcutSettings.ReferenceCapture;
-        if (FanSequenceBridge.TestFaultsActive)
-            WrappedPresetText("注意：采集扩展正在运行测试故障注入（实验室设置）。这时录到的素材和参考不是正常录制，请勿用于成品。");
         if (ImGui.Checkbox("手动录制时同时保存核对用参考画面（文件会变大；不影响导出，用于核对已观察范围内图层重组与游戏画面的差异）", ref reference))
         {
             shortcutSettings.ReferenceCapture = reference;

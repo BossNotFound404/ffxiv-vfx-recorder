@@ -14,21 +14,30 @@
 //      A -> B -> A one consistent target
 //   7  12 Presents out of every 48 render ground A + the unselected spark only
 //   8  ground A + the unselected spark only, every Present (empty control)
+//   9  as 4, while a second thread clears the target during Present (S6f);
+//      clears.txt gets the milliseconds each of those clears waited
+//  10  as 0, while a second thread clears and copies its own small textures
+//      on the same immediate context without a pause
+//  11  as 10; when resize.flag appears the swapchain is resized once (to the same
+//      size) between the last draw and Present, and the flag is removed
+//  12  a new target every Present, released by the application before Present
 // At startup it saves the truth planes: the target after ground A only
 // (truth-before), after the full pass for 3 and 6 smoke vertices, and after
 // ground A + spark only (truth-spark).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <wrl/client.h>
 #include <array>
+#include <atomic>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 using Microsoft::WRL::ComPtr;
 // The cost measurement builds a full-target variant: /DFIXTURE_SCALE=8 gives
 // 2560x1440 with every shape scaled up by the same factor.
@@ -270,14 +279,62 @@ int main() {
         }
         frame(groundA.Get(), 0, 3, true, false);
         readback(context.Get(), target.Get(), stage.Get(), "truth-spark.rgba16f");
+
+        // Second thread on the same immediate context (modes 9-11).
+        ComPtr<ID3D11Multithread> threading;
+        check(context.As(&threading), "get multithread interface");
+        D3D11_TEXTURE2D_DESC smallDesc{};
+        smallDesc.Width = smallDesc.Height = 64; smallDesc.Format = fp16;
+        smallDesc.MipLevels = smallDesc.ArraySize = smallDesc.SampleDesc.Count = 1;
+        smallDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> workA, workB;
+        ComPtr<ID3D11RenderTargetView> workRtv;
+        check(device->CreateTexture2D(&smallDesc, nullptr, &workA), "create worker texture A");
+        check(device->CreateTexture2D(&smallDesc, nullptr, &workB), "create worker texture B");
+        check(device->CreateRenderTargetView(workA.Get(), nullptr, &workRtv), "create worker view");
+        struct worker_thread {
+            std::atomic<int> mode = 0;
+            std::atomic<bool> stop = false;
+            HANDLE go = CreateEventW(nullptr, FALSE, FALSE, nullptr), finished = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            std::thread thread;
+            ~worker_thread() {
+                stop = true;
+                SetEvent(go);
+                if (thread.joinable()) thread.join();
+                CloseHandle(go);
+                CloseHandle(finished);
+            }
+        } worker;
+        worker.thread = std::thread([&] {
+            while (!worker.stop) {
+                const int mode = worker.mode;
+                if (mode == 10 || mode == 11) {
+                    context->ClearRenderTargetView(workRtv.Get(), magenta);
+                    context->CopyResource(workB.Get(), workA.Get());
+                    SwitchToThread();
+                } else if (WaitForSingleObject(worker.go, 20) == WAIT_OBJECT_0 && !worker.stop) {
+                    Sleep(5);   // the main thread is inside Present by now
+                    const auto asked = GetTickCount64();
+                    context->ClearRenderTargetView(targetRtv.Get(), magenta);
+                    std::ofstream("clears.txt", std::ios::app) << GetTickCount64() - asked << '\n';   // how long it waited
+                    SetEvent(worker.finished);
+                }
+            }
+        });
         int last = -1;
         unsigned long long counter = 0;
         const auto deadline = GetTickCount64() + (FIXTURE_SCALE > 1 ? 1200000 : 180000);   // the cost run is long
         while (GetFileAttributesW(L"stop.flag") == INVALID_FILE_ATTRIBUTES && GetTickCount64() < deadline) {
             int mode = 0;
             std::ifstream("mode.txt") >> mode;
-            if (mode < 0 || mode == 1 || mode > 8) throw std::runtime_error("unknown mode");
+            if (mode < 0 || mode == 1 || mode > 12) throw std::runtime_error("unknown mode");
             ++counter;
+            if (mode >= 9 && mode <= 11) threading->SetMultithreadProtected(TRUE);
+            worker.mode = mode;
+            if (mode == 12) {
+                target = plane(device.Get(), D3D11_BIND_RENDER_TARGET);
+                check(device->CreateRenderTargetView(target.Get(), nullptr, &targetRtv), "create fresh target view");
+            }
             auto *parameter = paramViews[counter & 1].Get();
             context->PSSetShaderResources(4, 1, &parameter);
             // Mode 7: blocks of 12 Presents out of 48, so the 60 Hz sampler lands in them.
@@ -310,12 +367,31 @@ int main() {
             } else if (mode == 3) {
                 context->ClearRenderTargetView(targetRtv.Get(), magenta);
             }
-            if (mode != 4) {
+            if (mode == 11 && DeleteFileW(L"resize.flag")) {
+                context->OMSetRenderTargets(0, nullptr, nullptr);
+                backRtv.Reset();
+                back.Reset();
+                check(swapchain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0), "resize swapchain");
+                check(swapchain->GetBuffer(0, IID_PPV_ARGS(&back)), "get resized buffer");
+                check(device->CreateRenderTargetView(back.Get(), nullptr, &backRtv), "create resized view");
+            }
+            if (mode == 12) {
+                auto *back0 = backRtv.Get();
+                context->OMSetRenderTargets(1, &back0, nullptr);
+                targetRtv.Reset();
+                target.Reset();
+            } else if (mode != 4 && mode != 9) {
                 auto *back0 = backRtv.Get();
                 context->OMSetRenderTargets(1, &back0, nullptr);
                 context->ClearRenderTargetView(backRtv.Get(), clearBlack);
             }
+            if (mode == 9) SetEvent(worker.go);
             check(swapchain->Present(1, 0), "present");
+            if (mode == 9) WaitForSingleObject(worker.finished, INFINITE);
+            if (mode == 12 && !target) {
+                target = plane(device.Get(), D3D11_BIND_RENDER_TARGET);
+                check(device->CreateRenderTargetView(target.Get(), nullptr, &targetRtv), "create next target view");
+            }
             if (last != mode) {
                 std::ofstream("mode.ack.tmp") << mode;
                 if (!MoveFileExW(L"mode.ack.tmp", L"mode.ack", MOVEFILE_REPLACE_EXISTING))
