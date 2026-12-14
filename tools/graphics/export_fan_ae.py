@@ -494,6 +494,12 @@ def main():
     action.add_argument("--find-ffmpeg", action="store_true", help="0.7: report the ffmpeg that would be used as JSON")
     action.add_argument("--verify-export", type=Path, metavar="EXPORT_DIR",
                         help="0.7.1: full integrity check of one generic export folder as JSON")
+    action.add_argument("--still", type=Path, metavar="EXPORT_DIR",
+                        help="0.8: one raw frame of --index as a transparent PNG into EXPORT_DIR/04-still")
+    cli.add_argument("--still-frame", type=int, default=0, help="0.8: with --still, zero-based raw frame")
+    cli.add_argument("--still-backing", choices=("dark", "mid", "light"), default="dark",
+                     help="0.8: with --still, the background brightness the PNG is fitted to")
+    cli.add_argument("--still-size", type=int, default=0, help="0.8: with --still, longest edge in pixels (0: as recorded)")
     cli.add_argument("--formats", default="exr",
                      help="0.7: comma-separated exr,h264,prores (generic recordings; default exr)")
     cli.add_argument("--ffmpeg", help="0.7: ffmpeg.exe path or folder (default: search PATH and common folders)")
@@ -547,6 +553,13 @@ def main():
                 print(text)
         except OSError as exc:
             cli.exit(1, f"无法读取采集目录。{exc}\n")
+        return
+    if args.still:
+        import still_export
+        try:
+            still_export.main_json(args)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            cli.exit(1, f"未能导出静态图。{exc}\n")
         return
     progress = ProgressFile(args.progress)
     atexit.register(progress.close)  # also runs on cli.exit()

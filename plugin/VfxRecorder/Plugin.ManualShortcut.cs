@@ -30,6 +30,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ReferenceStageDiagnostic { get; set; }
     // Diagnostic: a reference on every frame until the budget runs out (short takes).
     public bool ReferenceContinuousDiagnostic { get; set; }
+    // 0.8.0 (S7): the blue fan / tower recorders from before 0.6; generic recording replaces them.
+    public bool ShowLegacyRecorder { get; set; }
 }
 
 public sealed partial class Plugin
@@ -65,7 +67,7 @@ public sealed partial class Plugin
                 pi.SavePluginConfig(shortcutSettings);
             }
         }
-        ImGui.TextWrapped("也可把 /vfxrec toggle 放入游戏宏并绑定热键。分开操作可用 /vfxrec start fan、/vfxrec start tower 和 /vfxrec stop。");
+        ImGui.TextWrapped("用当前勾选的绘制和最长秒数开始，再按一次停止并保存。每次登录要先在面板里验证过。也可把 /vfxrec toggle 放进游戏宏；分开操作用 /vfxrec start 和 /vfxrec stop。");
     }
 
     private void PollShortcut()
@@ -89,16 +91,44 @@ public sealed partial class Plugin
         switch (words)
         {
             case []: Show(); break;
-            case ["start"]: StartManual(); break;
-            case ["start", "fan"]: StartManual(false); break;
-            case ["start", "tower"]: StartManual(true); break;
+            case ["start"]: StartGeneric(); break;
+            case ["start", "fan"]: StartGeneric(false); break;
+            case ["start", "tower"]: StartGeneric(true); break;
             case ["stop"]: RequestManualStop(); break;
             case ["toggle"]: ToggleManual(); break;
             default:
-                status = "用法：/vfxrec start [fan|tower]、/vfxrec stop、/vfxrec toggle。";
+                shortcutNotice = "用法：/vfxrec start [fan|tower]、/vfxrec stop、/vfxrec toggle。";
                 Show();
                 break;
         }
+    }
+
+    // S7: the hotkey and /vfxrec drive the generic recorder. Its plan (which draws) comes from this
+    // login's verification, so they can only start what the panel has already prepared.
+    private volatile string shortcutNotice = "";
+
+    private void StartGeneric(bool? tower = null)
+    {
+        Show();
+        if (tower is bool wanted && pickedPreset?.Path != (wanted ? PresetLibrary.TowerPath : PresetLibrary.FanPath))
+        {
+            if (!IsBusy() && ChooseBuiltinPreset(wanted))
+                shortcutNotice = $"已选中{(wanted ? "分摊塔" : "蓝扇")}。请先在步骤 2 验证，完成后再开始录制。";
+            return;
+        }
+        shortcutNotice = GenericStartProblem() ?? "";
+        if (shortcutNotice.Length == 0) Interlocked.Exchange(ref genericStart, 1);
+    }
+
+    private string? GenericStartProblem()
+    {
+        if (IsBusy()) return "当前还有操作没有结束，请稍后再开始录制。";
+        if (!CanBegin()) return "请先登录并等切场完成，再开始录制。";
+        if (pickedPreset is not { } preset) return "请先选择一个预设。";
+        if (verificationTarget is not { Last: { } receipt } target || target.Path != preset.Path ||
+            genericPlan is not { } plan || plan.RunId != receipt.RunId)
+            return "请先完成步骤 2 的验证，再用快捷键开始录制。";
+        return plan.Plan.Keys.Any(k => genericChecked.Contains(k.Key)) ? null : "请至少勾选一组要录的绘制。";
     }
 
     private void StartManual(bool? explicitTower = null)
@@ -124,18 +154,23 @@ public sealed partial class Plugin
 
     private void RequestManualStop()
     {
+        if (genericTrial is { } trial)
+        {
+            if (trial.Recording && !trial.Exporting) trial.SaveRequested = true;
+            return;
+        }
         if (job is { ManualStop: true, UsingScene: true, CancelRequested: false } active)
             active.StopRequested = true;
         else if (!IsBusy())
         {
-            status = "当前没有正在进行的手动录制。";
+            shortcutNotice = "当前没有正在进行的录制。";
             Show();
         }
     }
 
     private void ToggleManual()
     {
-        if (job != null) RequestManualStop();
-        else StartManual();
+        if (job != null || genericTrial != null) RequestManualStop();
+        else StartGeneric();
     }
 }

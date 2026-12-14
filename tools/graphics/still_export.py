@@ -1,0 +1,160 @@
+"""One recorded frame as a transparent PNG (0.8.0, S7).
+
+The layers mean  picture = background * Multiply + Add  on display values, the
+rule the video export and the AE importer use. A PNG has one opacity for all
+three channels, so in general it cannot be exact on every background. For each
+pixel this module finds the colour and opacity with the least squared error
+over a range of backgrounds the user picks. Inside that range even pure light,
+which 1 - mean(Multiply) turns fully transparent, stays visible.
+"""
+import hashlib
+import json
+from pathlib import Path
+import os
+
+import numpy as np
+from PIL import Image
+
+# Range of background values (0-1, display) each choice is fitted to. The
+# default covers the usual dark arena floors (XIVPlan: #40352c on #292929).
+BACKINGS = {"dark": (0.05, 0.35), "mid": (0.25, 0.60), "light": (0.60, 1.00)}
+FOLDER = "04-still"
+SAMPLES = 9
+MARGIN = 2
+
+
+def solve(gain, emission, low, high):
+    """(H, W, 3) layers -> premultiplied colour (H, W, 3) and opacity (H, W, 1), both 0-1."""
+    colour, opacity = np.zeros(gain.shape, np.float64), np.zeros(gain.shape[:2] + (1,), np.float64)
+    active = np.any(gain != 1, axis=-1) | np.any(emission != 0, axis=-1)
+    if active.any():
+        colour[active], opacity[active] = _solve_pixels(gain[active].astype(np.float64), emission[active].astype(np.float64), low, high)
+    return colour, opacity
+
+
+def _solve_pixels(gain, emission, low, high):
+    """The same for (N, 3) pixels with an effect."""
+    n = SAMPLES
+    b = np.linspace(low, high, n, dtype=np.float64)
+    sum_b, sum_bb = float(b.sum()), float((b * b).sum())
+    sum_y, sum_by, sum_yy = (np.zeros(gain.shape, np.float64) for _ in range(3))
+    for value in b:
+        y = np.clip(value * gain + emission, 0, 1)   # what the screen shows
+        sum_y += y
+        sum_by += value * y
+        sum_yy += y * y
+
+    def fit(t):
+        """Best colour for transmission t, and its squared error summed over RGB."""
+        c = np.clip((sum_y - t * sum_b) / n, 0, 1 - t)
+        e = t * t * sum_bb + n * c * c + sum_yy + 2 * t * c * sum_b - 2 * t * sum_by - 2 * c * sum_y
+        return c, e.sum(-1, keepdims=True)
+
+    # The error is a convex quadratic in (t, colour) over a convex set, so its
+    # minimum over the colour is convex in t: after comparing t with t +- step
+    # the best t lies within one step of the winner, and the step can halve.
+    best_t = np.full((len(gain), 1), 0.5)
+    best_c, best_e = fit(best_t)
+
+    def consider(t, margin=0.0):
+        nonlocal best_t, best_c, best_e
+        c, e = fit(t)
+        better = e < best_e + margin
+        best_t, best_c, best_e = (np.where(better, new, old) for new, old in ((t, best_t), (c, best_c), (e, best_e)))
+
+    step = 0.25
+    while step > 1 / 2048:
+        centre = best_t
+        consider(np.clip(centre - step, 0, 1))
+        consider(np.clip(centre + step, 0, 1))
+        step /= 2
+    consider(np.zeros_like(best_t), 1e-9)
+    consider(np.ones_like(best_t), 1e-9)   # nothing to show: exactly transparent
+    return best_c, 1 - best_t
+
+
+def quantize(colour, opacity):
+    """Premultiplied floats -> straight 8-bit RGBA; invisible pixels carry no colour."""
+    alpha = np.rint(np.clip(opacity, 0, 1) * 255)
+    straight = np.divide(colour, np.maximum(opacity, 1e-9))
+    rgb = np.where(alpha > 0, np.rint(np.clip(straight, 0, 1) * 255), 0)
+    return np.concatenate([rgb, alpha], axis=-1).astype(np.uint8)
+
+
+def shrink(colour, opacity, longest):
+    """Resize premultiplied data, so transparent neighbours do not bleed into the edges."""
+    h, w = opacity.shape[:2]
+    if not longest or max(h, w) <= longest:
+        return colour, opacity
+    size = max(1, round(w * longest / max(h, w))), max(1, round(h * longest / max(h, w)))
+    planes = [np.asarray(Image.fromarray(plane.astype(np.float32)).resize(size, Image.Resampling.LANCZOS))
+              for plane in (*np.moveaxis(colour, -1, 0), opacity[..., 0])]
+    alpha = np.clip(planes[3], 0, 1)[..., None]
+    return np.clip(np.stack(planes[:3], -1), 0, alpha), alpha
+
+
+def error_on(rgba, gain, emission, value):
+    """(mean, 99th percentile) of the worst channel's error on one gray, 0-255, effect pixels only."""
+    active = (np.abs(gain - 1).max(-1) > 1 / 1024) | (np.abs(emission).max(-1) > 1 / 1024)
+    q = rgba.astype(np.float64) / 255
+    shown = value * (1 - q[..., 3:]) + q[..., :3] * q[..., 3:]
+    error = np.abs(shown - np.clip(value * gain.astype(np.float64) + emission, 0, 1)).max(-1)[active] * 255
+    return (float(error.mean()), float(np.percentile(error, 99))) if error.size else (0.0, 0.0)
+
+
+def publish(image, folder, stem):
+    """Write once: the same picture again reuses its file, another one never replaces it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    temp = folder / f".{stem}.{os.getpid()}.partial"
+    try:
+        image.save(temp, format="PNG", optimize=True)
+        digest = hashlib.sha256(temp.read_bytes()).hexdigest()
+        for number in range(1, 1000):
+            target = folder / (f"{stem}.png" if number == 1 else f"{stem}_{number}.png")
+            if not target.exists():
+                os.rename(temp, target)
+                return target
+            if hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+                return target
+        raise FileExistsError(f"同名静态图太多：{folder}")
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def export_still(index, frame_index, folder, backing="dark", longest=0):
+    from pack_fan_operations import decode_frame, inspect_index
+    index = Path(index).resolve(strict=True)
+    if backing not in BACKINGS:
+        raise ValueError(f"未知的底色选项：{backing}")
+    if longest and not 16 <= longest <= 4096:
+        raise ValueError("静态图尺寸超出范围。")
+    record, _, _ = inspect_index(index)
+    frames = record["frames"]
+    if not 0 <= frame_index < len(frames):
+        raise ValueError(f"这次录制没有第 {frame_index} 帧。")
+    frame = frames[frame_index]
+    emission, gain, _, _ = decode_frame(index.parent / frame["file"], frame, record["fullTargetWidth"], record["fullTargetHeight"])
+    active = np.any(gain != 1, axis=-1) | np.any(emission != 0, axis=-1)
+    if not active.any():
+        raise ValueError(f"第 {frame_index} 帧没有特效，请换一帧。")
+    ys, xs = np.nonzero(active.any(1))[0], np.nonzero(active.any(0))[0]
+    y0, y1 = max(0, ys[0] - MARGIN), min(active.shape[0], ys[-1] + 1 + MARGIN)
+    x0, x1 = max(0, xs[0] - MARGIN), min(active.shape[1], xs[-1] + 1 + MARGIN)
+    gain, emission = gain[y0:y1, x0:x1], emission[y0:y1, x0:x1]
+    low, high = BACKINGS[backing]
+    colour, opacity = solve(gain, emission, low, high)
+    full = quantize(colour, opacity)
+    if not full[..., 3].any():
+        raise ValueError(f"第 {frame_index} 帧在所选底色上看不见，请换一帧或换底色。")
+    mean, p99 = error_on(full, gain, emission, (low + high) / 2)
+    image = Image.fromarray(quantize(*shrink(colour, opacity, longest)), "RGBA")
+    stem = f"still_{frame_index:04}_{backing}" + (f"_{longest}" if max(x1 - x0, y1 - y0) > longest > 0 else "")
+    target = publish(image, Path(folder) / FOLDER, stem)
+    return {"file": str(target), "frame": frame_index, "width": image.width, "height": image.height,
+            "backing": backing, "meanError": round(mean, 2), "p99Error": round(p99, 1), "bytes": target.stat().st_size,
+            # The recording was smaller than the size asked for: never enlarged.
+            "smallerThanAsked": bool(longest and max(x1 - x0, y1 - y0) < longest)}
+
+
+def main_json(args):
+    print(json.dumps(export_still(args.index, args.still_frame, args.still, args.still_backing, args.still_size), ensure_ascii=False))

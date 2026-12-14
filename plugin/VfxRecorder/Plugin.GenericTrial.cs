@@ -11,7 +11,7 @@ namespace VfxRecorder;
 // recording and the EXR/raw-data size options.
 public sealed partial class Plugin
 {
-    private sealed record GenericOutput(Guid RunId, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
+    private sealed record GenericOutput(Guid RunId, string Index, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
         string[] Formats, string? VideoNote);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
@@ -162,6 +162,11 @@ public sealed partial class Plugin
         if (ImGui.Button($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
         ImGui.EndDisabled();
         DrawExportOptions();
+        if (ImGui.TreeNode("快捷键与命令###genericShortcut"))
+        {
+            DrawShortcutSettings();
+            ImGui.TreePop();
+        }
 
         if (genericOutput is { } output && output.RunId == receipt.RunId)
         {
@@ -177,6 +182,12 @@ public sealed partial class Plugin
             if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
             ImGui.SameLine();
             if (ImGui.SmallButton("复制导入脚本路径")) ImGui.SetClipboardText(Path.Combine(output.Folder, GenericSequence.Importer));
+            if (shortcutSettings.RawAfterExport != (int)GenericSequence.AfterExport.Delete || stillFolder == output.Folder)
+            {
+                ImGui.SameLine();
+                DrawStillButton(output.Index, output.Folder, "Latest");
+                DrawStill(output.Folder);
+            }
         }
     }
 
@@ -362,7 +373,7 @@ public sealed partial class Plugin
         WrappedPresetText($"用原始数据为以前的通用录制补充导出：{string.Join("、", formats.Select(GenericSequence.FormatName))}" +
             "（在上方「导出设置」中选择格式）。新文件放进原导出目录，已有的格式不会被覆盖，除非确认。");
         if (reexportNotice.Length > 0) WrappedPresetText(reexportNotice);
-        bool busy = IsBusy() || genericTrial != null || compactTask != null;
+        bool busy = IsBusy() || genericTrial != null || compactTask != null || StillBusy;
         ImGui.BeginDisabled(busy || reexportScan is { IsCompleted: false });
         if (ImGui.SmallButton(reexportEntries.Length == 0 ? "列出以前的录制" : "刷新列表"))
         {
@@ -414,14 +425,25 @@ public sealed partial class Plugin
             bool confirm = reexportConfirm == entry.Folder;
             if (ImGui.SmallButton((confirm ? "确认覆盖并导出" : "导出所选格式") + "###re" + entry.Folder))
                 StartReexport(entry, formats, overwrite: confirm);
+            // The latest recording has its own button above; one open panel is drawn once.
+            bool latest = genericOutput?.Folder == entry.Folder && LatestOutputShown;
+            if (!latest)
+            {
+                ImGui.SameLine();
+                DrawStillButton(entry.Index, entry.Folder, entry.Folder);
+            }
             if (confirm)
             {
                 ImGui.SameLine();
                 if (ImGui.SmallButton("取消###reCancel" + entry.Folder)) { reexportConfirm = null; reexportNotice = ""; }
             }
+            if (!latest) DrawStill(entry.Folder);
         }
         ImGui.EndDisabled();
     }
+
+    private bool LatestOutputShown => genericOutput is { } output && pickedPreset?.Path is { } path && verificationTarget is { Last: { } last } target &&
+        target.Path == path && last.RunId == output.RunId && verificationRun == null && genericTrial == null;
 
     private void StartReexport(GenericSequence.ExportEntry entry, string[] formats, bool overwrite)
     {
@@ -578,7 +600,7 @@ public sealed partial class Plugin
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;
                 var result = await GenericSequence.ExportAsync(assembly, take, options, next.Stop.Token).ConfigureAwait(false);
-                return new GenericOutput(next.RunId, result.Folder, take.Frames, take.AffineMismatchFrames,
+                return new GenericOutput(next.RunId, take.Index, result.Folder, take.Frames, take.AffineMismatchFrames,
                     result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote);
             });
             genericNotice = "";

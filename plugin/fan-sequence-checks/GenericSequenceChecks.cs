@@ -119,6 +119,29 @@ internal static class GenericSequenceChecks
         ManyCandidates(directory);
         ExportListStates();
         ReferenceRequestFlag();
+        Stills(directory);
+    }
+
+    // 0.8.0 (S7): the still tool's arguments and its result line.
+    private static void Stills(string directory)
+    {
+        Require(GenericSequence.StillArguments("a.json", "out", 7, "dark", 512).SequenceEqual(
+            ["--index", "a.json", "--still", "out", "--still-frame", "7", "--still-backing", "dark", "--still-size", "512"]), "静态图参数不符。");
+        string folder = Path.Combine(directory, "still-export"), stills = Path.Combine(folder, "04-still");
+        Directory.CreateDirectory(stills);
+        string file = Path.Combine(stills, "still_0007_dark_512.png");
+        File.WriteAllText(file, "png");
+        string Line(string path, double worst, bool small) => "log\n" + System.Text.Json.JsonSerializer.Serialize(new
+        {
+            file = path, frame = 7, width = 300, height = 200, backing = "dark", meanError = 0.42, p99Error = worst, smallerThanAsked = small,
+        }) + "\n";
+        var good = GenericSequence.ReadStill(Line(file, 2, false), folder);
+        Require(good is { Frame: 7, Width: 300, Height: 200, MeanError: 0.42 } && good.Summary.Contains("平均误差 0.4") &&
+            !good.Summary.Contains("近似") && !good.Summary.Contains("放大"), "静态图结果说明错误。");
+        var rough = GenericSequence.ReadStill(Line(file, 90, true), folder);
+        Require(rough.Summary.Contains("近似") && rough.Summary.Contains("没有放大"), "误差较大或尺寸不足时应说明。");
+        Expect(() => GenericSequence.ReadStill(Line(Path.Combine(directory, "elsewhere.png"), 2, false), folder), "导出目录");
+        Expect(() => GenericSequence.ReadStill("{\"file\":" + System.Text.Json.JsonSerializer.Serialize(file) + "}", folder), "不完整");
     }
 
     // 0.8.0-dev: ":ref" only for manual takes, only when asked and advertised.

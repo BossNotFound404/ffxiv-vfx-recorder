@@ -76,18 +76,7 @@ public sealed partial class Plugin
         ImGui.Separator();
         ImGui.TextUnformatted($"裁切{(clip.Tower ? "分摊塔" : "蓝扇")} · 共 {clip.Seconds.Length} 个原始帧（从 0 计）");
         if (clip.Reason.Length > 0) ImGui.TextWrapped(clip.Reason);
-        int cellCount = clip.Columns * clip.Rows;
-        int local = reviewFrame % cellCount;
-        string image = clip.ScrubSheets[reviewFrame / cellCount];
-        if (reviewTextures.GetFromFile(image).TryGetWrap(out var texture, out var loadError))
-        {
-            var uv = new Vector2((float)(local % clip.Columns) / clip.Columns, (float)(local / clip.Columns) / clip.Rows);
-            var uvEnd = uv + new Vector2(1f / clip.Columns, 1f / clip.Rows);
-            float width = Math.Clamp(ImGui.GetContentRegionAvail().X, 24f, 360f);
-            float aspect = (float)texture.Height * clip.Columns / (texture.Width * clip.Rows);
-            ImGui.Image(texture.Handle, new Vector2(width, width * aspect), uv, uvEnd);
-        }
-        else ImGui.TextWrapped(loadError == null ? "正在加载缩略图…" : "无法显示缩略图，可打开关键帧总览。");
+        DrawScrubFrame(clip, reviewFrame);
 
         ImGui.BeginDisabled(ReviewBusy);
         if (clip.Seconds.Length > 1)
@@ -121,7 +110,7 @@ public sealed partial class Plugin
 
     private void DisposeReview()
     {
-        foreach (Task? task in new Task?[] { preparingReview, exportingRange, drawReviewTask })
+        foreach (Task? task in new Task?[] { preparingReview, exportingRange, drawReviewTask, stillPreparing, stillExporting })
             if (task != null) _ = task.ContinueWith(t => { _ = t.Exception; },
                 CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         ClearReview();

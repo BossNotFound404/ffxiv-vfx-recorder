@@ -401,6 +401,46 @@ internal static class GenericSequence
         return $"{entry.Name}：已导出 {string.Join("、", added)}。" + (ReadString(r, "note") ?? "");
     }
 
+    // 0.8.0 (S7): one raw frame as a transparent PNG in the recording's export folder.
+    internal sealed record StillResult(string File, int Frame, int Width, int Height, string Backing, double MeanError, double P99Error,
+        bool SmallerThanAsked)
+    {
+        internal string Summary => FormattableString.Invariant($"已导出第 {Frame} 帧：{Width} × {Height}。") +
+            FormattableString.Invariant($"在所选底色上与原样的平均误差 {MeanError:0.0}，最差处约 {P99Error:0}（满分 255）。") +
+            (P99Error > 40 ? "这个特效发光较多，单张图只能近似；效果不满意时换一帧或换底色。" : "") +
+            (SmallerThanAsked ? "录制时特效在画面里比所选尺寸小，没有放大；想要更大的图，请把镜头拉近重录。" : "");
+    }
+
+    internal static IEnumerable<string> StillArguments(string index, string folder, int frame, string backing, int longest)
+    {
+        yield return "--index"; yield return index;
+        yield return "--still"; yield return folder;
+        yield return "--still-frame"; yield return frame.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        yield return "--still-backing"; yield return backing;
+        yield return "--still-size"; yield return longest.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    internal static StillResult ReadStill(string output, string folder)
+    {
+        using var doc = JsonDocument.Parse(LastLine(output));
+        var r = doc.RootElement;
+        double Number(string name) => r.TryGetProperty(name, out var v) && v.TryGetDouble(out double n) ? n : throw new InvalidDataException("静态图结果不完整。");
+        string file = ReadString(r, "file") ?? "";
+        Require(string.Equals(Path.GetDirectoryName(file), Path.Combine(Path.GetFullPath(folder), "04-still"), StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(file), "静态图没有写到这次录制的导出目录。");
+        return new(file, ReadInt(r, "frame"), ReadInt(r, "width"), ReadInt(r, "height"), ReadString(r, "backing") ?? "",
+            Number("meanError"), Number("p99Error"), ReadFlag(r, "smallerThanAsked"));
+    }
+
+    internal static async Task<StillResult> ExportStillAsync(FileInfo? assembly, string index, string folder, int frame, string backing,
+        int longest, CancellationToken cancellation)
+    {
+        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, StillArguments(index, folder, frame, backing, longest)),
+            "导出静态图", cancellation).ConfigureAwait(false);
+        if (run.ExitCode != 0) throw new InvalidDataException((string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        return ReadStill(run.Output, folder);
+    }
+
     private static long Long(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.TryGetInt64(out long n) ? n : 0;
 

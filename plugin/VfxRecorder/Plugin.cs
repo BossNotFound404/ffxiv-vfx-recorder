@@ -84,7 +84,7 @@ public sealed partial class Plugin : IDalamudPlugin
         sceneProvider.RegisterFunc(IsUsingScene);
         commands.AddHandler("/vfxrec", new CommandInfo((_, args) => HandleCommand(args))
         {
-            HelpMessage = "打开特效录制面板。start [fan|tower] 手动开始，stop 停止并保存，toggle 切换录制。"
+            HelpMessage = "打开特效录制面板。start 用已验证的绘制开始录制，stop 停止并保存，toggle 切换录制。"
         });
         pi.UiBuilder.Draw += Draw;
         pi.UiBuilder.OpenMainUi += Show;
@@ -96,7 +96,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private static readonly string DisplayVersion =
         typeof(Plugin).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "";
 
-    private bool IsBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null;
+    private bool IsBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null || StillBusy;
 
     private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene;
 
@@ -123,11 +123,15 @@ public sealed partial class Plugin : IDalamudPlugin
             ImGui.BeginDisabled(IsBusy());
             DrawPresetPicker();
             ImGui.EndDisabled();
+            if (verificationRun != null || genericTrial != null) shortcutNotice = "";
+            if (shortcutNotice.Length > 0) WrappedPresetText(shortcutNotice);
             // Every preset takes the generic path (S6h); the blue fan and the tower used to skip it.
             if (pickedPreset is { } candidate) DrawPresetVerification(candidate);
-            // 0.6: the blue-fan / tower specific recorders predate generic recording. Kept as a fallback.
-            bool legacy = SelectedPresetCanRecord || job != null || result != null;
-            if (legacy)
+            // 0.6: the blue-fan / tower specific recorders predate generic recording. Hidden since S7
+            // unless asked for below; opening an earlier recording still reports its progress here.
+            bool active = job != null || result != null || status.Length != 0;
+            if (!shortcutSettings.ShowLegacyRecorder) { if (active) DrawResult(); }
+            else if (SelectedPresetCanRecord || active)
             {
                 ImGui.Separator();
                 if (job != null) ImGui.SetNextItemOpen(true);
@@ -165,6 +169,15 @@ public sealed partial class Plugin : IDalamudPlugin
                     }
                 }
                 DrawRendererFrame();
+                ImGui.Separator();
+                bool legacyRecorder = shortcutSettings.ShowLegacyRecorder;
+                if (ImGui.Checkbox("显示旧的专用录制（蓝扇 / 分摊塔）", ref legacyRecorder))
+                {
+                    shortcutSettings.ShowLegacyRecorder = legacyRecorder;
+                    pi.SavePluginConfig(shortcutSettings);
+                }
+                if (legacyRecorder)
+                    WrappedPresetText("旧流程不用验证，分摊塔最长可录 15 秒，但只录预先登记的绘制，蓝扇会缺扇尖的光晕。");
                 ImGui.TreePop();
             }
         }
@@ -190,7 +203,6 @@ public sealed partial class Plugin : IDalamudPlugin
         if (captureMode == CaptureMode.Manual)
         {
             ImGui.TextWrapped($"看到「正在录制」后播放特效，播完点「停止并保存」。上限 {count} 帧（约 {count / 60} 秒），录满后进入回看。");
-            DrawShortcutSettings();
         }
         else ImGui.TextWrapped(captureMode == CaptureMode.Automatic
             ? $"先保持空场，看到「等待特效」后触发。识别到特效后{duration}。最多等 2 分钟。"
