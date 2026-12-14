@@ -183,6 +183,46 @@ public sealed partial class Plugin
     private Task<GenericSequence.FfmpegInfo>? ffmpegCheck;
     private string ffmpegNotice = "";
 
+    // Same-frame reference (0.8.0-dev), read by all three manual recorders. Shown in the export
+    // settings of generic recordings and above the record button of the blue fan and the tower,
+    // whose own export has none of the other settings. The caller saves when this returns true.
+    private bool DrawReferenceOptions()
+    {
+        bool changed = false;
+        bool reference = shortcutSettings.ReferenceCapture;
+        if (ImGui.Checkbox("手动录制时同时保存核对用参考画面", ref reference))
+        {
+            shortcutSettings.ReferenceCapture = reference;
+            FanSequenceBridge.ReferenceRequested = reference;
+            changed = true;
+        }
+        if (reference)
+        {
+            ImGui.Indent();
+            WrappedPresetText("用来核对已观察范围内，图层重组与游戏画面的差异。文件会变大，不影响导出。");
+            bool stage = shortcutSettings.ReferenceStageDiagnostic;
+            if (ImGui.Checkbox("诊断：另存实验性阶段窗口", ref stage))
+            {
+                shortcutSettings.ReferenceStageDiagnostic = stage;
+                FanSequenceBridge.StageRequested = stage;
+                changed = true;
+            }
+            if (stage) WrappedPresetText("阶段窗口含场景绘制，不代表特效录全；文件更大。");
+            bool continuous = shortcutSettings.ReferenceContinuousDiagnostic;
+            if (ImGui.Checkbox("诊断：参考逐帧尝试", ref continuous))
+            {
+                shortcutSettings.ReferenceContinuousDiagnostic = continuous;
+                FanSequenceBridge.ContinuousRequested = continuous;
+                changed = true;
+            }
+            if (continuous) WrappedPresetText("只适合几秒的短段，用来找一闪而过的辉光；预算不足时会出现缺口。");
+            else
+                WrappedPresetText("参考按时间抽样：开头最多连续保留约 0.5 秒（实际长度受参考预算影响），之后按间隔抽样；两次参考之间的变化无法核对。");
+            ImGui.Unindent();
+        }
+        return changed;
+    }
+
     private long labCheckTicks = long.MinValue;
     private Task? labCheck;
 
@@ -219,34 +259,7 @@ public sealed partial class Plugin
             ImGui.Unindent();
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
-        bool reference = shortcutSettings.ReferenceCapture;
-        if (ImGui.Checkbox("手动录制时同时保存核对用参考画面（文件会变大；不影响导出，用于核对已观察范围内图层重组与游戏画面的差异）", ref reference))
-        {
-            shortcutSettings.ReferenceCapture = reference;
-            FanSequenceBridge.ReferenceRequested = reference;
-            changed = true;
-        }
-        if (reference)
-        {
-            ImGui.Indent();
-            bool stage = shortcutSettings.ReferenceStageDiagnostic;
-            if (ImGui.Checkbox("诊断：另存实验性阶段窗口（含场景绘制，不代表特效录全；文件更大）", ref stage))
-            {
-                shortcutSettings.ReferenceStageDiagnostic = stage;
-                FanSequenceBridge.StageRequested = stage;
-                changed = true;
-            }
-            bool continuous = shortcutSettings.ReferenceContinuousDiagnostic;
-            if (ImGui.Checkbox("诊断：参考逐帧尝试（只适合几秒的短段，用来找一闪而过的辉光；预算不足时会出现缺口）", ref continuous))
-            {
-                shortcutSettings.ReferenceContinuousDiagnostic = continuous;
-                FanSequenceBridge.ContinuousRequested = continuous;
-                changed = true;
-            }
-            if (!continuous)
-                WrappedPresetText("参考按时间抽样：开头最多连续保留约 0.5 秒（实际长度受参考预算影响），之后按间隔抽样；两次参考之间的变化无法核对。");
-            ImGui.Unindent();
-        }
+        changed |= DrawReferenceOptions();
         if (h264 || prores) DrawFfmpegSetting();
         int raw = Math.Clamp(shortcutSettings.RawAfterExport, 0, 2);
         ImGui.TextUnformatted("导出成功后，原始数据：");

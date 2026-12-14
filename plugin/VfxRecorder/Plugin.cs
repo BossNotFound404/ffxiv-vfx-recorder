@@ -193,6 +193,8 @@ public sealed partial class Plugin : IDalamudPlugin
             : $"发出请求后立即触发特效。采集扩展收到请求后{duration}。");
         if (captureMode == CaptureMode.Fixed && !selectTower)
             ImGui.TextWrapped("旧版中央取样模式录 240 个连续游戏画面，时长随游戏帧率变化。");
+        // References are recorded in manual takes only.
+        if (captureMode == CaptureMode.Manual && DrawReferenceOptions()) pi.SavePluginConfig(shortcutSettings);
         bool canBegin = CanBegin();
         DrawLabWarning();
         ImGui.BeginDisabled(!canBegin);
