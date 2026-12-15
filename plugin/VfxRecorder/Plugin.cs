@@ -170,6 +170,12 @@ public sealed partial class Plugin : IDalamudPlugin
                 }
                 DrawRendererFrame();
                 ImGui.Separator();
+                if (ImGui.TreeNode("快捷键与命令###moreShortcut"))
+                {
+                    DrawShortcutSettings();
+                    ImGui.TreePop();
+                }
+                ImGui.Separator();
                 bool legacyRecorder = shortcutSettings.ShowLegacyRecorder;
                 if (ImGui.Checkbox("显示旧的专用录制（蓝扇 / 分摊塔）", ref legacyRecorder))
                 {

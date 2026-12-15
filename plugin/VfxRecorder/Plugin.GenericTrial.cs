@@ -162,11 +162,8 @@ public sealed partial class Plugin
         if (ImGui.Button($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
         ImGui.EndDisabled();
         DrawExportOptions();
-        if (ImGui.TreeNode("快捷键与命令###genericShortcut"))
-        {
-            DrawShortcutSettings();
-            ImGui.TreePop();
-        }
+        // S7b: the settings live under 「更多操作」 so they can be set before verifying.
+        ImGui.TextDisabled(ShortcutSummary());
 
         if (genericOutput is { } output && output.RunId == receipt.RunId)
         {

@@ -70,6 +70,10 @@ public sealed partial class Plugin
         ImGui.TextWrapped("用当前勾选的绘制和最长秒数开始，再按一次停止并保存。每次登录要先在面板里验证过。也可把 /vfxrec toggle 放进游戏宏；分开操作用 /vfxrec start 和 /vfxrec stop。");
     }
 
+    private string ShortcutSummary() => shortcutSettings.Enabled
+        ? $"快捷键 Ctrl+Shift+F{Math.Clamp(shortcutSettings.FunctionKey, 9, 12)} 已启用：按一次开始，再按一次停止。在「更多操作 › 快捷键与命令」里修改。"
+        : "录制快捷键和 /vfxrec 命令在「更多操作 › 快捷键与命令」里设置。";
+
     private void PollShortcut()
     {
         if (!shortcutSettings.Enabled) return;
