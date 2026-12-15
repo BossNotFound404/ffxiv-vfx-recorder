@@ -36,8 +36,9 @@ struct reference_decision {
 // but not listed is in the writer's hands and cannot.
 //
 // Both windows and both grids are simulated together and nothing changes until
-// the result is applied. A grid grows only if the current frame is on the grown
-// grid and then fits. Otherwise only this frame is dropped: growing would throw
+// the result is applied. The interval grid grows only if the current frame is on
+// the grown grid and then fits; the stage grid also grows, before the interval
+// grid, when that keeps both windows of the current frame (S8). Otherwise only this frame is dropped: growing would throw
 // away kept references, and thin out the rest of the take, for nothing.
 template<class Each>
 reference_decision decide_reference(const reference_grid &grid, const reference_budget &budget, unsigned index,
@@ -75,6 +76,16 @@ reference_decision decide_reference(const reference_grid &grid, const reference_
         out.stage_reason = own_cap || grid.continuous ? "stage_queue_limit" : "stage_yields_to_interval";
         if (!interval || fits(grid.stride, grid.stage_stride, interval, 0)) return out;
     }
+    // Before the interval grid is touched, a coarser stage grid may hold both of
+    // the current frame's windows: the interval keeps its stride (S8). Thinning old
+    // stage windows only to drop the current one too would starve the stage grid.
+    for (unsigned s = grid.stage_stride * 2; interval && stage && s <= last && grid.on(index, true, s); s *= 2)
+        if (fits(grid.stride, s, interval, stage)) {
+            out.stage_stride = s;
+            out.stage = true;
+            out.stage_reason = nullptr;
+            return out;
+        }
     for (unsigned s = grid.stride * 2; s <= last && grid.on(index, false, s); s *= 2) {
         const unsigned stage_stride = std::max(grid.stage_stride, s);
         if (!fits(s, stage_stride, interval, 0)) continue;

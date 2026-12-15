@@ -36,6 +36,7 @@ public sealed partial class Plugin
             stillFile = null;
             stillNotice = "";
             stillPreparing = null;
+            stillExporting = null;   // finished (the button is off while it runs): never shown for another recording (S8)
             stillFolder = close ? null : folder;
             if (!close)
             {
@@ -86,7 +87,7 @@ public sealed partial class Plugin
         if (stillClip is { } clip)
         {
             DrawScrubFrame(clip, stillFrame);
-            ImGui.BeginDisabled(StillBusy);
+            ImGui.BeginDisabled(IsBusy());
             if (clip.Seconds.Length > 1) ImGui.SliderInt("选帧###stillFrame", ref stillFrame, 0, clip.Seconds.Length - 1);
             stillFrame = Math.Clamp(stillFrame, 0, clip.Seconds.Length - 1);
             if (ImGui.SmallButton("上一帧###stillPrevious") && stillFrame > 0) stillFrame--;

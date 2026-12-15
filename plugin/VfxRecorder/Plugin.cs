@@ -96,7 +96,8 @@ public sealed partial class Plugin : IDalamudPlugin
     private static readonly string DisplayVersion =
         typeof(Plugin).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "";
 
-    private bool IsBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null || StillBusy;
+    private bool IsBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null || StillBusy ||
+        FolderWorkBusy;
 
     private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene;
 
@@ -123,7 +124,8 @@ public sealed partial class Plugin : IDalamudPlugin
             ImGui.BeginDisabled(IsBusy());
             DrawPresetPicker();
             ImGui.EndDisabled();
-            if (verificationRun != null || genericTrial != null) shortcutNotice = "";
+            if ((verificationRun != null || genericTrial != null) && Environment.TickCount64 - shortcutNoticeTicks > 8000)
+                shortcutNotice = "";
             if (shortcutNotice.Length > 0) WrappedPresetText(shortcutNotice);
             // Every preset takes the generic path (S6h); the blue fan and the tower used to skip it.
             if (pickedPreset is { } candidate) DrawPresetVerification(candidate);

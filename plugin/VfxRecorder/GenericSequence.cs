@@ -54,7 +54,7 @@ internal static class GenericSequence
         using var document = JsonDocument.Parse(bytes);
         var root = document.RootElement;
         Require(ReadString(root, "session") == session.Stem,
-            "这份验证报告来自另一次游戏启动。绘制标识只在同一次启动内有效，请在本次登录中重新验证。");
+            "这份验证报告来自另一次游戏启动。绘制标识只在同一次启动内有效，请在本次游戏启动后重新验证。");
         bool hasEmpty = root.TryGetProperty("empty", out var empty), hasPlaying = root.TryGetProperty("playing", out var playing);
         Require(hasEmpty && hasPlaying && empty.ValueKind == JsonValueKind.Array && playing.ValueKind == JsonValueKind.Array,
             "验证报告缺少空场或播放样本。");
@@ -93,7 +93,7 @@ internal static class GenericSequence
         }).OrderByDescending(k => k.Default).ThenByDescending(k => k.Blended).ThenByDescending(k => k.Shots)
           .ThenBy(k => k.Key, StringComparer.Ordinal).ToArray();
         Require(keys.Length > 0,
-            "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0 以上的原生扩展，并在本次登录中重新验证。");
+            "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0 以上的原生扩展，并重新验证。");
         return new(comparisonPath, Hash(bytes), keys);
     }
 
@@ -406,7 +406,7 @@ internal static class GenericSequence
         bool SmallerThanAsked)
     {
         internal string Summary => FormattableString.Invariant($"已导出第 {Frame} 帧：{Width} × {Height}。") +
-            FormattableString.Invariant($"在所选底色上与原样的平均误差 {MeanError:0.0}，最差处约 {P99Error:0}（满分 255）。") +
+            FormattableString.Invariant($"按原尺寸、在所选底色范围的中间灰上与原样比较：平均误差 {MeanError:0.0}，99% 的像素不超过 {P99Error:0}（满分 255）。") +
             (P99Error > 40 ? "这个特效发光较多，单张图只能近似；效果不满意时换一帧或换底色。" : "") +
             (SmallerThanAsked ? "录制时特效在画面里比所选尺寸小，没有放大；想要更大的图，请把镜头拉近重录。" : "");
     }
@@ -420,7 +420,7 @@ internal static class GenericSequence
         yield return "--still-size"; yield return longest.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
-    internal static StillResult ReadStill(string output, string folder)
+    internal static StillResult ReadStill(string output, string folder, int frame = -1, string? backing = null)
     {
         using var doc = JsonDocument.Parse(LastLine(output));
         var r = doc.RootElement;
@@ -428,8 +428,12 @@ internal static class GenericSequence
         string file = ReadString(r, "file") ?? "";
         Require(string.Equals(Path.GetDirectoryName(file), Path.Combine(Path.GetFullPath(folder), "04-still"), StringComparison.OrdinalIgnoreCase) &&
             File.Exists(file), "静态图没有写到这次录制的导出目录。");
-        return new(file, ReadInt(r, "frame"), ReadInt(r, "width"), ReadInt(r, "height"), ReadString(r, "backing") ?? "",
+        // The answer must be for the request (S8, astra M08).
+        var still = new StillResult(file, ReadInt(r, "frame"), ReadInt(r, "width"), ReadInt(r, "height"), ReadString(r, "backing") ?? "",
             Number("meanError"), Number("p99Error"), ReadFlag(r, "smallerThanAsked"));
+        Require(still.Width > 0 && still.Height > 0 && (frame < 0 || still.Frame == frame) && (backing == null || still.Backing == backing),
+            "静态图结果与请求不符。");
+        return still;
     }
 
     internal static async Task<StillResult> ExportStillAsync(FileInfo? assembly, string index, string folder, int frame, string backing,
@@ -438,7 +442,7 @@ internal static class GenericSequence
         var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, StillArguments(index, folder, frame, backing, longest)),
             "导出静态图", cancellation).ConfigureAwait(false);
         if (run.ExitCode != 0) throw new InvalidDataException((string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
-        return ReadStill(run.Output, folder);
+        return ReadStill(run.Output, folder, frame, backing);
     }
 
     private static long Long(JsonElement e, string name) =>

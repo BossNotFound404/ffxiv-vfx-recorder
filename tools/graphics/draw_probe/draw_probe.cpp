@@ -410,7 +410,8 @@ struct reference_test_faults {
     // thread reaches its own lock meanwhile (S6f, see reference_pause).
     unsigned pause_point = 0, pause_ms = 0;
     // TestReferenceWriteFail=frame,kind: publishing that frame's interval reference
-    // fails. 1 its file, 2 the whole pass from there on, 3 its index fields (S6f).
+    // fails. 1 its file, 2 the whole pass from there on, 3 its index fields (S6f),
+    // 4 its index fields with the stream failing halfway (S8).
     unsigned write_fail_frame = 0, write_fail_kind = 0;
     bool any() const {
         return busy_mask || stale_memory || disk_headroom || memory_ceiling || pause_point || write_fail_kind;
@@ -760,7 +761,7 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
                     reference_test.busy_phase = numbers[4];
                 }
             } else if (_wcsicmp(key.c_str(), L"TestReferenceWriteFail") == 0) {
-                if (count != 2 || !numbers[1] || numbers[1] > 3) return {};
+                if (count != 2 || !numbers[1] || numbers[1] > 4) return {};
                 reference_test.write_fail_frame = numbers[0];
                 reference_test.write_fail_kind = numbers[1];
             } else if (_wcsicmp(key.c_str(), L"TestPause") == 0) {

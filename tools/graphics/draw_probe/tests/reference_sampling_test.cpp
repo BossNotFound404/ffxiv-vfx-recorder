@@ -106,6 +106,16 @@ int main() {
     const auto y = t.add(2, tiles(100), tiles(100));
     REQUIRE(y.interval && !y.stage && t.grid.stride == 1 && !std::strcmp(y.stage_reason, "stage_yields_to_interval"));
 
+    // The S6f review's counterexample: 200, 60/60, 21/21 tiles. Dropping frame 2's
+    // stage window is 468 bytes short; thinning the stage grid alone keeps every
+    // interval reference and frame 2's stage window (S8).
+    t = make(1 << 20, 1 << 18);
+    t.add(0, tiles(200));
+    t.add(1, tiles(60), tiles(60));
+    const auto g = t.add(2, tiles(21), tiles(21));
+    REQUIRE(g.interval && g.stage && t.grid.stride == 1 && t.grid.stage_stride == 2);
+    REQUIRE(t.has(0) && t.has(1) && t.has(2) && !t.has_stage(1) && t.has_stage(2));
+
     // Bytes in the writer's hands are no room.
     t = make(4 * tiles(100), tiles(100));
     t.flying = 3 * tiles(100);

@@ -52,13 +52,14 @@ selected). Checks, against truth planes the fixture rendered itself:
             memory-spill  room for a third of the main frames: references are reclaimed
                       first, then the main take starts writing early and is complete
             write-fail  TestReferenceWriteFail on frame 5: its file, the rest of the pass,
-                      its index fields; every main frame stays in the index (S6f)
+                      its index fields, or the stream stopping halfway through them (S8);
+                      every main frame stays in the index (S6f)
   budget    ReferenceQueueMiB=1, ":ref-burst": references are skipped with reason
             reference_queue_limit while every main frame is still written
   off       the same take without ":ref" has no reference field or file; with
-            --old-addon its index keys equal the old add-on's, and so do the decoded
-            layers on every sampling slot both takes have, either slot for slot or with
-            the scene's two alternating pictures exactly swapped (missed slots listed)
+            --old-addon its index keys equal the old add-on's, and every frame of both
+            takes decodes to one of the scene's same two alternating pictures; which one
+            a slot holds depends on the phase, which a missed Present flips (S8)
 
 Needs numpy (run with the build venv) and an x64 Native Tools prompt.
 """
@@ -520,16 +521,18 @@ def fault_checks(output, exe, args, sampled):
         cluster = lambda b: -(-b // 4096) * 4096
         main = sum(cluster(r["bytes"]) for r in rows)
         interval = sum(cluster(r.get("referenceBytes", 0)) for r in rows if "referenceFile" in r)
-        interval_sizes = [cluster(r["referenceBytes"]) for r in rows if "referenceFile" in r]
-        stage_sizes = [cluster(r["stageBytes"]) for r in rows if "stageFile" in r]
+        # The scene alternates two pictures; which one a frame shows depends on the launch.
+        # Each picture has one main, interval and stage size (S8): map them by the main size.
+        sizes_of = {r["bytes"]: (cluster(r["referenceBytes"]), cluster(r["stageBytes"])) for r in rows}
 
-    def expected_kept(headroom):
+    def expected_kept(headroom, taken):
         """What the writer keeps on a disk with `headroom` MiB (S6e, exact): main frames first,
         then every interval in frame order, then every stage window, each only if it fits
-        with the 4 MiB index reserve left over (greedy, skipping what does not fit)."""
-        room = (headroom << 20) - main
+        with the 4 MiB index reserve left over (greedy, skipping what does not fit). The
+        sizes are those of the pictures this take recorded (S8)."""
+        room = (headroom << 20) - sum(cluster(r["bytes"]) for r in taken)
         kept = []
-        for sizes in (interval_sizes, stage_sizes):
+        for sizes in ([sizes_of[r["bytes"]][0] for r in taken], [sizes_of[r["bytes"]][1] for r in taken]):
             count = 0
             for size in sizes:
                 if room >= size + index_room:
@@ -550,7 +553,7 @@ def fault_checks(output, exe, args, sampled):
             out[name] = {"headroomMiB": headroom, "mainBytes": main, "intervalKept": kept[0], "stageKept": kept[1],
                          "intervalDisk": disk("referenceReason", "reference_disk_reserve"),
                          "stageDisk": disk("stageReason", "stage_disk_reserve")}
-            out[name]["expectedKept"] = expected_kept(headroom)
+            out[name]["expectedKept"] = expected_kept(headroom, rows)
             check(out[name]["stageDisk"] > 0, out[name])
             check(list(kept) == out[name]["expectedKept"], out[name])
             if name == "disk2":
@@ -618,7 +621,7 @@ def fault_checks(output, exe, args, sampled):
 
     # Publication failures (S6f): whatever breaks, the main frames keep their entries, in order.
     out["writeFail"] = {}
-    for kind, label in ((1, "file"), (2, "pass"), (3, "fields")):
+    for kind, label in ((1, "file"), (2, "pass"), (3, "fields"), (4, "fieldsStream")):
         with launch(output / f"faults-write-{label}", exe, args.reshade, args.addon,
                     f"TestReferenceWriteFail=5,{kind}\n", test_faults=True) as session:
             crack, smoke = identity_keys(session)
@@ -634,6 +637,12 @@ def fault_checks(output, exe, args, sampled):
             else:
                 expected = [good] * 5 + [(None, None, None)] + [good] * 18
             check(got == expected, (label, got))
+            if label.startswith("fields"):
+                # S8: the frame without fields counts as failed, and its files are gone (astra M01).
+                counts = (index["referenceCounts"], index["stageCounts"])
+                check(all(c["captured"] == 23 and c["write_failed"] == 1 for c in counts), (label, counts))
+                orphans = [x for x in (".fanref", ".fanstage") if Path(f"{path}.frame-5{x}").exists()]
+                check(not orphans, (label, orphans))
             summary, _ = cr.compare_sequence(cr.load_index(path))
             missing = [m["index"] for m in summary["referenceMissing"]]
             check(5 in missing or label == "file", (label, missing))   # "file" still has its stage window
@@ -747,21 +756,22 @@ def main():
             check(old.get("status") == "complete", old.get("status"))
             check(sorted(old) == results["off"]["indexKeys"], (sorted(old), results["off"]["indexKeys"]))
             check(sorted(old["frames"][0]) == results["off"]["frameKeys"], "frame keys differ from the old add-on")
-            # By sampling slot over the whole take (S6f). The scene alternates two pictures
-            # per Present, so the two takes agree or are exactly one Present out of phase.
+            # Over the whole take (S6f, S8). The scene alternates two pictures per Present and
+            # the 60 Hz grid is not tied to that parity: a Present missed during a take flips
+            # the phase, so slot by slot the takes agree or hold the other picture, in runs.
+            # What is proven: every frame of both takes is one of the same two pictures,
+            # decoded byte for byte, and both pictures occur in both takes.
             old_slots = {r["scheduleSlot"]: digest_layers(folder / r["file"]) for r in old["frames"]}
             common = sorted(set(off_slots) & set(old_slots))
             check(len(common) >= n * 3 // 4, (sorted(off_slots), sorted(old_slots)))
-            pairs = {(off_slots[k], old_slots[k]) for k in common}
-            pictures = {a for a, _ in pairs}
-            same = all(a == b for a, b in pairs)
-            swapped = len(pictures) == 2 and len(pairs) == 2 and {b for _, b in pairs} == pictures
-            check(same or swapped, "decoded layers differ from the old add-on on a common sampling slot")
-            check(set(off_slots.values()) == set(old_slots.values()), "the two takes do not hold the same pictures")
+            pictures = set(off_slots.values())
+            check(len(pictures) == 2 and set(old_slots.values()) == pictures,
+                  "the two takes do not hold the same two pictures")
+            same = sum(off_slots[k] == old_slots[k] for k in common)
             span = lambda slots: [k for k in range(min(slots), max(slots) + 1) if k not in slots]
             results["offVsOld"] = {"indexKeysEqual": True, "frameKeysEqual": True, "commonSlots": len(common),
-                                   "layersEqualOnCommonSlots": same,
-                                   "equalOnePresentApart": swapped and not same,
+                                   "samePictureSlots": same, "otherPictureSlots": len(common) - same,
+                                   "picturesEqual": True,
                                    "missedSlots": {"new": span(off_slots), "old": span(old_slots)},
                                    "oldAddonSha256": digest(args.old_addon)}
 

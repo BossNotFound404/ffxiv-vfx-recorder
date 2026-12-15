@@ -245,6 +245,7 @@ struct fan_operation_writer {
                         } else {
                             self.test_disk_written += fan_disk_size(frame.byte_count);
                             std::ostringstream out;
+                            checked(out);
                             out << "{\"index\":" << frame.index << ",\"present\":" << frame.present << ",\"qpc\":" << frame.qpc
                                 << ",\"file\":" << std::quoted(filename) << ",\"bytes\":" << frame.byte_count
                                 << ",\"tileCount\":" << frame.tiles << ",\"coverageDraws\":" << frame.roles[0]
@@ -367,9 +368,22 @@ struct fan_operation_writer {
             std::string entry;
             try {
                 if (injected(d, 3)) throw std::bad_alloc();
-                entry = entry_with_references(d);
+                entry = entry_with_references(d, injected(d, 4));
             } catch (...) {
                 entry.clear();
+            }
+            if (entry.empty()) {
+                // The entry keeps no reference fields: its windows count as failed and
+                // their files, which nothing in the index names, are removed (S8).
+                for (auto *p : {&d.ref, &d.stage}) {
+                    if (p->published)
+                        DeleteFileW((path + L".frame-" + std::to_wstring(d.index) + (p == &d.stage ? L".fanstage" : L".fanref")).c_str());
+                    if (p->state == fan_reference_state::captured || p->published) {
+                        p->state = fan_reference_state::write_failed;
+                        p->reason = p == &d.stage ? "stage_fields_failed" : "reference_fields_failed";
+                    }
+                    p->published = false;
+                }
             }
             std::lock_guard lock(mutex);
             reference_bytes -= d.ref.byte_count + d.stage.byte_count;
@@ -417,8 +431,14 @@ struct fan_operation_writer {
         }
     }
 
-    std::string entry_with_references(const fan_deferred_references &d) const {
+    // Every index stream throws instead of quietly stopping: a stream that only set
+    // badbit would hand back a cut-off entry or index (S8, astra B01).
+    static void checked(std::ostringstream &out) { out.exceptions(std::ios::badbit | std::ios::failbit); }
+
+    std::string entry_with_references(const fan_deferred_references &d, bool test_fail = false) const {
+        if (d.entry.size() < 2 || d.entry.front() != '{' || d.entry.back() != '}') return {};
         std::ostringstream out;
+        checked(out);
         out << std::string_view(d.entry).substr(0, d.entry.size() - 1);   // reopened before its closing brace
         const auto window_entry = [&](const fan_reference_payload &p, const wchar_t *extension, const char *key,
                                       bool stage_window) {
@@ -434,6 +454,7 @@ struct fan_operation_writer {
                     << ",\"" << key << "NonFinite\":" << (p.nonfinite ? "true" : "false");
         };
         window_entry(d.ref, L".fanref", "reference", false);
+        if (test_fail) out.setstate(std::ios::badbit);   // TestReferenceWriteFail kind 4: throws here
         if (stage) window_entry(d.stage, L".fanstage", "stage", true);
         out << '}';
         return out.str();
@@ -445,6 +466,7 @@ struct fan_operation_writer {
         if (!status && (published.empty() || published.size() != expected || (manual_stop && !stop_reason)))
             status = "operation_incomplete";
         std::ostringstream out;
+        checked(out);
         const bool generic = !generic_keys.empty();
         out << "{\"schema\":" << std::quoted(generic ? "generic-native-operation-sequence-v1" :
                                              tower ? "tower-native-operation-sequence-v1" : "fan-native-operation-sequence-v2")
@@ -1483,6 +1505,34 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     !readback_gives_up(head.ref, s.ref);
                 if (stage_waiting || interval_waiting) break;
                 const auto bytes = 32 + size_t(head.tiles) * fan_operation_tile_bytes;
+                // Called with the writer's mutex held. `size` gives what each window of
+                // the head frame takes; `commit` applies a grown grid and thins the take.
+                const auto decide_head = [&](const auto &size, bool commit) {
+                    auto &writer = *s.writer;
+                    const uint64_t interval = size(head.ref), stage = size(head.stage);
+                    if (!interval && !stage) return;
+                    const reference_budget budget{writer.reference_queue_limit, writer.stage_queue_limit,
+                                                  writer.reference_bytes, writer.stage_bytes};
+                    const auto decision = decide_reference(s.sampling, budget, head.index, interval, stage,
+                        [&](const auto &visit) {
+                            const auto give = [&](const auto &f) {
+                                visit(f.index, f.ref.bytes ? f.ref.byte_count : 0, f.stage.bytes ? f.stage.byte_count : 0);
+                            };
+                            for (size_t i = writer.write_cursor; i < writer.pending.size(); ++i) give(writer.pending[i]);
+                            for (const auto &d : writer.deferred) give(d);
+                        });
+                    if (commit && (decision.stride != s.sampling.stride || decision.stage_stride != s.sampling.stage_stride)) {
+                        s.sampling.stride = decision.stride;
+                        s.sampling.stage_stride = decision.stage_stride;
+                        thin_references(writer, s.sampling);
+                    }
+                    const auto drop = [&](fan_reference_payload &p, fan_reference_gpu &gpu, const char *why) {
+                        if (p.bytes && p.accounted) s.remaining_memory += p.byte_count;
+                        drop_reference(p, gpu, why);
+                    };
+                    if (stage && !decision.stage) drop(head.stage, s.stage, decision.stage_reason);
+                    if (interval && !decision.interval) drop(head.ref, s.ref, "reference_queue_limit");
+                };
                 std::unique_lock writer_lock(s.writer->mutex, std::try_to_lock);
                 if (!writer_lock.owns_lock()) {
                     writer_busy = true;
@@ -1493,13 +1543,16 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     break;
                 }
                 const auto free_spool = s.writer->max_writer_bytes - s.writer->writer_bytes;
-                const auto refill_threshold = bytes + 2ull * (32 + size_t(s.gpu.tile_capacity) * fan_operation_tile_bytes);
+                const auto two_frames = 2ull * (32 + size_t(s.gpu.tile_capacity) * fan_operation_tile_bytes);
+                const auto refill_threshold = bytes + two_frames;   // writer bytes: this frame is not handed over yet
                 const uint64_t frame_need = head.bytes ? 0 : bytes;
+                // Memory: a frame already read back was charged when it was (S8, astra I03).
+                const auto memory_refill = frame_need + two_frames;
                 const auto holding_burst = [&] { return recording && s.writer->writer_frames && !s.writer->spill_present; };
                 // Short of memory, the references yield before the main take starts writing early.
-                const uint64_t memory_goal = holding_burst() && free_spool >= refill_threshold ? refill_threshold : frame_need;
+                const uint64_t memory_goal = holding_burst() && free_spool >= refill_threshold ? memory_refill : frame_need;
                 if (!fits_memory(memory_goal)) reclaim_references(memory_goal);
-                if (holding_burst() && (free_spool < refill_threshold || !fits_memory(refill_threshold))) {
+                if (holding_burst() && (free_spool < refill_threshold || !fits_memory(memory_refill))) {
                     // Normally hold the burst until the final captured Present.
                     // Start disk work early only to protect an actual memory bound.
                     if (fan_operation_writer::wake(s.writer)) {
@@ -1513,11 +1566,13 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     // the experimental stage window yields first.
                     // A new reference must also leave the room the burst needs, or it would
                     // only be reclaimed at the next frame.
-                    const uint64_t margin = holding_burst() ? refill_threshold - bytes : 0;
+                    const uint64_t margin = holding_burst() ? two_frames : 0;
                     const auto need = [](const fan_reference_payload &p) {
                         return p.state == fan_reference_state::captured && !p.bytes ?
                             32 + size_t(p.tiles) * fan_reference_tile_bytes : size_t(0);
                     };
+                    // Before the readback this only drops what no grid would keep; the grid
+                    // changes when the windows are really in memory (S8, astra I01).
                     const auto sample = [&] {
                         // A grid may have grown since this frame was dispatched.
                         if (need(head.stage) && !s.sampling.on(head.index, true))
@@ -1550,26 +1605,7 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                         else if (!fits_memory(frame_need + own + other + margin))
                             drop_reference(*window, gpu, gpu.why("reference_memory_reserve", "stage_memory_reserve"));
                     }
-                    if (need(head.ref) || need(head.stage)) {
-                        auto &writer = *s.writer;
-                        const reference_budget budget{writer.reference_queue_limit, writer.stage_queue_limit,
-                                                      writer.reference_bytes, writer.stage_bytes};
-                        const auto decision = decide_reference(s.sampling, budget, head.index, need(head.ref), need(head.stage),
-                            [&](const auto &visit) {
-                                const auto give = [&](const auto &f) {
-                                    visit(f.index, f.ref.bytes ? f.ref.byte_count : 0, f.stage.bytes ? f.stage.byte_count : 0);
-                                };
-                                for (size_t i = writer.write_cursor; i < writer.pending.size(); ++i) give(writer.pending[i]);
-                                for (const auto &d : writer.deferred) give(d);
-                            });
-                        if (decision.stride != s.sampling.stride || decision.stage_stride != s.sampling.stage_stride) {
-                            s.sampling.stride = decision.stride;
-                            s.sampling.stage_stride = decision.stage_stride;
-                            thin_references(writer, s.sampling);
-                        }
-                        if (need(head.stage) && !decision.stage) drop_reference(head.stage, s.stage, decision.stage_reason);
-                        if (need(head.ref) && !decision.interval) drop_reference(head.ref, s.ref, "reference_queue_limit");
-                    }
+                    decide_head(need, false);
                 }
                 if (bytes > free_spool || !fits_memory(frame_need)) {
                     writer_full = true;
@@ -1596,17 +1632,14 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     if (collect_reference(context, *window, gpu, head.index, head.present) &&   // only "busy"
                         !readback_gives_up(*window, gpu))
                         collect_waiting = true;
-                }
-                if (collect_waiting) break;
-                for (auto *window : {&head.ref, &head.stage})
+                    // Charged as soon as it is in memory: a later estimate counts it among
+                    // the queued frames, and it must not be taken off twice (S8, astra I03).
                     if (window->bytes && !window->accounted) {
                         s.remaining_memory -= std::min<uint64_t>(s.remaining_memory, window->byte_count);
                         window->accounted = true;
-                        // The opening is charged here, once per accepted reference.
-                        if (window == &head.stage ? head.index < s.sampling.stage_head : head.index < s.sampling.interval_head)
-                            (window == &head.stage ? s.sampling.stage_head_bytes : s.sampling.interval_head_bytes) +=
-                                window->byte_count;
                     }
+                }
+                if (collect_waiting) break;
                 if (!writer_lock.try_lock()) {
                     writer_busy = true;
                     break;
@@ -1615,6 +1648,17 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                     s.queued.clear();
                     break;
                 }
+                // The windows are in memory: decide again with what is held now, and only
+                // now grow the grid and thin the take (S8, astra I01).
+                decide_head([](const fan_reference_payload &p) {
+                    return p.state == fan_reference_state::captured && p.bytes ? uint64_t(p.byte_count) : uint64_t(0);
+                }, true);
+                for (auto *window : {&head.ref, &head.stage})
+                    // The opening is charged here, once per accepted reference: the frame is handed over below.
+                    if (window->bytes &&
+                        (window == &head.stage ? head.index < s.sampling.stage_head : head.index < s.sampling.interval_head))
+                        (window == &head.stage ? s.sampling.stage_head_bytes : s.sampling.interval_head_bytes) +=
+                            window->byte_count;
                 s.writer->enqueue(head);
                 s.queued.pop_front();
                 if (!recording || s.writer->spill_present) fan_operation_writer::wake(s.writer);

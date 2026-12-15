@@ -582,6 +582,10 @@ class IndexFrame:
                                                                           "" if "referenceStatus" in row else
                                                                           "reference_fields_missing")
         self.stage_status, self.stage_reason = row.get("stageStatus", ""), row.get("stageReason", "")
+        if not self.stage_status and stage_source != "none" and "referenceStatus" not in row:
+            # The take asked for stage windows but this frame has no reference fields
+            # at all: they could not be written, not "not requested" (S8, astra M02).
+            self.stage_status, self.stage_reason = "write_failed", "stage_fields_missing"
         self.stage_source = stage_source
         self.interval_nonfinite = bool(row.get("referenceNonFinite", False))
         self.stage_nonfinite = bool(row.get("stageNonFinite", False))
@@ -598,12 +602,15 @@ class IndexFrame:
                 TypeError(f"索引中{what}的文件名不是有效字符串：{name!r}")
         return self.folder / name
 
-    def _key(self, kind, path):
+    def _key(self, kind, path, field=None):
         # Keyed by file, its version on disk, size and the identity the file must carry
         # (S6c I05, S6d, S6e, S6f): a cached payload is never handed to another frame or
         # target size, nor used after the file was replaced or packed.
         import raw_pack
-        return (kind, str(path), raw_pack.frame_version(path), self.width, self.height, self.index, self.present)
+        # The declared size and tile count are part of the key: a payload checked
+        # against one declaration is not handed to another (S8, astra M03).
+        declared = (self.row.get(field + "Bytes"), self.row.get(field + "Tiles")) if field else ()
+        return (kind, str(path), raw_pack.frame_version(path), self.width, self.height, self.index, self.present, *declared)
 
     def _payload(self, field):
         """The file named by `field`, checked against the size and tile count the index declares."""
@@ -630,14 +637,14 @@ class IndexFrame:
         if not self._captured:
             return None
         path = self._file("referenceFile", "区间参考")
-        return _lazy(self._key("reference", path), self._reference)
+        return _lazy(self._key("reference", path, "reference"), self._reference)
 
     @property
     def stage(self):
         if not self._stage:
             return None
         path = self._file("stageFile", "阶段参考")
-        return _lazy(self._key("stage", path), self._stage_window)
+        return _lazy(self._key("stage", path, "stage"), self._stage_window)
 
     def _stage_window(self):
         return decode_fanref(self._payload("stage"), self.width, self.height, self.row, STAGE_MAGIC)

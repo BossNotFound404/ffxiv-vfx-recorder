@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 import os
+import tempfile
 
 import numpy as np
 from PIL import Image
@@ -21,14 +22,18 @@ BACKINGS = {"dark": (0.05, 0.35), "mid": (0.25, 0.60), "light": (0.60, 1.00)}
 FOLDER = "04-still"
 SAMPLES = 9
 MARGIN = 2
+# Effect pixels solved at a time: a full 4K frame stays within a few hundred MiB (S8).
+CHUNK = 1 << 18
 
 
 def solve(gain, emission, low, high):
     """(H, W, 3) layers -> premultiplied colour (H, W, 3) and opacity (H, W, 1), both 0-1."""
     colour, opacity = np.zeros(gain.shape, np.float64), np.zeros(gain.shape[:2] + (1,), np.float64)
     active = np.any(gain != 1, axis=-1) | np.any(emission != 0, axis=-1)
-    if active.any():
-        colour[active], opacity[active] = _solve_pixels(gain[active].astype(np.float64), emission[active].astype(np.float64), low, high)
+    rows, cols = np.nonzero(active)
+    for start in range(0, len(rows), CHUNK):
+        at = rows[start:start + CHUNK], cols[start:start + CHUNK]
+        colour[at], opacity[at] = _solve_pixels(gain[at].astype(np.float64), emission[at].astype(np.float64), low, high)
     return colour, opacity
 
 
@@ -103,17 +108,24 @@ def error_on(rgba, gain, emission, value):
 
 
 def publish(image, folder, stem):
-    """Write once: the same picture again reuses its file, another one never replaces it."""
+    """Write once: the same picture again reuses its file, another one never replaces it.
+
+    The file appears by a hard link, which fails instead of replacing a name that
+    another export took in the meantime (S8); the temporary name is unique."""
     folder.mkdir(parents=True, exist_ok=True)
-    temp = folder / f".{stem}.{os.getpid()}.partial"
+    handle, name = tempfile.mkstemp(prefix=f".{stem}.", suffix=".partial", dir=folder)
+    os.close(handle)
+    temp = Path(name)
     try:
         image.save(temp, format="PNG", optimize=True)
         digest = hashlib.sha256(temp.read_bytes()).hexdigest()
         for number in range(1, 1000):
             target = folder / (f"{stem}.png" if number == 1 else f"{stem}_{number}.png")
-            if not target.exists():
-                os.rename(temp, target)
+            try:
+                os.link(temp, target)
                 return target
+            except FileExistsError:
+                pass
             if hashlib.sha256(target.read_bytes()).hexdigest() == digest:
                 return target
         raise FileExistsError(f"同名静态图太多：{folder}")
@@ -146,12 +158,18 @@ def export_still(index, frame_index, folder, backing="dark", longest=0):
     full = quantize(colour, opacity)
     if not full[..., 3].any():
         raise ValueError(f"第 {frame_index} 帧在所选底色上看不见，请换一帧或换底色。")
-    mean, p99 = error_on(full, gain, emission, (low + high) / 2)
-    image = Image.fromarray(quantize(*shrink(colour, opacity, longest)), "RGBA")
+    gray = (low + high) / 2
+    mean, p99 = error_on(full, gain, emission, gray)
+    small = quantize(*shrink(colour, opacity, longest))
+    if not small[..., 3].any():   # a faint, sparse effect can vanish when shrunk (S8)
+        raise ValueError(f"第 {frame_index} 帧缩小后看不见了，请选更大的尺寸或换一帧。")
+    image = Image.fromarray(small, "RGBA")
     stem = f"still_{frame_index:04}_{backing}" + (f"_{longest}" if max(x1 - x0, y1 - y0) > longest > 0 else "")
     target = publish(image, Path(folder) / FOLDER, stem)
     return {"file": str(target), "frame": frame_index, "width": image.width, "height": image.height,
             "backing": backing, "meanError": round(mean, 2), "p99Error": round(p99, 1), "bytes": target.stat().st_size,
+            # The errors are at full size, on the middle gray of the backing range (S8).
+            "errorGray": round(gray * 255), "errorPercentile": 99,
             # The recording was smaller than the size asked for: never enlarged.
             "smallerThanAsked": bool(longest and max(x1 - x0, y1 - y0) < longest)}
 

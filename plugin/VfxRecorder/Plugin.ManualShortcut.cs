@@ -67,7 +67,7 @@ public sealed partial class Plugin
                 pi.SavePluginConfig(shortcutSettings);
             }
         }
-        ImGui.TextWrapped("用当前勾选的绘制和最长秒数开始，再按一次停止并保存。每次登录要先在面板里验证过。也可把 /vfxrec toggle 放进游戏宏；分开操作用 /vfxrec start 和 /vfxrec stop。");
+        ImGui.TextWrapped("用当前勾选的绘制和最长秒数开始，再按一次停止并保存。每次启动游戏后要先在面板里验证一次。也可把 /vfxrec toggle 放进游戏宏；分开操作用 /vfxrec start 和 /vfxrec stop。/vfxrec start fan 或 tower 会先切换到蓝扇或分摊塔；已经选中并验证过时直接开始。");
     }
 
     private string ShortcutSummary() => shortcutSettings.Enabled
@@ -101,7 +101,7 @@ public sealed partial class Plugin
             case ["stop"]: RequestManualStop(); break;
             case ["toggle"]: ToggleManual(); break;
             default:
-                shortcutNotice = "用法：/vfxrec start [fan|tower]、/vfxrec stop、/vfxrec toggle。";
+                SetShortcutNotice("用法：/vfxrec start [fan|tower]、/vfxrec stop、/vfxrec toggle。");
                 Show();
                 break;
         }
@@ -110,6 +110,15 @@ public sealed partial class Plugin
     // S7: the hotkey and /vfxrec drive the generic recorder. Its plan (which draws) comes from this
     // login's verification, so they can only start what the panel has already prepared.
     private volatile string shortcutNotice = "";
+    private long shortcutNoticeTicks;
+
+    // A refusal stays on screen for a while even once a recording or verification
+    // is under way, so a key press that did nothing is not silent (S8, astra 7.2).
+    private void SetShortcutNotice(string text)
+    {
+        shortcutNoticeTicks = Environment.TickCount64;
+        shortcutNotice = text;
+    }
 
     private void StartGeneric(bool? tower = null)
     {
@@ -117,10 +126,10 @@ public sealed partial class Plugin
         if (tower is bool wanted && pickedPreset?.Path != (wanted ? PresetLibrary.TowerPath : PresetLibrary.FanPath))
         {
             if (!IsBusy() && ChooseBuiltinPreset(wanted))
-                shortcutNotice = $"已选中{(wanted ? "分摊塔" : "蓝扇")}。请先在步骤 2 验证，完成后再开始录制。";
+                SetShortcutNotice($"已选中{(wanted ? "分摊塔" : "蓝扇")}。请先在步骤 2 验证，完成后再开始录制。");
             return;
         }
-        shortcutNotice = GenericStartProblem() ?? "";
+        SetShortcutNotice(GenericStartProblem() ?? "");
         if (shortcutNotice.Length == 0) Interlocked.Exchange(ref genericStart, 1);
     }
 
@@ -131,7 +140,7 @@ public sealed partial class Plugin
         if (pickedPreset is not { } preset) return "请先选择一个预设。";
         if (verificationTarget is not { Last: { } receipt } target || target.Path != preset.Path ||
             genericPlan is not { } plan || plan.RunId != receipt.RunId)
-            return "请先完成步骤 2 的验证，再用快捷键开始录制。";
+            return "请先完成步骤 2 的验证，再开始录制。";
         return plan.Plan.Keys.Any(k => genericChecked.Contains(k.Key)) ? null : "请至少勾选一组要录的绘制。";
     }
 
@@ -160,14 +169,16 @@ public sealed partial class Plugin
     {
         if (genericTrial is { } trial)
         {
-            if (trial.Recording && !trial.Exporting) trial.SaveRequested = true;
+            // Also while the native recorder has not confirmed the start yet: it stops
+            // as soon as it has (S8, astra I04).
+            if (!trial.Exporting) trial.SaveRequested = true;
             return;
         }
         if (job is { ManualStop: true, UsingScene: true, CancelRequested: false } active)
             active.StopRequested = true;
         else if (!IsBusy())
         {
-            shortcutNotice = "当前没有正在进行的录制。";
+            SetShortcutNotice("当前没有正在进行的录制。");
             Show();
         }
     }

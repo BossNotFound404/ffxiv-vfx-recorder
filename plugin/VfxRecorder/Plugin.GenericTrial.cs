@@ -12,7 +12,7 @@ namespace VfxRecorder;
 public sealed partial class Plugin
 {
     private sealed record GenericOutput(Guid RunId, string Index, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
-        string[] Formats, string? VideoNote);
+        string[] Formats, string? VideoNote, bool RawKept);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
         internal readonly Guid RunId = runId;
@@ -179,7 +179,7 @@ public sealed partial class Plugin
             if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
             ImGui.SameLine();
             if (ImGui.SmallButton("复制导入脚本路径")) ImGui.SetClipboardText(Path.Combine(output.Folder, GenericSequence.Importer));
-            if (shortcutSettings.RawAfterExport != (int)GenericSequence.AfterExport.Delete || stillFolder == output.Folder)
+            if (output.RawKept || stillFolder == output.Folder)
             {
                 ImGui.SameLine();
                 DrawStillButton(output.Index, output.Folder, "Latest");
@@ -491,6 +491,9 @@ public sealed partial class Plugin
     }
 
     private Task<string>? compactTask;
+    // Folder work that must not overlap a recording or another export (S8, astra I05).
+    private bool FolderWorkBusy => reexportTask is { IsCompleted: false } || verifyTask is { IsCompleted: false } ||
+        compactTask is { IsCompleted: false };
     private string compactNotice = "";
     private bool compactConfirm;
     private string? compactFolder;
@@ -577,12 +580,15 @@ public sealed partial class Plugin
         if (Interlocked.Exchange(ref genericStart, 0) == 0) return false;
         try
         {
+            // The request is checked again where it is carried out: the preset, plan
+            // or panel state may have changed since the key press (S8, astra I04).
+            if (GenericStartProblem() is { } problem) throw new InvalidOperationException(problem);
             var target = verificationTarget ?? throw new InvalidOperationException("请先完成一次验证。");
             var receipt = target.Last ?? throw new InvalidOperationException("请先完成一次验证。");
             if (genericPlan is not { } plan || plan.RunId != receipt.RunId || !CanBegin())
                 throw new InvalidOperationException("验证结果已变化，请重新打开预设。");
             if (FanSequenceBridge.CurrentSession() != target.Session)
-                throw new InvalidOperationException("当前游戏进程或采集目录已改变，请在本次登录中重新验证。");
+                throw new InvalidOperationException("当前游戏进程或采集目录已改变，请在本次游戏启动后重新验证。");
             string[] keys = plan.Plan.Keys.Where(k => genericChecked.Contains(k.Key)).Select(k => k.Key)
                 .Take(GenericSequence.MaxKeys).ToArray();
             if (keys.Length == 0) throw new InvalidOperationException("请至少勾选一个候选标识。");
@@ -597,8 +603,10 @@ public sealed partial class Plugin
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;
                 var result = await GenericSequence.ExportAsync(assembly, take, options, next.Stop.Token).ConfigureAwait(false);
+                // What this export actually left, not what the setting says now (S8, astra I05).
+                bool rawKept = File.Exists(take.Index) && !File.Exists(take.Index + ".raw-deleted.json");
                 return new GenericOutput(next.RunId, take.Index, result.Folder, take.Frames, take.AffineMismatchFrames,
-                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote);
+                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept);
             });
             genericNotice = "";
             genericTrial = next;
