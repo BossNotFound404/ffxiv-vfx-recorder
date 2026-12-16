@@ -32,6 +32,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ReferenceContinuousDiagnostic { get; set; }
     // 0.8.0 (S7): the blue fan / tower recorders from before 0.6; generic recording replaces them.
     public bool ShowLegacyRecorder { get; set; }
+    // S9: the brightest frame as a transparent picture in every export.
+    public bool ExportPreview { get; set; } = true;
 }
 
 public sealed partial class Plugin
@@ -136,7 +138,7 @@ public sealed partial class Plugin
     private string? GenericStartProblem()
     {
         if (IsBusy()) return "当前还有操作没有结束，请稍后再开始录制。";
-        if (!CanBegin()) return "请先登录并等切场完成，再开始录制。";
+        if (!CanBegin()) return StudioFault ?? "请先登录并等切场完成，再开始录制。";
         if (pickedPreset is not { } preset) return "请先选择一个预设。";
         if (verificationTarget is not { Last: { } receipt } target || target.Path != preset.Path ||
             genericPlan is not { } plan || plan.RunId != receipt.RunId)

@@ -12,7 +12,7 @@ namespace VfxRecorder;
 public sealed partial class Plugin
 {
     private sealed record GenericOutput(Guid RunId, string Index, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
-        string[] Formats, string? VideoNote, bool RawKept);
+        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
         internal readonly Guid RunId = runId;
@@ -41,7 +41,8 @@ public sealed partial class Plugin
     // writes full-frame layers. --no-crop stays the CLI default path as well.
     private GenericSequence.ExportOptions GenericExportOptions() => new(
         shortcutSettings.ExrHalf, false, shortcutSettings.ExportCoverage,
-        (GenericSequence.AfterExport)Math.Clamp(shortcutSettings.RawAfterExport, 0, 2), ChosenFormats(), shortcutSettings.FfmpegPath);
+        (GenericSequence.AfterExport)Math.Clamp(shortcutSettings.RawAfterExport, 0, 2), ChosenFormats(), shortcutSettings.FfmpegPath,
+        shortcutSettings.ExportPreview);
 
     private string[] ChosenFormats()
     {
@@ -74,6 +75,7 @@ public sealed partial class Plugin
             {
                 "export" => "正在整理图层并编码",
                 "video" => "正在核对视频",
+                "preview" => "正在生成预览图",
                 "compress" => "正在无损压缩原始数据",
                 "verify" => "正在逐帧核对压缩结果",
                 _ => "正在准备导出",
@@ -174,6 +176,9 @@ public sealed partial class Plugin
             string formats = string.Join("、", output.Formats.Select(GenericSequence.FormatName));
             WrappedPresetText($"已导出 {output.Frames} 帧相乘、相加图层（{formats}），{size}用时 {output.Seconds:0} 秒。{check}{output.RawNote}");
             if (output.VideoNote is { Length: > 0 } note) WrappedPresetText(note);
+            WrappedPresetText("素材：" + Path.GetFileName(output.Folder));
+            if (output.Preview is { } picture) DrawPreviewPicture(picture);
+            if (output.PreviewNote is { Length: > 0 } previewNote) WrappedPresetText(previewNote);
             WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。" +
                 "其他剪辑软件：把 03-video 里的 multiply 设为「正片叠底」、add 设为「相加」叠在画面上（见导入说明.txt）。");
             if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
@@ -186,6 +191,16 @@ public sealed partial class Plugin
                 DrawStill(output.Folder);
             }
         }
+    }
+
+    private void DrawPreviewPicture(string file)
+    {
+        if (reviewTextures.GetFromFile(file).TryGetWrap(out var texture, out var error))
+        {
+            float scale = Math.Min(Math.Min(ImGui.GetContentRegionAvail().X, 240f) / texture.Width, 160f / texture.Height);
+            ImGui.Image(texture.Handle, new System.Numerics.Vector2(texture.Width * scale, texture.Height * scale));
+        }
+        else if (error != null) ImGui.TextDisabled("无法显示预览图，可在素材目录里打开。");
     }
 
     private Task<GenericSequence.FfmpegInfo>? ffmpegCheck;
@@ -265,6 +280,12 @@ public sealed partial class Plugin
             ImGui.Indent();
             changed |= ImGui.Checkbox("半精度 EXR（体积约为 32 位的 1/3，相乘层误差约 1/4000）", ref half);
             ImGui.Unindent();
+        }
+        bool preview = shortcutSettings.ExportPreview;
+        if (ImGui.Checkbox("生成预览图（最亮一帧的透明 PNG，多用几秒到十几秒）", ref preview))
+        {
+            shortcutSettings.ExportPreview = preview;
+            changed = true;
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
         changed |= DrawReferenceOptions();
@@ -374,9 +395,15 @@ public sealed partial class Plugin
         ImGui.BeginDisabled(busy || reexportScan is { IsCompleted: false });
         if (ImGui.SmallButton(reexportEntries.Length == 0 ? "列出以前的录制" : "刷新列表"))
         {
-            var assembly = pi.AssemblyLocation;
-            string folder = FanSequenceBridge.CurrentSession().Directory;
-            reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token));
+            // Without the capture add-on there is no capture folder. An exception here would
+            // end this plugin's drawing until it is reloaded (S9).
+            reexportNotice = "";
+            if (CaptureFolder(out string folder, out string problem))
+            {
+                var assembly = pi.AssemblyLocation;
+                reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token));
+            }
+            else reexportNotice = problem;
         }
         ImGui.EndDisabled();
         if (reexportScan is { IsCompleted: true } scan && reexportEntries.Length == 0)
@@ -490,6 +517,12 @@ public sealed partial class Plugin
             : message;
     }
 
+    private static bool CaptureFolder(out string folder, out string problem)
+    {
+        try { (folder, problem) = (FanSequenceBridge.CurrentSession().Directory, ""); return true; }
+        catch (Exception e) { (folder, problem) = ("", ShortBurstFailure(e)); return false; }
+    }
+
     private Task<string>? compactTask;
     // Folder work that must not overlap a recording or another export (S8, astra I05).
     private bool FolderWorkBusy => reexportTask is { IsCompleted: false } || verifyTask is { IsCompleted: false } ||
@@ -535,10 +568,12 @@ public sealed partial class Plugin
             {
                 compactConfirm = false;
                 compactNotice = "";
-                var folder = FanSequenceBridge.CurrentSession().Directory;
-                compactFolder = folder;
-                var assembly = pi.AssemblyLocation;
-                compactTask = Task.Run(() => GenericSequence.CompactFolderAsync(assembly, folder, lifetime.Token));
+                if (CaptureFolder(out string folder, out compactNotice))
+                {
+                    compactFolder = folder;
+                    var assembly = pi.AssemblyLocation;
+                    compactTask = Task.Run(() => GenericSequence.CompactFolderAsync(assembly, folder, lifetime.Token));
+                }
             }
             ImGui.SameLine();
             if (ImGui.SmallButton("取消")) compactConfirm = false;
@@ -594,19 +629,21 @@ public sealed partial class Plugin
             if (keys.Length == 0) throw new InvalidOperationException("请至少勾选一个候选标识。");
             int frames = Math.Clamp((int)MathF.Round(genericSeconds * 60), 2, GenericSequence.MaxFrames);
             var next = new GenericTrial(receipt.RunId, target.Session, keys, frames, lifetime.Token);
+            var preset = pickedPreset!;   // checked by GenericStartProblem: the plan belongs to it
             var assembly = pi.AssemblyLocation;
             var options = GenericExportOptions();
             next.Work = Task.Run(async () =>
             {
+                var label = RecordingLabel.Create(next.Session.Directory, preset, target.GameBuild, DateTimeOffset.Now);
                 var take = await GenericSequence.RecordAsync(next.Session, next.Keys, next.Frames, next.Stop.Token,
-                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; }).ConfigureAwait(false);
+                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; }, label).ConfigureAwait(false);
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;
                 var result = await GenericSequence.ExportAsync(assembly, take, options, next.Stop.Token).ConfigureAwait(false);
                 // What this export actually left, not what the setting says now (S8, astra I05).
                 bool rawKept = File.Exists(take.Index) && !File.Exists(take.Index + ".raw-deleted.json");
                 return new GenericOutput(next.RunId, take.Index, result.Folder, take.Frames, take.AffineMismatchFrames,
-                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept);
+                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote);
             });
             genericNotice = "";
             genericTrial = next;

@@ -19,6 +19,7 @@ from PIL import Image
 from pack_rt0_exr import write_rgb
 import export_integrity
 import raw_pack
+import recording_name
 from pack_terrain_fan import ASSET, ASSET_SHA256
 import video_layers
 
@@ -125,17 +126,21 @@ def generic_preview_files(report, times, importer):
     w, h, fps = report["width"], report["height"], report["outputFps"]
     mapping = report["timelineSourceIndices"]
     formats = report.get("formats", ["exr"])
+    name = recording_name.media_name(report)
     template = exr_template_files() if "exr" in formats else {}
     config = {"width": w, "height": h, "previewFps": fps, "previewFrames": len(mapping),
               "duration": len(mapping) / fps, "times": times, "formats": formats,
               "exr": {"multiply": "01-multiply/multiply_000001.exr", "add": "02-add/add_000001.exr"} if "exr" in formats else None,
-              "video": {fmt: video_layers.video_paths(fmt) for fmt in formats if fmt in video_layers.VIDEO_FORMATS},
+              "name": name,
+              "video": {fmt: video_layers.video_paths(fmt, name) for fmt in formats if fmt in video_layers.VIDEO_FORMATS},
               "exrTemplate": EXR_TEMPLATE if template else None}
     if report["previewTiming"] == "native_schedule_slots":
         config.update(sourceFps=report["previewGrid"]["rate"], timelineSourceIndices=mapping)
     names = {"exr": "EXR 序列（01-multiply、02-add）", "h264": "H.264 双视频（03-video 中的 .mp4）",
              "prores": "ProRes 4444 双视频（03-video 中的 .mov）"}
-    guide = (f"本目录包含：{'、'.join(names[f] for f in formats)}。画面 {w}×{h}，{fps} fps。\n\n"
+    guide = ((f"素材：{name}\n\n" if name else "") +
+             f"本目录包含：{'、'.join(names[f] for f in formats)}。画面 {w}×{h}，{fps} fps。"
+             + ("「…_预览.png」是最亮一帧的透明底预览图。" if report.get("preview") else "") + "\n\n"
              f"After Effects：选「文件 › 脚本 › 运行脚本文件」，运行「{importer}」。脚本会建立合成，"
              "并把工程设为「工作色彩空间：无、不线性化、不用 1.0 灰度系数混合」（已有工程会先询问）。"
              "EXR 会自动设为「线性光：关」；若自动设置失败，脚本会提示手动修改。\n\n"
@@ -473,7 +478,9 @@ def cycle_bounds(frames, *, first_only=False):
 
 
 def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
-           precision="half", crop=False, coverage=False, progress=None, formats=("exr",), ffmpeg=None):
+           precision="half", crop=False, coverage=False, progress=None, formats=("exr",), ffmpeg=None,
+           name=None, label=None):
+    """name: prefix of the video files (S9); label: what was recorded, kept in sequence.json."""
     if precision not in ("half", "full"):
         raise ValueError("EXR precision must be half or full.")
     formats = video_layers.parse_formats(",".join(formats))
@@ -519,7 +526,8 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
         source_evidence = []
         windows = {"multiply": [], "add": []}
         stored = 0
-        writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage) if videos else None
+        writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage, name) if videos else None
+        brightest = None   # ((light, area), raw frame index): the review's choice, without decoding again
         try:
             for i, frame in enumerate(frames):
                 emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
@@ -527,6 +535,16 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
                 if record.get("samplingMode") == "paced_qpc":
                     sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
                 source_evidence.append(sample)
+                shown = None
+                if frame["tileCount"] and record["schema"] == GENERIC_SCHEMA:
+                    # Same measure as operation_review.frame_stats.
+                    # Single precision once: the video writers below need the same conversion.
+                    shown = np.asarray(emission, np.float32)
+                    light = float(np.einsum("ij->j", np.maximum(shown, 0).reshape(-1, 3), dtype=np.float64)
+                                  @ [0.2126, 0.7152, 0.0722])
+                    area = 0 if light else int(np.count_nonzero(np.any(gain != 1, axis=-1)))
+                    if (light or area) and (brightest is None or (light, area) > brightest[0]):
+                        brightest = (light, area), frame["index"]
                 tag = f"{i+1:06}"
                 if exr:
                     n, window = write_layer(stage / "01-multiply" / f"multiply_{tag}.exr", gain, 1.0, precision, crop)
@@ -536,7 +554,7 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
                     stored += n
                     windows["add"].append(window)
                 if writers:
-                    writers.write(gain, emission, repeats[i])
+                    writers.write(gain, emission if shown is None else shown, repeats[i])
                 if coverage:
                     alpha = np.rint(np.clip(1 - trans, 0, 1) * 65535).astype(np.uint16)
                     Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
@@ -598,7 +616,13 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
                               ffmpeg={"path": str(ffmpeg), "version": video_layers.ffmpeg_version(ffmpeg)})
             # 0.7.1: name, size and SHA-256 of every layer file, so a later scan
             # can tell a complete export from a damaged one.
-            report["integrity"] = export_integrity.record(stage, formats, len(frames))
+            report["integrity"] = export_integrity.record(stage, formats, len(frames), name)
+            if brightest:
+                report["brightestFrame"] = brightest[1]
+            if name:
+                report["mediaName"] = name
+            if label:
+                report["label"] = label
         for name, data in preview_files(report, times, GENERIC_IMPORTER if generic else DEFAULT_IMPORTER).items():
             (stage / name).parent.mkdir(parents=True, exist_ok=True)
             (stage / name).write_bytes(data)

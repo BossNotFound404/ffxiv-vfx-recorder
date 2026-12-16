@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import struct
 
+import recording_name
 import video_layers
 
 INTEGRITY_SCHEMA = "export-integrity/1"
@@ -28,11 +29,11 @@ EXR_MAGIC = b"\x76\x2f\x31\x01"
 EXR_LAYERS = (("01-multiply", "multiply"), ("02-add", "add"))
 
 
-def expected_files(fmt, frames):
+def expected_files(fmt, frames, name=None):
     """Relative paths (POSIX) of every layer file a format consists of."""
     if fmt == "exr":
         return [f"{folder}/{prefix}_{i:06}.exr" for folder, prefix in EXR_LAYERS for i in range(1, frames + 1)]
-    return list(video_layers.video_paths(fmt).values())
+    return list(video_layers.video_paths(fmt, name).values())
 
 
 def sha256_file(path, chunk=4 << 20):
@@ -43,19 +44,19 @@ def sha256_file(path, chunk=4 << 20):
     return digest.hexdigest()
 
 
-def record(folder, formats, frames):
+def record(folder, formats, frames, name=None):
     """Integrity record for the given formats of a freshly written folder."""
     files = {}
     for fmt in formats:
-        for rel in expected_files(fmt, frames):
+        for rel in expected_files(fmt, frames, name):
             path = Path(folder) / rel
             files[rel] = [path.stat().st_size, sha256_file(path)]
     return {"schema": INTEGRITY_SCHEMA, "files": files}
 
 
-def merge(old, new, replaced_formats, frames):
+def merge(old, new, replaced_formats, frames, name=None):
     """Keep the old record for untouched formats, take the new one for replaced formats."""
-    drop = {rel for fmt in replaced_formats for rel in expected_files(fmt, frames)}
+    drop = {rel for fmt in replaced_formats for rel in expected_files(fmt, frames, name)}
     files = {rel: v for rel, v in ((old or {}).get("files") or {}).items() if rel not in drop}
     files.update((new or {}).get("files") or {})
     return {"schema": INTEGRITY_SCHEMA, "files": dict(sorted(files.items()))}
@@ -120,7 +121,7 @@ def check(folder, report, fmt, full=False, ffmpeg=None):
     frames = len(report.get("sourceFrames", []))
     if frames <= 0:
         return "damaged", "导出记录中没有帧"
-    expected = expected_files(fmt, frames)
+    expected = expected_files(fmt, frames, recording_name.media_name(report))
     recorded = _recorded(report)
     present = [rel for rel in expected if (folder / rel).is_file()]
     if not present:

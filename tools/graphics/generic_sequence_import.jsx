@@ -9,6 +9,7 @@
     var LABELS = { exr: "EXR 序列（完整精度）", prores: "ProRes 4444 双视频", h264: "H.264 双视频" };
     var PREFERENCE = ["exr", "prores", "h264"];
     var notes = [], created = [], group = null;
+    var TAKE = cfg.name ? cfg.name + " · " : "";   // S9: several imported takes stay apart in the project
 
     function available() {
         var list = [];
@@ -183,7 +184,7 @@
                 notes.push("未切换工程色彩设置，特效会偏淡偏亮。");
             }
         }
-        group = project.items.addFolder("通用特效 · " + LABELS[chosen]);
+        group = project.items.addFolder((TAKE || "通用特效 · ") + LABELS[chosen]);
         var screenFps = cfg.previewFps || 60;
         var previewDuration = cfg.previewFrames / screenFps;
         var realtime;
@@ -194,7 +195,7 @@
             add.mainSource.conformFrameRate = screenFps;
             if (Math.abs(mult.duration * screenFps - cfg.previewFrames) > 0.5 || Math.abs(add.duration * screenFps - cfg.previewFrames) > 0.5)
                 throw Error("视频帧数与记录不符。");
-            realtime = comp("01 实速预览", previewDuration, screenFps);
+            realtime = comp(TAKE + "01 实速预览", previewDuration, screenFps);
             background(realtime);
             var m = realtime.layers.add(mult); m.name = "multiply（相乘）"; m.blendingMode = BlendingMode.MULTIPLY;
             var a = realtime.layers.add(add); a.name = "add（相加）"; a.blendingMode = BlendingMode.ADD;
@@ -210,11 +211,11 @@
             }
             if (count > 1 && (Math.round(mx.duration * seqFps) !== count || Math.round(ax.duration * seqFps) !== count))
                 throw Error("序列帧数不符。");
-            var edit = comp("02 逐帧核对与换底", count / seqFps, seqFps);
+            var edit = comp(TAKE + "02 逐帧核对与换底", count / seqFps, seqFps);
             background(edit);
             var em = edit.layers.add(mx); em.name = "multiply（相乘）"; em.blendingMode = BlendingMode.MULTIPLY;
             var ea = edit.layers.add(ax); ea.name = "add（相加）"; ea.blendingMode = BlendingMode.ADD;
-            realtime = comp("01 实速预览", previewDuration, screenFps);
+            realtime = comp(TAKE + "01 实速预览", previewDuration, screenFps);
             var layer = realtime.layers.add(edit);
             layer.name = "双击逐帧查看或换底";
             layer.timeRemapEnabled = true;
@@ -253,6 +254,6 @@
     } finally {
         app.endUndoGroup();
     }
-    alert("已导入「" + LABELS[chosen] + "」，打开了合成「01 实速预览」。把灰底换成你的画面即可。" +
+    alert("已导入「" + LABELS[chosen] + "」，打开了合成「" + TAKE + "01 实速预览」。把灰底换成你的画面即可。" +
         (notes.length ? "\n\n注意：\n" + notes.join("\n") : ""));
 })();

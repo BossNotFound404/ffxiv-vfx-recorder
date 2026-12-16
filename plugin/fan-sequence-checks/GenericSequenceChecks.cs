@@ -120,6 +120,52 @@ internal static class GenericSequenceChecks
         ExportListStates();
         ReferenceRequestFlag();
         Stills(directory);
+        Labels(directory, take);
+    }
+
+    // S9: names, the library folder and the preview picture.
+    private static void Labels(string directory, GenericSequence.Take take)
+    {
+        string C(string text, int limit = 24) => RecordingLabel.Clean(text, limit, "空");
+        Require(C("绝命战士-蓝扇形") == "绝命战士-蓝扇形" && C(" 塔/50%: a?  b. ") == "塔／50％： a？ b", "名称清理错误。");
+        Require(C("a\nb\u2028c\ue03cd") == "a b c d" && C("...") == "空" && C("") == "空" && C(null!) == "空", "不可见字符处理错误。");
+        Require(C("con") == "_con" && C("COM1.x") == "_COM1.x" && C("console") == "console", "系统保留名处理错误。");
+        Require(C(new string('塔', 30)).Length == 24 && C("abc🔥", 4) == "abc" && C("abc🔥", 5) == "abc🔥", "截短不应拆开字符。");
+
+        string root = Path.Combine(directory, "labels");
+        Directory.CreateDirectory(root);
+        var preset = new EffectPreset("vfx/a.avfx", "蓝扇/形", "", "绝伊甸");
+        var when = new DateTimeOffset(2026, 12, 16, 0, 29, 40, TimeSpan.FromHours(9));
+        var first = RecordingLabel.Create(root, preset, "2026.11.25", when);
+        Require(first.Name == "蓝扇／形_20261216-0029" && first.ExportFolder(root) ==
+            Path.Combine(root, "素材库", "绝伊甸", "蓝扇／形_20261216-0029"), "素材名或目录错误。");
+        Directory.CreateDirectory(first.ExportFolder(root));
+        Require(RecordingLabel.Create(root, preset, "", when).Name == first.Name + "-2", "同一分钟的重名应编号。");
+        string index = Path.Combine(root, "draws-1-2.json");
+        first.Write(index, "token");
+        using (var saved = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(index + ".label.json")))
+        {
+            var r = saved.RootElement;
+            Require(r.GetProperty("schema").GetString() == "recording-label/1" && r.GetProperty("name").GetString() == first.Name &&
+                r.GetProperty("requestToken").GetString() == "token" && r.GetProperty("preset").GetProperty("name").GetString() == "蓝扇/形",
+                "素材信息文件错误。");
+        }
+        Require(GenericSequence.OutputPath(take).EndsWith("-generic-AE", StringComparison.Ordinal) &&
+            GenericSequence.OutputPath(take with { Label = first }) == first.ExportFolder(take.Request.Session.Directory), "导出位置错误。");
+        Require(GenericSequence.ExportArguments(take, "OUT", new(Preview: true)).Contains("--preview"), "预览图参数错误。");
+
+        File.WriteAllText(Path.Combine(root, "x_预览.png"), "png");
+        string? Preview(string json) { using var d = System.Text.Json.JsonDocument.Parse(json); return GenericSequence.PreviewFile(d.RootElement, root); }
+        Require(Preview("{\"preview\":{\"file\":\"x_预览.png\"}}") == Path.Combine(root, "x_预览.png") && Preview("{}") == null &&
+            Preview("{\"preview\":{\"file\":\"../x_预览.png\"}}") == null && Preview("{\"preview\":{\"file\":\"y_预览.png\"}}") == null, "预览图路径检查错误。");
+        Require(GenericSequence.StillArguments("a.json", "out", 7, "dark", 0, preview: true).SequenceEqual(
+            ["--index", "a.json", "--still", "out", "--still-frame", "7", "--still-backing", "dark", "--still-preview"]), "更换预览图参数错误。");
+        string line = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            file = Path.Combine(root, "x_预览.png"), frame = 7, width = 3, height = 2, backing = "dark", meanError = 0.4, p99Error = 2.0,
+        });
+        Require(GenericSequence.ReadStill(line, root, 7, "dark", preview: true).Summary.Contains("新的预览图"), "更换预览图结果错误。");
+        Expect(() => GenericSequence.ReadStill(line, root, 7, "dark"), "导出目录");
     }
 
     // 0.8.0 (S7): the still tool's arguments and its result line.

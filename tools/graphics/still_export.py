@@ -16,6 +16,8 @@ import tempfile
 import numpy as np
 from PIL import Image
 
+import recording_name
+
 # Range of background values (0-1, display) each choice is fitted to. The
 # default covers the usual dark arena floors (XIVPlan: #40352c on #292929).
 BACKINGS = {"dark": (0.05, 0.35), "mid": (0.25, 0.60), "light": (0.60, 1.00)}
@@ -133,7 +135,8 @@ def publish(image, folder, stem):
         temp.unlink(missing_ok=True)
 
 
-def export_still(index, frame_index, folder, backing="dark", longest=0):
+def render_still(index, frame_index, backing="dark", longest=0):
+    """(image, what it is and how close it gets) of one raw frame; writes nothing."""
     from pack_fan_operations import decode_frame, inspect_index
     index = Path(index).resolve(strict=True)
     if backing not in BACKINGS:
@@ -164,15 +167,78 @@ def export_still(index, frame_index, folder, backing="dark", longest=0):
     if not small[..., 3].any():   # a faint, sparse effect can vanish when shrunk (S8)
         raise ValueError(f"第 {frame_index} 帧缩小后看不见了，请选更大的尺寸或换一帧。")
     image = Image.fromarray(small, "RGBA")
-    stem = f"still_{frame_index:04}_{backing}" + (f"_{longest}" if max(x1 - x0, y1 - y0) > longest > 0 else "")
-    target = publish(image, Path(folder) / FOLDER, stem)
-    return {"file": str(target), "frame": frame_index, "width": image.width, "height": image.height,
-            "backing": backing, "meanError": round(mean, 2), "p99Error": round(p99, 1), "bytes": target.stat().st_size,
+    return image, {"frame": frame_index, "width": image.width, "height": image.height,
+            "backing": backing, "meanError": round(mean, 2), "p99Error": round(p99, 1),
             # The errors are at full size, on the middle gray of the backing range (S8).
             "errorGray": round(gray * 255), "errorPercentile": 99,
             # The recording was smaller than the size asked for: never enlarged.
-            "smallerThanAsked": bool(longest and max(x1 - x0, y1 - y0) < longest)}
+            "smallerThanAsked": bool(longest and max(x1 - x0, y1 - y0) < longest),
+            "shrunk": bool(longest and max(x1 - x0, y1 - y0) > longest)}
+
+
+def export_still(index, frame_index, folder, backing="dark", longest=0):
+    image, info = render_still(index, frame_index, backing, longest)
+    # S9: a named recording's stills carry its name.
+    name = _folder_name(folder)
+    stem = (f"{name}_" if name else "still_") + f"{frame_index:04}_{backing}" + (f"_{longest}" if info["shrunk"] else "")
+    target = publish(image, Path(folder) / FOLDER, stem)
+    return {"file": str(target), **info, "bytes": target.stat().st_size}
+
+
+def _report(folder):
+    try:
+        report = json.loads((Path(folder) / "sequence.json").read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
+def _folder_name(folder):
+    return recording_name.media_name(_report(folder))
+
+
+def preview_name(name):
+    return name + recording_name.PREVIEW_SUFFIX if name else recording_name.PREVIEW_SUFFIX.lstrip("_")
+
+
+def write_preview(index, frame_index, folder, name, backing="dark"):
+    """The export's preview picture at recorded size (S9); returns its manifest entry."""
+    from pack_fan_operations import move_with_retry
+    image, info = render_still(index, frame_index, backing)
+    target = Path(folder) / preview_name(name)
+    handle, temp = tempfile.mkstemp(prefix=".preview.", suffix=".partial", dir=folder)
+    os.close(handle)
+    try:
+        image.save(temp, format="PNG", optimize=True)
+        move_with_retry(temp, target, replace=True)   # generated from the raw data: replacing it loses nothing
+    finally:
+        Path(temp).unlink(missing_ok=True)
+    return {"file": target.name, **info}
+
+
+def replace_preview(index, frame_index, folder, backing="dark"):
+    """Another frame as the preview of an existing export."""
+    from pack_fan_operations import move_with_retry
+    folder = Path(folder).resolve(strict=True)
+    report = _report(folder)
+    if report.get("nativeIndexSha256") != hashlib.sha256(Path(index).read_bytes()).hexdigest():
+        raise ValueError("原始录制记录与导出目录不符。")
+    entry = write_preview(index, frame_index, folder, recording_name.media_name(report), backing)
+    report["preview"] = {**entry, "chosen": True}
+    report.pop("previewSkipped", None)
+    handle, temp = tempfile.mkstemp(prefix=".sequence.", suffix=".partial", dir=folder)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        move_with_retry(temp, folder / "sequence.json", replace=True)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+    return {**entry, "file": str(folder / entry["file"])}
 
 
 def main_json(args):
-    print(json.dumps(export_still(args.index, args.still_frame, args.still, args.still_backing, args.still_size), ensure_ascii=False))
+    if args.still_preview:
+        result = replace_preview(args.index, args.still_frame, args.still, args.still_backing)
+    else:
+        result = export_still(args.index, args.still_frame, args.still, args.still_backing, args.still_size)
+    print(json.dumps(result, ensure_ascii=False))

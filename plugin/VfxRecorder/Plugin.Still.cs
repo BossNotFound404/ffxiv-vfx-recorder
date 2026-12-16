@@ -80,6 +80,9 @@ public sealed partial class Plugin
                 var still = exported.GetAwaiter().GetResult();
                 stillFile = still.File;
                 stillNotice = still.Summary;
+                // The panel's thumbnail is cached by file name: do not go on showing the old picture.
+                if (still.Preview && genericOutput is { } shown && shown.Folder == folder)
+                    genericOutput = shown with { Preview = null, PreviewNote = $"预览图已换成第 {still.Frame} 帧。" };
             }
             catch (Exception e) { stillNotice = lifetime.IsCancellationRequested ? "" : ShortBurstFailure(e); }
         }
@@ -108,6 +111,17 @@ public sealed partial class Plugin
                 stillFile = null;
                 stillExporting = Task.Run(() => GenericSequence.ExportStillAsync(assembly, index, folder, frame, backing, longest, lifetime.Token));
             }
+            ImGui.SameLine();
+            if (ImGui.Button("设为预览图"))
+            {
+                var assembly = pi.AssemblyLocation;
+                string index = stillIndex, backing = StillBackings[stillBacking].Id;
+                int frame = stillFrame;
+                stillNotice = "正在更换预览图……";
+                stillFile = null;
+                stillExporting = Task.Run(() => GenericSequence.ExportStillAsync(assembly, index, folder, frame, backing, 0, lifetime.Token, preview: true));
+            }
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("用这一帧替换这条录制的预览图（录制时的大小）。静态图和视频不受影响。");
             ImGui.EndDisabled();
             WrappedPresetText("一张透明图只能在选定的底色附近接近原样，放到差别很大的底色上，发光部分会偏。做战术图素材请用正上方俯视的机位录制。");
         }

@@ -15,6 +15,7 @@ from pack_fan_sequence import pack, read_index
 from pack_fan_operations import move_with_retry
 import export_integrity
 import raw_pack
+import recording_name
 import video_layers
 
 
@@ -115,8 +116,8 @@ def resolve_video(formats, ffmpeg_path):
 
 def export_paced(index, output, first=None, last=None, approved_review=None,
                  precision="half", crop=False, coverage=False, progress=None, raw_action=None,
-                 formats=("exr",), ffmpeg_path=None):
-    from pack_fan_operations import export as export_operations
+                 formats=("exr",), ffmpeg_path=None, preview=False):
+    from pack_fan_operations import export as export_operations, preview_files
     from operation_review import verify_review
 
     index = index.resolve(strict=True)
@@ -130,18 +131,20 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
     if capture.get("schema") != GENERIC_NATIVE_SCHEMA:
         formats = ["exr"]  # blue-fan exports keep their 0.6 EXR layout
     formats, ffmpeg, video_note = resolve_video(list(formats), ffmpeg_path)
+    generic = capture.get("schema") == GENERIC_NATIVE_SCHEMA
+    label = recording_name.read_label(index, capture.get("requestToken")) if generic else None
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".fan-export-") as work:
         staged = Path(work) / "sequence"
         result = export_operations(index, staged, fps=60, whole_cycle=not capture.get("manualStopMode", False),
                                    first=first, last=last, precision=precision, crop=crop, coverage=coverage,
-                                   progress=progress, formats=formats, ffmpeg=ffmpeg)
+                                   progress=progress, formats=formats, ffmpeg=ffmpeg,
+                                   name=label["name"] if label else None, label=label)
         if video_note:
             result["videoSkipped"] = video_note
         if result["nativeIndexSha256"] != hashlib.sha256(source).hexdigest():
             raise ValueError("采集记录在导出期间发生变化。")
         verify_review(approved_review, result["nativeIndexSha256"], result["sourceFrames"])
-        generic = result["format"] == "full-native-generic-ae-v1"
         importer = "导入全屏蓝扇.jsx"
         if generic:
             # The generic exporter already names its own importer.
@@ -155,6 +158,21 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
                       hostExecutable=capture["hostExecutable"],
                       processId=capture["processId"], sessionShot=capture["sessionShot"],
                       requestToken=capture["requestToken"], nativeIndexFile=index.name, importer=plugin_importer)
+        if generic and preview:
+            # Before the raw data may be deleted below. The layers are what was asked for:
+            # a preview that cannot be made is reported and nothing else.
+            import still_export
+            if progress:
+                progress("preview", 0, 1)
+            try:
+                if "brightestFrame" not in result:
+                    raise ValueError("录制里没有可见的特效。")
+                result["preview"] = still_export.write_preview(index, result["brightestFrame"], staged,
+                                                               recording_name.media_name(result))
+                guide = preview_files(result, result["previewSourceTimes"], plugin_importer)["导入说明.txt"]
+                (staged / "导入说明.txt").write_bytes(guide)
+            except (MemoryError, OSError, RuntimeError, ValueError) as error:
+                result["previewSkipped"] = f"未生成预览图。{error}"
         (staged / "sequence.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         move_with_retry(staged, output)
     if raw_action:
@@ -171,8 +189,9 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
     return result
 
 
-FORMAT_PATHS = {"exr": ("01-multiply", "02-add")}
-FORMAT_PATHS.update({fmt: tuple(video_layers.video_paths(fmt).values()) for fmt in video_layers.VIDEO_FORMATS})
+def format_paths(fmt, report):
+    return ("01-multiply", "02-add") if fmt == "exr" else \
+        tuple(video_layers.video_paths(fmt, recording_name.media_name(report)).values())
 
 
 def present_formats(folder, report):
@@ -351,6 +370,14 @@ def scan_exports(folder):
     "interrupted" names the backup of a re-export whose rollback did not finish.
     """
     rows = []
+    for container in recording_name.export_containers(folder):   # S9: also the library and its groups
+        rows += _scan_container(container)
+    rows.sort(key=lambda row: row["modified"], reverse=True)
+    return {"exports": rows}
+
+
+def _scan_container(folder):
+    rows = []
     pending = interrupted_reexports(folder)
     listed = set()
     for child in sorted(Path(folder).iterdir()):
@@ -367,7 +394,7 @@ def scan_exports(folder):
                 rows.append(pending_row(folder, child.name, pending[child.name], problem))
                 listed.add(child.name)
             continue
-        index = child.parent / report.get("nativeIndexFile", report.get("nativeIndex", ""))
+        index = recording_name.find_index(child, report)
         try:
             status = raw_status(index)
         except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError):
@@ -386,8 +413,7 @@ def scan_exports(folder):
     for name, backups in pending.items():
         if name not in listed:  # the export folder itself is gone
             rows.append(pending_row(folder, name, backups, "folder-missing"))
-    rows.sort(key=lambda row: row["modified"], reverse=True)
-    return {"exports": rows}
+    return rows
 
 
 def pending_row(capture_folder, name, backups, problem):
@@ -437,7 +463,8 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
         work = Path(work)
         result = export_operations(index, work / "new", fps=report["outputFps"], whole_cycle=False,
                                    first=first, last=last, precision=precision, crop=False, coverage=False,
-                                   progress=progress, formats=wanted, ffmpeg=ffmpeg)
+                                   progress=progress, formats=wanted, ffmpeg=ffmpeg,
+                                   name=recording_name.media_name(report))
         if [f["sha256"] for f in result["sourceFrames"]] != [f["sha256"] for f in report["sourceFrames"]] or \
                 result["timelineSourceIndices"] != report["timelineSourceIndices"]:
             raise ValueError("重新读取的原始帧与原导出不一致，未做任何修改。")
@@ -452,7 +479,7 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
             merged["video"] = {**(report.get("video") or {}), **result["video"]}
             merged.update(videoClippedPixels=result["videoClippedPixels"], ffmpeg=result["ffmpeg"])
         merged["integrity"] = export_integrity.merge(report.get("integrity"), result.get("integrity"), wanted,
-                                                     len(report["sourceFrames"]))
+                                                     len(report["sourceFrames"]), recording_name.media_name(report))
         history = list(report.get("reexports", []))
         history.append({"formats": wanted, "overwrite": overwrite, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "exportSeconds": result["performance"]["exportSeconds"]})
@@ -466,7 +493,7 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
         for name, data in names:
             (staged / name).parent.mkdir(parents=True, exist_ok=True)
             (staged / name).write_bytes(data)
-        layers = [rel for fmt in wanted for rel in FORMAT_PATHS[fmt]]
+        layers = [rel for fmt in wanted for rel in format_paths(fmt, report)]
         items = layers + [name for name, _ in names if name not in layers]
         leftover = replace_items(folder, staged, items)
         if leftover:
@@ -499,6 +526,10 @@ def main():
     cli.add_argument("--still-frame", type=int, default=0, help="0.8: with --still, zero-based raw frame")
     cli.add_argument("--still-backing", choices=("dark", "mid", "light"), default="dark",
                      help="0.8: with --still, the background brightness the PNG is fitted to")
+    cli.add_argument("--still-preview", action="store_true",
+                     help="S9: with --still, make this frame the preview picture of EXPORT_DIR instead")
+    cli.add_argument("--preview", action="store_true",
+                     help="S9: also write the brightest frame as a transparent preview PNG (generic recordings)")
     cli.add_argument("--still-size", type=int, default=0, help="0.8: with --still, longest edge in pixels (0: as recorded)")
     cli.add_argument("--formats", default="exr",
                      help="0.7: comma-separated exr,h264,prores (generic recordings; default exr)")
@@ -598,7 +629,7 @@ def main():
             result = export_paced(args.index, args.out, args.first, args.last, args.approved_review,
                                   precision=args.exr_precision, crop=args.crop, coverage=args.coverage,
                                   progress=progress, raw_action=None if args.after_export == "keep" else args.after_export,
-                                  formats=formats, ffmpeg_path=args.ffmpeg)
+                                  formats=formats, ffmpeg_path=args.ffmpeg, preview=args.preview)
         else:
             result = export(args.index, args.out, args.replay_exe or program.with_name("replay_draw_packet.exe"),
                             args.adapter_index)
@@ -608,7 +639,7 @@ def main():
         cli.exit(1, f"未能导出蓝扇序列。{exc}\n")
     if args.paced_operations:
         duration = len(result["timelineSourceIndices"]) / result["outputFps"]
-        print(f"已保存 {len(result['sourceFrames'])} 帧，时长 {duration:.3f} 秒。" + (result.get("videoSkipped") or ""))
+        print(f"已保存 {len(result['sourceFrames'])} 帧，时长 {duration:.3f} 秒。" + (result.get("videoSkipped") or "") + (result.get("previewSkipped") or ""))
     else:
         print(f"已保存 {len(result['frames'])} 帧，时长 {result['timing']['durationSeconds']:.3f} 秒。")
 

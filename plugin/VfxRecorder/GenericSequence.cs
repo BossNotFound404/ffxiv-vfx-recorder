@@ -35,7 +35,10 @@ internal static class GenericSequence
             $"另外 {DefaultCount - MaxKeys} 组在列表中未勾选，可先取消一组再勾选需要的组。";
     }
     internal sealed record Take(FanSequenceRequest Request, string Index, string IndexSha256, int Frames,
-        string[] Keys, int[] AffineMismatchFrames, string? StopReason);
+        string[] Keys, int[] AffineMismatchFrames, string? StopReason)
+    {
+        internal RecordingLabel? Label { get; init; }
+    }
 
     private static void Require(bool ok, string reason) { if (!ok) throw new InvalidDataException(reason); }
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -109,7 +112,7 @@ internal static class GenericSequence
     }
 
     internal static async Task<Take> RecordAsync(FanProbeSession session, string[] keys, int frames,
-        CancellationToken cancellation, Func<bool> stopRequested, Action started)
+        CancellationToken cancellation, Func<bool> stopRequested, Action started, RecordingLabel? label = null)
     {
         Require(keys.Length is >= 1 and <= MaxKeys && keys.Distinct().Count() == keys.Length && keys.All(IsKey), "所选绘制标识无效。");
         Require(frames is >= 2 and <= MaxFrames, "录制帧数超出范围。");
@@ -126,10 +129,19 @@ internal static class GenericSequence
             Continuous = WantsContinuous(ready.Value.Notice, true) };
         string command = request.Token + FormattableString.Invariant($":generic-manual60:{frames}:") + string.Join(',', keys) +
             request.ReferenceSuffix;
-        WriteArmFile(request, command, false);
-        started();
-        await AwaitReportFileAsync(request, CaptureTimeout, cancellation, null, null, stopRequested).ConfigureAwait(false);
-        return ReadCompleted(request, keys, frames);
+        label?.Write(request.Report, request.Token);
+        try
+        {
+            WriteArmFile(request, command, false);
+            started();
+            await AwaitReportFileAsync(request, CaptureTimeout, cancellation, null, null, stopRequested).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (label != null && !File.Exists(request.Report)) TryDelete(request.Report + RecordingLabel.Suffix);
+            throw;
+        }
+        return ReadCompleted(request, keys, frames) with { Label = label };
     }
 
     internal static Take ReadCompleted(FanSequenceRequest request, string[] keys, int frames)
@@ -161,11 +173,12 @@ internal static class GenericSequence
         "exr" => "EXR 序列", "h264" => "H.264 双视频", "prores" => "ProRes 4444 双视频", _ => format,
     };
     internal sealed record ExportOptions(bool Half = true, bool Crop = false, bool Coverage = false, AfterExport Raw = AfterExport.Pack,
-        string[]? Formats = null, string? Ffmpeg = null)
+        string[]? Formats = null, string? Ffmpeg = null, bool Preview = false)
     {
         internal string[] Chosen => Formats is { Length: > 0 } f ? AllFormats.Where(x => Array.IndexOf(f, x) >= 0).ToArray() : ["h264"];
     }
-    internal sealed record ExportResult(string Folder, long ImageBytes, double Seconds, string RawNote, string[] Formats, string? VideoNote);
+    internal sealed record ExportResult(string Folder, long ImageBytes, double Seconds, string RawNote, string[] Formats, string? VideoNote,
+        string? Preview = null, string? PreviewNote = null);
     internal sealed record Progress(string Phase, int Done, int Total);
 
     internal static string ProgressPath(Take take) => take.Index + ".progress.json";
@@ -204,16 +217,21 @@ internal static class GenericSequence
         if (options.Coverage) yield return "--coverage";
         yield return "--formats"; yield return string.Join(',', options.Chosen);
         if (!string.IsNullOrWhiteSpace(options.Ffmpeg)) { yield return "--ffmpeg"; yield return options.Ffmpeg.Trim(); }
+        if (options.Preview) yield return "--preview";
         yield return "--after-export";
         yield return options.Raw switch { AfterExport.Pack => "pack", AfterExport.Delete => "delete", _ => "keep" };
         yield return "--progress"; yield return ProgressPath(take);
     }
 
+    // S9: named takes go to 素材库/<group>/<name>; without a label the folder lies next to the index as before.
+    internal static string OutputPath(Take take) => take.Label?.ExportFolder(take.Request.Session.Directory) ??
+        Path.Combine(take.Request.Session.Directory, Path.GetFileNameWithoutExtension(take.Index) + "-generic-AE");
+
     internal static async Task<ExportResult> ExportAsync(FileInfo? assembly, Take take, ExportOptions options, CancellationToken cancellation)
     {
         string exe = FanSequenceExporter.ToolPath(assembly);
         Require(File.Exists(exe), "缺少全画幅整理工具 FanExport。");
-        string output = Path.Combine(take.Request.Session.Directory, Path.GetFileNameWithoutExtension(take.Index) + "-generic-AE");
+        string output = OutputPath(take);
         Require(!Directory.Exists(output), "该录制已导出过。");
         var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe)!, UseShellExecute = false,
             CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
@@ -239,7 +257,18 @@ internal static class GenericSequence
             "导出目录与本次录制不符。");
         long images = m.TryGetProperty("performance", out var perf) && perf.TryGetProperty("imageBytes", out var b) &&
             b.TryGetInt64(out long value) ? value : 0;
-        return new(output, images, seconds, RawNote(m), Formats(m), ReadString(m, "videoSkipped"));
+        return new(output, images, seconds, RawNote(m), Formats(m), ReadString(m, "videoSkipped"),
+            PreviewFile(m, output), ReadString(m, "previewSkipped"));
+    }
+
+    internal const string PreviewName = "预览.png";
+    internal static string? PreviewFile(JsonElement manifest, string folder)
+    {
+        if (!manifest.TryGetProperty("preview", out var preview) || preview.ValueKind != JsonValueKind.Object ||
+            ReadString(preview, "file") is not { } name || name != Path.GetFileName(name) ||
+            !name.EndsWith(PreviewName, StringComparison.Ordinal)) return null;
+        string file = Path.Combine(folder, name);
+        return File.Exists(file) ? file : null;
     }
 
     internal static string[] Formats(JsonElement manifest) =>
@@ -403,46 +432,50 @@ internal static class GenericSequence
 
     // 0.8.0 (S7): one raw frame as a transparent PNG in the recording's export folder.
     internal sealed record StillResult(string File, int Frame, int Width, int Height, string Backing, double MeanError, double P99Error,
-        bool SmallerThanAsked)
+        bool SmallerThanAsked, bool Preview = false)
     {
-        internal string Summary => FormattableString.Invariant($"已导出第 {Frame} 帧：{Width} × {Height}。") +
+        internal string Summary => (Preview ? "已换成新的预览图。" : "") + FormattableString.Invariant($"已导出第 {Frame} 帧：{Width} × {Height}。") +
             FormattableString.Invariant($"按原尺寸、在所选底色范围的中间灰上与原样比较：平均误差 {MeanError:0.0}，99% 的像素不超过 {P99Error:0}（满分 255）。") +
             (P99Error > 40 ? "这个特效发光较多，单张图只能近似；效果不满意时换一帧或换底色。" : "") +
             (SmallerThanAsked ? "录制时特效在画面里比所选尺寸小，没有放大；想要更大的图，请把镜头拉近重录。" : "");
     }
 
-    internal static IEnumerable<string> StillArguments(string index, string folder, int frame, string backing, int longest)
+    internal static IEnumerable<string> StillArguments(string index, string folder, int frame, string backing, int longest,
+        bool preview = false)
     {
         yield return "--index"; yield return index;
         yield return "--still"; yield return folder;
         yield return "--still-frame"; yield return frame.ToString(System.Globalization.CultureInfo.InvariantCulture);
         yield return "--still-backing"; yield return backing;
+        if (preview) { yield return "--still-preview"; yield break; }   // always as recorded
         yield return "--still-size"; yield return longest.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
-    internal static StillResult ReadStill(string output, string folder, int frame = -1, string? backing = null)
+    internal static StillResult ReadStill(string output, string folder, int frame = -1, string? backing = null,
+        bool preview = false)
     {
         using var doc = JsonDocument.Parse(LastLine(output));
         var r = doc.RootElement;
         double Number(string name) => r.TryGetProperty(name, out var v) && v.TryGetDouble(out double n) ? n : throw new InvalidDataException("静态图结果不完整。");
         string file = ReadString(r, "file") ?? "";
-        Require(string.Equals(Path.GetDirectoryName(file), Path.Combine(Path.GetFullPath(folder), "04-still"), StringComparison.OrdinalIgnoreCase) &&
-            File.Exists(file), "静态图没有写到这次录制的导出目录。");
+        string expected = preview ? Path.GetFullPath(folder) : Path.Combine(Path.GetFullPath(folder), "04-still");
+        Require(string.Equals(Path.GetDirectoryName(file), expected, StringComparison.OrdinalIgnoreCase) && File.Exists(file) &&
+            (!preview || file.EndsWith(PreviewName, StringComparison.Ordinal)), "静态图没有写到这次录制的导出目录。");
         // The answer must be for the request (S8, astra M08).
         var still = new StillResult(file, ReadInt(r, "frame"), ReadInt(r, "width"), ReadInt(r, "height"), ReadString(r, "backing") ?? "",
-            Number("meanError"), Number("p99Error"), ReadFlag(r, "smallerThanAsked"));
+            Number("meanError"), Number("p99Error"), ReadFlag(r, "smallerThanAsked"), preview);
         Require(still.Width > 0 && still.Height > 0 && (frame < 0 || still.Frame == frame) && (backing == null || still.Backing == backing),
             "静态图结果与请求不符。");
         return still;
     }
 
     internal static async Task<StillResult> ExportStillAsync(FileInfo? assembly, string index, string folder, int frame, string backing,
-        int longest, CancellationToken cancellation)
+        int longest, CancellationToken cancellation, bool preview = false)
     {
-        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, StillArguments(index, folder, frame, backing, longest)),
+        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, StillArguments(index, folder, frame, backing, longest, preview)),
             "导出静态图", cancellation).ConfigureAwait(false);
         if (run.ExitCode != 0) throw new InvalidDataException((string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
-        return ReadStill(run.Output, folder, frame, backing);
+        return ReadStill(run.Output, folder, frame, backing, preview);
     }
 
     private static long Long(JsonElement e, string name) =>

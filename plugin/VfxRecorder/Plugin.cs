@@ -4,7 +4,6 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
-using Dalamud.Plugin.Ipc.Exceptions;
 using Dalamud.Plugin.Services;
 using RoundTableStudio;
 
@@ -101,11 +100,24 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene;
 
+    // Absent (not installed, or too old for this question) means free. A studio that is there but
+    // cannot answer counts as busy: it may be moving the character right now (S9).
+    private string? StudioFault { get; set; }
     private bool StudioTransitioning()
     {
-        if (!studioTransition.HasFunction) return false;
-        try { return studioTransition.InvokeFunc(); }
-        catch (IpcNotReadyError) { return false; }
+        if (!studioTransition.HasFunction) { StudioFault = null; return false; }
+        try
+        {
+            bool moving = studioTransition.InvokeFunc();
+            StudioFault = null;
+            return moving;
+        }
+        catch (Exception e)
+        {
+            if (StudioFault == null) log.Warning(e, "The studio plugin did not answer");
+            StudioFault = "绿幕插件没有正常响应，为避免录到切换中的画面，暂不开始录制。请稍后再试，或在插件列表里重新加载绿幕。";
+            return true;
+        }
     }
 
     private bool CanBegin() => !IsBusy() && client.IsLoggedIn &&
@@ -127,6 +139,7 @@ public sealed partial class Plugin : IDalamudPlugin
             if ((verificationRun != null || genericTrial != null) && Environment.TickCount64 - shortcutNoticeTicks > 8000)
                 shortcutNotice = "";
             if (shortcutNotice.Length > 0) WrappedPresetText(shortcutNotice);
+            if (StudioFault is { } fault && fault != shortcutNotice) WrappedPresetText(fault);
             // Every preset takes the generic path (S6h); the blue fan and the tower used to skip it.
             if (pickedPreset is { } candidate) DrawPresetVerification(candidate);
             // 0.6: the blue-fan / tower specific recorders predate generic recording. Hidden since S7

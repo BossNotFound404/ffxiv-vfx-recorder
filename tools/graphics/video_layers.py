@@ -40,9 +40,11 @@ ALL_FORMATS = ("exr", "h264", "prores")
 VIDEO_FOLDER = "03-video"
 
 
-def video_paths(fmt):
+def video_paths(fmt, name=None):
+    """Relative paths of the two layers; S9 exports put the recording's name in front."""
     ext = VIDEO_FORMATS[fmt]["extension"]
-    return {"multiply": f"{VIDEO_FOLDER}/multiply.{ext}", "add": f"{VIDEO_FOLDER}/add.{ext}"}
+    prefix = f"{name}_" if name else ""
+    return {"multiply": f"{VIDEO_FOLDER}/{prefix}multiply.{ext}", "add": f"{VIDEO_FOLDER}/{prefix}add.{ext}"}
 
 
 def encode_command(ffmpeg, fmt, width, height, fps, output):
@@ -185,13 +187,13 @@ def count_frames(ffmpeg, path):
 class LayerVideos:
     """The Multiply/Add pair for every requested video format."""
 
-    def __init__(self, ffmpeg, formats, width, height, fps, folder):
-        self.ffmpeg, self.formats, self.folder = Path(ffmpeg), list(formats), Path(folder)
+    def __init__(self, ffmpeg, formats, width, height, fps, folder, name=None):
+        self.ffmpeg, self.formats, self.folder, self.name = Path(ffmpeg), list(formats), Path(folder), name
         self.writers = {}
         self.clipped = {"multiplyAbove1": 0, "multiplyBelow0": 0, "addAbove1": 0, "addBelow0": 0}
         try:
             for fmt in self.formats:
-                for layer, rel in video_paths(fmt).items():
+                for layer, rel in video_paths(fmt, name).items():
                     self.writers[(fmt, layer)] = LayerVideo(self.ffmpeg, fmt, width, height, fps, self.folder / rel)
         except Exception:
             self.abort()
@@ -226,7 +228,7 @@ class LayerVideos:
             raise ValueError("；".join(errors))
         summary = {}
         for fmt in self.formats:
-            files = video_paths(fmt)
+            files = video_paths(fmt, self.name)
             for layer, rel in files.items():
                 frames = count_frames(self.ffmpeg, self.folder / rel)
                 if frames != expected_frames:
