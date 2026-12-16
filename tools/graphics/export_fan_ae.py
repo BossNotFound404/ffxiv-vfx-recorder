@@ -12,7 +12,7 @@ import time
 
 from fan_display_profile import InsufficientColorEvidence, resolve_profile
 from pack_fan_sequence import pack, read_index
-from pack_fan_operations import move_with_retry
+from pack_fan_operations import move_with_retry, write_manifest
 import export_integrity
 import raw_pack
 import recording_name
@@ -139,7 +139,7 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
         result = export_operations(index, staged, fps=60, whole_cycle=not capture.get("manualStopMode", False),
                                    first=first, last=last, precision=precision, crop=crop, coverage=coverage,
                                    progress=progress, formats=formats, ffmpeg=ffmpeg,
-                                   name=label["name"] if label else None, label=label)
+                                   name=label["name"] if label else None, label=label, find_brightest=generic and preview)
         if video_note:
             result["videoSkipped"] = video_note
         if result["nativeIndexSha256"] != hashlib.sha256(source).hexdigest():
@@ -166,12 +166,15 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
                 progress("preview", 0, 1)
             try:
                 if "brightestFrame" not in result:
-                    raise ValueError("录制里没有可见的特效。")
+                    raise ValueError(result.pop("brightestSkipped", "录制里没有可见的特效。"))
                 result["preview"] = still_export.write_preview(index, result["brightestFrame"], staged,
                                                                recording_name.media_name(result))
                 guide = preview_files(result, result["previewSourceTimes"], plugin_importer)["导入说明.txt"]
                 (staged / "导入说明.txt").write_bytes(guide)
             except (MemoryError, OSError, RuntimeError, ValueError) as error:
+                # Either a preview with its entry and guide, or none of them (S9b).
+                if entry := result.pop("preview", None):
+                    (staged / entry["file"]).unlink(missing_ok=True)
                 result["previewSkipped"] = f"未生成预览图。{error}"
         (staged / "sequence.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         move_with_retry(staged, output)
@@ -185,7 +188,7 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
                 result["rawArchive"] = {"deleted": True, **raw_pack.delete_raw(index)}
         except (OSError, ValueError) as error:
             result["rawArchive"] = {"error": str(error)}
-        (output / "sequence.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        write_manifest(output, result)
     return result
 
 
@@ -197,6 +200,38 @@ def format_paths(fmt, report):
 def present_formats(folder, report):
     """Formats whose files pass the light integrity check (0.7.1: names, headers, box structure, sizes)."""
     return [fmt for fmt, row in export_integrity.check_all(folder, report).items() if row["state"] in ("found", "verified")]
+
+
+def _expected(report, fmt):
+    return export_integrity.expected_files(fmt, len(report["sourceFrames"]), recording_name.media_name(report))
+
+
+def occupied_formats(folder, report, formats):
+    """Formats with at least one of their own files on disk, whole or not (S9b).
+
+    A damaged file may be one the user edited, so replacing it needs the same
+    confirmation as replacing a complete one.
+    """
+    return [fmt for fmt in formats if any(os.path.lexists(folder / rel) for rel in _expected(report, fmt))]
+
+
+def keep_other_files(folder, staged, report, formats):
+    """Copy whatever else lies in the layer folders into the staged ones, which replace them whole (S9b)."""
+    if "exr" not in formats:
+        return []   # videos are replaced file by file
+    own, kept = set(_expected(report, "exr")), []
+    for layer in format_paths("exr", report):
+        for path in sorted((folder / layer).rglob("*")) if (folder / layer).is_dir() else []:
+            rel = path.relative_to(folder).as_posix()
+            if path.is_dir():
+                (staged / rel).mkdir(parents=True, exist_ok=True)
+            elif rel not in own:
+                (staged / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, staged / rel)
+                if export_integrity.sha256_file(path) != export_integrity.sha256_file(staged / rel):
+                    raise OSError(f"无法完整保留目录里的其他文件：{rel}")
+                kept.append(rel)
+    return kept
 
 
 BACKUP_PREFIX = ".fan-reexport-backup-"
@@ -357,7 +392,7 @@ def raw_status(index):
 
 def read_generic_export(folder):
     report = json.loads((folder / "sequence.json").read_bytes())
-    if report.get("schema") != GENERIC_EXPORT_SCHEMA or report.get("importer") != GENERIC_IMPORTER:
+    if not isinstance(report, dict) or report.get("schema") != GENERIC_EXPORT_SCHEMA or report.get("importer") != GENERIC_IMPORTER:
         raise ValueError("这不是通用录制的导出目录。")
     return report
 
@@ -450,13 +485,19 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
     if status not in ("raw", "packed"):
         raise ValueError({"deleted": "这次录制的原始数据已删除，无法重新导出。",
                           "missing": "找不到这次录制的原始记录。"}.get(status, "这次录制的原始数据不完整，无法重新导出。"))
-    present = present_formats(folder, report)
-    wanted = video_layers.parse_formats(",".join(formats))
-    existing = [f for f in wanted if f in present]
-    if existing and not overwrite:
-        raise FileExistsError("已存在：" + "、".join(existing) + "。如需重新生成，请确认覆盖。")
-    wanted, ffmpeg, note = resolve_video(wanted, ffmpeg_path)
-    if note and not [f for f in wanted if f not in present or overwrite]:
+    asked = video_layers.parse_formats(",".join(formats))
+    wanted, ffmpeg, note = resolve_video(asked, ffmpeg_path)
+
+    def refuse_silent_overwrite(names):
+        if overwrite:
+            return
+        if existing := occupied_formats(folder, report, names):
+            whole = present_formats(folder, report)
+            raise FileExistsError("已有文件：" + "、".join(f if f in whole else f + "（不完整或改动过）" for f in existing) +
+                                  "。确认后会重新生成并替换它们，目录里的其他文件会保留。")
+
+    refuse_silent_overwrite(asked)
+    if note and not overwrite and occupied_formats(folder, report, wanted):
         raise ValueError(note)
     first, last = report["sourceRangeInclusive"]
     with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".fan-reexport-") as work:
@@ -468,6 +509,12 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
         if [f["sha256"] for f in result["sourceFrames"]] != [f["sha256"] for f in report["sourceFrames"]] or \
                 result["timelineSourceIndices"] != report["timelineSourceIndices"]:
             raise ValueError("重新读取的原始帧与原导出不一致，未做任何修改。")
+        # The export took a while: build on the manifest and the files as they are now (S9b).
+        before, report = report, read_generic_export(folder)
+        if any(report.get(key) != before.get(key) for key in ("nativeIndexSha256", "mediaName", "sourceFrames")):
+            raise ValueError("导出目录在补导出期间变成了另一条录制，未做任何修改。")
+        refuse_silent_overwrite(wanted)
+        present = present_formats(folder, report)
         merged = dict(report)
         formats_now = [f for f in video_layers.ALL_FORMATS if f in set(present) | set(wanted)]
         merged.update(formats=formats_now, previewSourceTimes=result["previewSourceTimes"])
@@ -493,6 +540,7 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
         for name, data in names:
             (staged / name).parent.mkdir(parents=True, exist_ok=True)
             (staged / name).write_bytes(data)
+        keep_other_files(folder, staged, report, wanted)
         layers = [rel for fmt in wanted for rel in format_paths(fmt, report)]
         items = layers + [name for name, _ in names if name not in layers]
         leftover = replace_items(folder, staged, items)

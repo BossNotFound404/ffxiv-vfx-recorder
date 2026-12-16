@@ -142,7 +142,9 @@ internal static class GenericSequenceChecks
         Directory.CreateDirectory(first.ExportFolder(root));
         Require(RecordingLabel.Create(root, preset, "", when).Name == first.Name + "-2", "同一分钟的重名应编号。");
         string index = Path.Combine(root, "draws-1-2.json");
-        first.Write(index, "token");
+        first.Write(index, "older");
+        first.Write(index, "token");   // replaces an orphan of the same request file
+        Require(!File.Exists(index + ".label.json.tmp"), "素材信息的临时文件没有清理。");
         using (var saved = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(index + ".label.json")))
         {
             var r = saved.RootElement;

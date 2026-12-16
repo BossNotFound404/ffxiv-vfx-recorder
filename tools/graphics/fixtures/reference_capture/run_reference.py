@@ -52,7 +52,8 @@ selected). Checks, against truth planes the fixture rendered itself:
             memory-spill  room for a third of the main frames: references are reclaimed
                       first, then the main take starts writing early and is complete
             write-fail  TestReferenceWriteFail on frame 5: its file, the rest of the pass,
-                      its index fields, or the stream stopping halfway through them (S8);
+                      its index fields, the stream stopping halfway through them (S8),
+                      or its fields and then the removal of its files (S9b);
                       every main frame stays in the index (S6f)
   budget    ReferenceQueueMiB=1, ":ref-burst": references are skipped with reason
             reference_queue_limit while every main frame is still written
@@ -550,7 +551,8 @@ def fault_checks(output, exe, args, sampled):
             rows = complete_take(session, index, 24)
             disk = lambda key, reason: sum(r.get(key) == reason for r in rows)
             kept = (sum("referenceFile" in r for r in rows), sum("stageFile" in r for r in rows))
-            out[name] = {"headroomMiB": headroom, "mainBytes": main, "intervalKept": kept[0], "stageKept": kept[1],
+            own = sum(cluster(r["bytes"]) for r in rows)   # this take's, not the size run's (S9b)
+            out[name] = {"headroomMiB": headroom, "mainBytes": own, "intervalKept": kept[0], "stageKept": kept[1],
                          "intervalDisk": disk("referenceReason", "reference_disk_reserve"),
                          "stageDisk": disk("stageReason", "stage_disk_reserve")}
             out[name]["expectedKept"] = expected_kept(headroom, rows)
@@ -621,7 +623,7 @@ def fault_checks(output, exe, args, sampled):
 
     # Publication failures (S6f): whatever breaks, the main frames keep their entries, in order.
     out["writeFail"] = {}
-    for kind, label in ((1, "file"), (2, "pass"), (3, "fields"), (4, "fieldsStream")):
+    for kind, label in ((1, "file"), (2, "pass"), (3, "fields"), (4, "fieldsStream"), (5, "fieldsCleanup")):
         with launch(output / f"faults-write-{label}", exe, args.reshade, args.addon,
                     f"TestReferenceWriteFail=5,{kind}\n", test_faults=True) as session:
             crack, smoke = identity_keys(session)
@@ -642,7 +644,8 @@ def fault_checks(output, exe, args, sampled):
                 counts = (index["referenceCounts"], index["stageCounts"])
                 check(all(c["captured"] == 23 and c["write_failed"] == 1 for c in counts), (label, counts))
                 orphans = [x for x in (".fanref", ".fanstage") if Path(f"{path}.frame-5{x}").exists()]
-                check(not orphans, (label, orphans))
+                # S9b: files that cannot be removed stay, and cost no main frame its entry.
+                check(orphans == ([".fanref", ".fanstage"] if label == "fieldsCleanup" else []), (label, orphans))
             summary, _ = cr.compare_sequence(cr.load_index(path))
             missing = [m["index"] for m in summary["referenceMissing"]]
             check(5 in missing or label == "file", (label, missing))   # "file" still has its stage window

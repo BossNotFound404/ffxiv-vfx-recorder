@@ -177,9 +177,12 @@ def render_still(index, frame_index, backing="dark", longest=0):
 
 
 def export_still(index, frame_index, folder, backing="dark", longest=0):
+    report = _report(folder)
+    if report.get("nativeIndexSha256") not in (None, _sha(index)):
+        raise ValueError("原始录制记录与导出目录不符。")
     image, info = render_still(index, frame_index, backing, longest)
     # S9: a named recording's stills carry its name.
-    name = _folder_name(folder)
+    name = recording_name.media_name(report)
     stem = (f"{name}_" if name else "still_") + f"{frame_index:04}_{backing}" + (f"_{longest}" if info["shrunk"] else "")
     target = publish(image, Path(folder) / FOLDER, stem)
     return {"file": str(target), **info, "bytes": target.stat().st_size}
@@ -193,8 +196,8 @@ def _report(folder):
     return report if isinstance(report, dict) else {}
 
 
-def _folder_name(folder):
-    return recording_name.media_name(_report(folder))
+def _sha(index):
+    return hashlib.sha256(Path(index).read_bytes()).hexdigest()
 
 
 def preview_name(name):
@@ -218,21 +221,29 @@ def write_preview(index, frame_index, folder, name, backing="dark"):
 
 def replace_preview(index, frame_index, folder, backing="dark"):
     """Another frame as the preview of an existing export."""
-    from pack_fan_operations import move_with_retry
+    from pack_fan_operations import write_manifest
     folder = Path(folder).resolve(strict=True)
     report = _report(folder)
-    if report.get("nativeIndexSha256") != hashlib.sha256(Path(index).read_bytes()).hexdigest():
+    if report.get("nativeIndexSha256") != _sha(index):
         raise ValueError("原始录制记录与导出目录不符。")
+    target = folder / preview_name(recording_name.media_name(report))
+    previous = target.read_bytes() if target.is_file() else None
     entry = write_preview(index, frame_index, folder, recording_name.media_name(report), backing)
-    report["preview"] = {**entry, "chosen": True}
-    report.pop("previewSkipped", None)
-    handle, temp = tempfile.mkstemp(prefix=".sequence.", suffix=".partial", dir=folder)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
-        move_with_retry(temp, folder / "sequence.json", replace=True)
-    finally:
-        Path(temp).unlink(missing_ok=True)
+        # Rendering took a moment: add the picture to the manifest as it is now (S9b).
+        report = _report(folder)
+        if report.get("nativeIndexSha256") != _sha(index):
+            raise ValueError("导出目录在更换预览图期间发生了变化。")
+        report["preview"] = {**entry, "chosen": True}
+        report.pop("previewSkipped", None)
+        write_manifest(folder, report)
+    except BaseException:
+        # The picture and its entry change together or not at all.
+        if previous is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.write_bytes(previous)
+        raise
     return {**entry, "file": str(folder / entry["file"])}
 
 

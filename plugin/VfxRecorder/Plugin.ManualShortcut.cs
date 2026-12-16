@@ -169,6 +169,12 @@ public sealed partial class Plugin
 
     private void RequestManualStop()
     {
+        if (Interlocked.Exchange(ref genericStart, 0) != 0)
+        {
+            // Asked for, but not carried out yet: nothing has been recorded (S9b).
+            SetShortcutNotice("已取消，还没有开始录制。");
+            return;
+        }
         if (genericTrial is { } trial)
         {
             // Also while the native recorder has not confirmed the start yet: it stops
@@ -187,7 +193,7 @@ public sealed partial class Plugin
 
     private void ToggleManual()
     {
-        if (job != null || genericTrial != null) RequestManualStop();
+        if (job != null || genericTrial != null || Volatile.Read(ref genericStart) != 0) RequestManualStop();
         else StartGeneric();
     }
 }

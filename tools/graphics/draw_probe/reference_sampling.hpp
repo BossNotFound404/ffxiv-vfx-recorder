@@ -65,8 +65,10 @@ reference_decision decide_reference(const reference_grid &grid, const reference_
     if (stage) {
         const bool own_cap = kept(true, grid.stage_stride) + stage > budget.stage_limit;
         // Over its own cap a coarser stage grid may help. Over the total only,
-        // the stage window yields before the interval grid is touched (S6c).
-        if (own_cap)
+        // the stage window yields before the interval grid is touched (S6c). A frame
+        // without an interval has nothing to yield to: waiting would leave the rest of
+        // such a stretch without any stage window (S9b).
+        if (own_cap || !interval)
             for (unsigned s = grid.stage_stride * 2; s <= last && grid.on(index, true, s); s *= 2)
                 if (fits(grid.stride, s, interval, stage)) {
                     out.stage_stride = s;

@@ -82,7 +82,8 @@ public sealed partial class Plugin
                 stillNotice = still.Summary;
                 // The panel's thumbnail is cached by file name: do not go on showing the old picture.
                 if (still.Preview && genericOutput is { } shown && shown.Folder == folder)
-                    genericOutput = shown with { Preview = null, PreviewNote = $"预览图已换成第 {still.Frame} 帧。" };
+                    Interlocked.CompareExchange(ref genericOutput,   // unless a newer recording took its place
+                        shown with { Preview = null, PreviewNote = $"预览图已换成第 {still.Frame} 帧。" }, shown);
             }
             catch (Exception e) { stillNotice = lifetime.IsCancellationRequested ? "" : ShortBurstFailure(e); }
         }

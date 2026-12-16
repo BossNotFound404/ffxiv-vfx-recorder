@@ -31,11 +31,13 @@ internal sealed record RecordingLabel(string Name, string Group, EffectPreset Pr
     internal void Write(string index, string requestToken)
     {
         var options = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, WriteIndented = true };
-        File.WriteAllText(index + Suffix, JsonSerializer.Serialize(new
+        string target = index + Suffix, temp = target + ".tmp";   // never half a label under the real name
+        File.WriteAllText(temp, JsonSerializer.Serialize(new
         {
             schema = Schema, name = Name, requestToken, recordedAt = RecordedAt.ToString("O", CultureInfo.InvariantCulture),
             gameBuild = GameBuild, preset = new { path = Preset.Path, name = Preset.Name, group = Preset.Group },
         }, options), new UTF8Encoding(false));
+        File.Move(temp, target, true);
     }
 
     // One readable file name part: reserved characters become their full-width forms, anything

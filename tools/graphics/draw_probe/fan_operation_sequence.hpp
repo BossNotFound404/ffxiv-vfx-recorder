@@ -313,16 +313,33 @@ struct fan_operation_writer {
         }
         if (self.sealed) {
             lock.unlock();
-            if (self.reference) self.publish_deferred();
+            // Nothing may leave this callback: the take has to finish whatever fails (S9b, astra B01).
             try {
-                if (!self.publish_index()) log::message(log::level::error, "Draw probe could not publish the operation sequence index.");
-            } catch (const std::exception &) {
-                log::message(log::level::error, "Draw probe could not serialize the operation sequence index.");
+                if (self.reference) self.publish_deferred();
+            } catch (...) {
+                quiet_error("Draw probe could not finish the reference entries.");
+            }
+            try {
+                if (!self.publish_index()) quiet_error("Draw probe could not publish the operation sequence index.");
+            } catch (...) {
+                quiet_error("Draw probe could not serialize the operation sequence index.");
             }
             lock.lock();
             self.finished = true;
         }
         self.running = false;
+    }
+
+    static void quiet_error(const char *text) noexcept {
+        try { log::message(log::level::error, text); } catch (...) {}
+    }
+
+    // Removes one published window file. No heap: this runs when memory may just have run out (S9b).
+    bool remove_window_file(unsigned index, bool stage_window) const noexcept {
+        wchar_t file[2048];
+        const int length = _snwprintf_s(file, _TRUNCATE, L"%s.frame-%u%s", path.c_str(), index,
+                                        stage_window ? L".fanstage" : L".fanref");
+        return length > 0 && DeleteFileW(file);
     }
 
     // Free bytes on the take's disk; the fixture's simulated headroom can only
@@ -355,7 +372,7 @@ struct fan_operation_writer {
         try {
             write_references(work, injected);
         } catch (...) {
-            log::message(log::level::error, "Draw probe stopped publishing the reference files.");
+            quiet_error("Draw probe stopped publishing the reference files.");
         }
         for (auto &d : work)
             for (auto *p : {&d.ref, &d.stage})
@@ -367,21 +384,20 @@ struct fan_operation_writer {
         for (auto &d : work) {
             std::string entry;
             try {
-                if (injected(d, 3)) throw std::bad_alloc();
+                if (injected(d, 3) || injected(d, 5)) throw std::bad_alloc();
                 entry = entry_with_references(d, injected(d, 4));
             } catch (...) {
                 entry.clear();
             }
             if (entry.empty()) {
-                // The entry keeps no reference fields: its windows count as failed and
-                // their files, which nothing in the index names, are removed (S8).
+                // The entry keeps no reference fields: both windows count as failed, whatever
+                // they were (the comparer sees the same), and their files, which nothing in the
+                // index names, are removed (S8). A file that stays is only reported.
                 for (auto *p : {&d.ref, &d.stage}) {
-                    if (p->published)
-                        DeleteFileW((path + L".frame-" + std::to_wstring(d.index) + (p == &d.stage ? L".fanstage" : L".fanref")).c_str());
-                    if (p->state == fan_reference_state::captured || p->published) {
-                        p->state = fan_reference_state::write_failed;
-                        p->reason = p == &d.stage ? "stage_fields_failed" : "reference_fields_failed";
-                    }
+                    if (p->published && (injected(d, 5) || !remove_window_file(d.index, p == &d.stage)))
+                        quiet_error("Draw probe left a reference file that the index does not name.");
+                    p->state = fan_reference_state::write_failed;
+                    p->reason = p == &d.stage ? "stage_fields_failed" : "reference_fields_failed";
                     p->published = false;
                 }
             }
@@ -1605,7 +1621,12 @@ void operation_present(std::unique_lock<std::mutex> &lock, api::command_queue *q
                         else if (!fits_memory(frame_need + own + other + margin))
                             drop_reference(*window, gpu, gpu.why("reference_memory_reserve", "stage_memory_reserve"));
                     }
-                    decide_head(need, false);
+                    // Both windows count here, also one that an earlier pass already read back:
+                    // judged alone, the other one could be dropped although a grid holds both (S9b).
+                    decide_head([](const fan_reference_payload &p) {
+                        return p.state != fan_reference_state::captured ? uint64_t(0) :
+                            p.bytes ? uint64_t(p.byte_count) : 32 + uint64_t(p.tiles) * fan_reference_tile_bytes;
+                    }, false);
                 }
                 if (bytes > free_spool || !fits_memory(frame_need)) {
                     writer_full = true;

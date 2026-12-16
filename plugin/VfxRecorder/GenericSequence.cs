@@ -129,16 +129,19 @@ internal static class GenericSequence
             Continuous = WantsContinuous(ready.Value.Notice, true) };
         string command = request.Token + FormattableString.Invariant($":generic-manual60:{frames}:") + string.Join(',', keys) +
             request.ReferenceSuffix;
-        label?.Write(request.Report, request.Token);
+        bool requested = false;
         try
         {
+            label?.Write(request.Report, request.Token);
             WriteArmFile(request, command, false);
+            requested = true;
             started();
             await AwaitReportFileAsync(request, CaptureTimeout, cancellation, null, null, stopRequested).ConfigureAwait(false);
         }
         catch
         {
-            if (label != null && !File.Exists(request.Report)) TryDelete(request.Report + RecordingLabel.Suffix);
+            // Once requested, the index may still arrive after this plugin stopped waiting: its label stays (S9b).
+            if (label != null && !requested && !File.Exists(request.Report)) TryDelete(request.Report + RecordingLabel.Suffix);
             throw;
         }
         return ReadCompleted(request, keys, frames) with { Label = label };

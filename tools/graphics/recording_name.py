@@ -13,6 +13,7 @@ An export finds its raw data by file name in the folders above it, so a group or
 an export folder can be renamed by hand. Exports made before S9 lie next to the
 index and keep their fixed file names.
 """
+import hashlib
 import json
 from pathlib import Path
 
@@ -54,14 +55,28 @@ def media_name(report):
 
 
 def find_index(folder, report):
-    """The raw index of an export: in the nearest folder above it that has the file or its leftovers."""
+    """The raw index of an export: in the nearest folder above it that has the file or its leftovers.
+
+    When several folders have one of that name, the one this export was made from (S9b).
+    """
     name = report.get("nativeIndexFile", report.get("nativeIndex", ""))
     if not isinstance(name, str) or not name or Path(name).name != name:
         return folder.parent / "missing-index"
-    for parent in list(folder.parents)[:DEPTH]:
-        if (parent / name).is_file() or (parent / (name + ".raw-deleted.json")).is_file():
-            return parent / name
-    return folder.parent / name
+    found = [parent / name for parent in list(folder.parents)[:DEPTH]
+             if (parent / name).is_file() or (parent / (name + ".raw-deleted.json")).is_file()]
+    if len(found) > 1:
+        wanted = report.get("nativeIndexSha256")
+        found = [path for path in found if wanted and _index_hash(path) == wanted] or found
+    return found[0] if found else folder.parent / name
+
+
+def _index_hash(index):
+    try:
+        if index.is_file():
+            return hashlib.sha256(index.read_bytes()).hexdigest()
+        return json.loads(index.with_name(index.name + ".raw-deleted.json").read_bytes()).get("indexSha256")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def export_containers(capture_folder):

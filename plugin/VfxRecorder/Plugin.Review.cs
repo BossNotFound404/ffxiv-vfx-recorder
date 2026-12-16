@@ -93,7 +93,10 @@ public sealed partial class Plugin
         ImGui.SameLine();
         if (ImGui.Button("恢复建议区间")) { reviewFirst = clip.SuggestedFirst; reviewLast = clip.SuggestedLast; }
         ImGui.TextUnformatted($"所选区间 {reviewFirst}–{reviewLast}（含首尾，共 {reviewLast - reviewFirst + 1} 个原始帧）");
-        if (ImGui.Button("导出所选片段到 AE"))
+        ImGui.BeginDisabled(IsBusy());   // also while another export or check is running (S9b)
+        bool export = ImGui.Button("导出所选片段到 AE");
+        ImGui.EndDisabled();
+        if (export)
         {
             var assembly = pi.AssemblyLocation;
             var cancel = lifetime.Token;

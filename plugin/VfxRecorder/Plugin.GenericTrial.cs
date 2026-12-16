@@ -379,8 +379,7 @@ public sealed partial class Plugin
             try
             {
                 reexportNotice = task.GetAwaiter().GetResult();
-                reexportScan = null; // rescan to show the new formats
-                reexportEntries = [];
+                ScanExports(); // shows the new formats
             }
             catch (GenericSequence.FormatsExistException e) { reexportNotice = e.Message; reexportConfirm = reexportRunning?.Folder; }
             catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : "重新导出未完成。" + ShortBurstFailure(e); }
@@ -395,21 +394,17 @@ public sealed partial class Plugin
         ImGui.BeginDisabled(busy || reexportScan is { IsCompleted: false });
         if (ImGui.SmallButton(reexportEntries.Length == 0 ? "列出以前的录制" : "刷新列表"))
         {
-            // Without the capture add-on there is no capture folder. An exception here would
-            // end this plugin's drawing until it is reloaded (S9).
             reexportNotice = "";
-            if (CaptureFolder(out string folder, out string problem))
-            {
-                var assembly = pi.AssemblyLocation;
-                reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token));
-            }
-            else reexportNotice = problem;
+            reexportConfirm = null;
+            ScanExports();
         }
         ImGui.EndDisabled();
-        if (reexportScan is { IsCompleted: true } scan && reexportEntries.Length == 0)
+        if (reexportScan is { IsCompleted: true } scan)
         {
+            // Every finished scan replaces the list, also one that already has entries (S9b).
+            reexportScan = null;
             try { reexportEntries = scan.GetAwaiter().GetResult(); if (reexportEntries.Length == 0) reexportNotice = "采集目录里没有通用录制的导出。"; }
-            catch (Exception e) { reexportNotice = ShortBurstFailure(e); reexportScan = null; }
+            catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : ShortBurstFailure(e); }
         }
         if (verifyTask is { IsCompleted: true } verified)
         {
@@ -464,6 +459,18 @@ public sealed partial class Plugin
             if (!latest) DrawStill(entry.Folder);
         }
         ImGui.EndDisabled();
+    }
+
+    private void ScanExports()
+    {
+        // Without the capture add-on there is no capture folder. An exception here would
+        // end this plugin's drawing until it is reloaded (S9).
+        if (CaptureFolder(out string folder, out string problem))
+        {
+            var assembly = pi.AssemblyLocation;
+            reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token));
+        }
+        else reexportNotice = problem;
     }
 
     private bool LatestOutputShown => genericOutput is { } output && pickedPreset?.Path is { } path && verificationTarget is { Last: { } last } target &&

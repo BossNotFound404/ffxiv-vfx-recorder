@@ -116,6 +116,16 @@ int main() {
     REQUIRE(g.interval && g.stage && t.grid.stride == 1 && t.grid.stage_stride == 2);
     REQUIRE(t.has(0) && t.has(1) && t.has(2) && !t.has_stage(1) && t.has_stage(2));
 
+    // Full, then only stage windows (S8-S9 review): the stage grid grows and they go on to
+    // the end; the interval references stay. It used to refuse every one of them.
+    t = make(1 << 20, 1 << 18);
+    t.add(0, tiles(250));
+    t.add(1, tiles(30), tiles(50));
+    for (unsigned i = 2; i < 302; ++i) t.add(i, 0, tiles(20));
+    unsigned stages = 0, stages_late = 0;
+    for (unsigned i = 2; i < 302; ++i) { stages += t.has_stage(i); stages_late += i >= 200 && t.has_stage(i); }
+    REQUIRE(t.has(0) && t.has(1) && t.grid.stride == 1 && stages >= 2 && stages_late >= 1);
+
     // Bytes in the writer's hands are no room.
     t = make(4 * tiles(100), tiles(100));
     t.flying = 3 * tiles(100);

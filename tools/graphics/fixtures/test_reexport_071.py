@@ -411,10 +411,14 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(full["state"], "damaged")
         self.assertIn("SHA-256", full["detail"])
 
-    def test_damaged_format_can_be_exported_again_without_overwrite(self):
+    def test_damaged_format_can_be_exported_again_once_confirmed(self):
         self.export()
-        (self.out / video_layers.video_paths("h264")["add"]).write_bytes(b"x")
-        add_formats(self.index, self.out, ["h264"])
+        path = self.out / video_layers.video_paths("h264")["add"]
+        path.write_bytes(b"x")
+        with self.assertRaisesRegex(FileExistsError, "不完整"):   # S9b: it may be the user's own edit
+            add_formats(self.index, self.out, ["h264"])
+        self.assertEqual(path.read_bytes(), b"x")
+        add_formats(self.index, self.out, ["h264"], overwrite=True)
         self.assertEqual(verify_export(self.out)["formatStates"]["h264"]["state"], "verified")
 
 

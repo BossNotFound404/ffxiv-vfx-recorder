@@ -10,7 +10,7 @@ import os
 import re
 import struct
 import time
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 
 import numpy as np
 import OpenEXR
@@ -140,7 +140,7 @@ def generic_preview_files(report, times, importer):
              "prores": "ProRes 4444 双视频（03-video 中的 .mov）"}
     guide = ((f"素材：{name}\n\n" if name else "") +
              f"本目录包含：{'、'.join(names[f] for f in formats)}。画面 {w}×{h}，{fps} fps。"
-             + ("「…_预览.png」是最亮一帧的透明底预览图。" if report.get("preview") else "") + "\n\n"
+             + ("「…_预览.png」是这条素材的透明底预览图。" if report.get("preview") else "") + "\n\n"
              f"After Effects：选「文件 › 脚本 › 运行脚本文件」，运行「{importer}」。脚本会建立合成，"
              "并把工程设为「工作色彩空间：无、不线性化、不用 1.0 灰度系数混合」（已有工程会先询问）。"
              "EXR 会自动设为「线性光：关」；若自动设置失败，脚本会提示手动修改。\n\n"
@@ -337,6 +337,17 @@ def move_with_retry(source, target, attempts=40, delay=0.25, replace=False):
             time.sleep(delay)
 
 
+def write_manifest(folder, report):
+    """Replace sequence.json in one step: a reader sees the old or the new one, never half of it (S9b)."""
+    handle, temp = mkstemp(prefix=".sequence.", suffix=".partial", dir=folder)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        move_with_retry(temp, Path(folder) / "sequence.json", replace=True)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
 def verify_frame_size(path, frame):
     # 0.6: a frame may live in the recording's lossless .fanpack archive.
     escaped = path.exists() and path.resolve(strict=True).parent != path.parent.resolve()
@@ -477,10 +488,52 @@ def cycle_bounds(frames, *, first_only=False):
     return first, last
 
 
+class BrightestFrame:
+    """The frame operation_review would pick: most emitted light, then the larger visible area.
+
+    It only serves the preview picture, so a failure here (S9b) ends the search and not the export.
+    """
+
+    def __init__(self, folder, width, height):
+        self.folder, self.size = folder, (width, height)
+        self.index = self.problem = self.frame = self.area = None
+        self.light = -1.0
+
+    @staticmethod
+    def _area(emission, gain, trans):
+        return int(np.count_nonzero(np.any(emission != 0, axis=-1) | np.any(gain != 1, axis=-1) | (trans != 1)))
+
+    def add(self, frame, emission, gain, trans):
+        """Returns the single-precision emission when it got that far, for the caller to reuse."""
+        if self.problem:
+            return None
+        shown = None
+        try:
+            shown = np.asarray(emission, np.float32)
+            light = float(np.einsum("ij->j", np.maximum(shown, 0).reshape(-1, 3), dtype=np.float64) @ [0.2126, 0.7152, 0.0722])
+            if light < self.light:
+                return shown
+            area = None
+            if light == self.light or not light:   # the area only decides between equally bright frames
+                area = self._area(emission, gain, trans)
+                if not area:
+                    return shown
+                if light == self.light:
+                    if self.area is None:
+                        self.area = self._area(*decode_frame(self.folder / self.frame["file"], self.frame, *self.size)[:3])
+                    if area <= self.area:
+                        return shown
+            self.light, self.area, self.frame, self.index = light, area, frame, frame["index"]
+        except (MemoryError, OSError, ValueError) as error:
+            self.index, self.problem = None, f"无法比较各帧的亮度：{type(error).__name__} {error}"
+        return shown
+
+
 def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
            precision="half", crop=False, coverage=False, progress=None, formats=("exr",), ffmpeg=None,
-           name=None, label=None):
-    """name: prefix of the video files (S9); label: what was recorded, kept in sequence.json."""
+           name=None, label=None, find_brightest=False):
+    """name: prefix of the video files (S9); label: what was recorded, kept in sequence.json;
+    find_brightest: also report the frame the review would show first, for the preview picture."""
     if precision not in ("half", "full"):
         raise ValueError("EXR precision must be half or full.")
     formats = video_layers.parse_formats(",".join(formats))
@@ -527,7 +580,7 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
         windows = {"multiply": [], "add": []}
         stored = 0
         writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage, name) if videos else None
-        brightest = None   # ((light, area), raw frame index): the review's choice, without decoding again
+        brightest = BrightestFrame(index.parent, w, h) if find_brightest and record["schema"] == GENERIC_SCHEMA else None
         try:
             for i, frame in enumerate(frames):
                 emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
@@ -536,15 +589,9 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
                     sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
                 source_evidence.append(sample)
                 shown = None
-                if frame["tileCount"] and record["schema"] == GENERIC_SCHEMA:
-                    # Same measure as operation_review.frame_stats.
+                if brightest and frame["tileCount"]:
                     # Single precision once: the video writers below need the same conversion.
-                    shown = np.asarray(emission, np.float32)
-                    light = float(np.einsum("ij->j", np.maximum(shown, 0).reshape(-1, 3), dtype=np.float64)
-                                  @ [0.2126, 0.7152, 0.0722])
-                    area = 0 if light else int(np.count_nonzero(np.any(gain != 1, axis=-1)))
-                    if (light or area) and (brightest is None or (light, area) > brightest[0]):
-                        brightest = (light, area), frame["index"]
+                    shown = brightest.add(frame, emission, gain, trans)
                 tag = f"{i+1:06}"
                 if exr:
                     n, window = write_layer(stage / "01-multiply" / f"multiply_{tag}.exr", gain, 1.0, precision, crop)
@@ -617,8 +664,10 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
             # 0.7.1: name, size and SHA-256 of every layer file, so a later scan
             # can tell a complete export from a damaged one.
             report["integrity"] = export_integrity.record(stage, formats, len(frames), name)
-            if brightest:
-                report["brightestFrame"] = brightest[1]
+            if brightest and brightest.index is not None:
+                report["brightestFrame"] = brightest.index
+            elif brightest and brightest.problem:
+                report["brightestSkipped"] = brightest.problem
             if name:
                 report["mediaName"] = name
             if label:
