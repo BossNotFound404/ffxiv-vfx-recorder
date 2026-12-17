@@ -130,7 +130,9 @@ public sealed partial class Plugin : IDalamudPlugin
         if (!open) return;
         ImGui.SetNextWindowSize(new System.Numerics.Vector2(560, 520), ImGuiCond.FirstUseEver);
         bool visible = ImGui.Begin($"VFX Recorder {DisplayVersion} / 特效录制###VfxRecorderMain", ref open);
-        if (visible)
+        // S10: recording, and the library of what was recorded.
+        bool tabs = visible && ImGui.BeginTabBar("###vfxRecorderTabs");
+        if (tabs && ImGui.BeginTabItem("录制###recordTab"))
         {
             ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.8f, 1f, 1f), "步骤 1 · 选择特效");
             ImGui.BeginDisabled(IsBusy());
@@ -163,8 +165,7 @@ public sealed partial class Plugin : IDalamudPlugin
             ImGui.Separator();
             if (ImGui.TreeNode("更多操作"))
             {
-                DrawCompactRecordings();
-                DrawReexport();
+                WrappedPresetText("以前的录制、补导出和压缩原始数据都在「素材库」标签页。");
                 ImGui.Separator();
                 if (!IsBusy()) DrawSavedRecording();
                 DrawSavedDrawReview();
@@ -201,6 +202,17 @@ public sealed partial class Plugin : IDalamudPlugin
                     WrappedPresetText("旧流程不用验证，分摊塔最长可录 15 秒，但只录预先登记的绘制，蓝扇会缺扇尖的光晕。");
                 ImGui.TreePop();
             }
+            ImGui.EndTabItem();
+        }
+        if (tabs)
+        {
+            if (ImGui.BeginTabItem("素材库###libraryTab", selectLibraryTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+            {
+                DrawLibrary();
+                ImGui.EndTabItem();
+            }
+            selectLibraryTab = false;
+            ImGui.EndTabBar();
         }
         ImGui.End();
     }
@@ -401,6 +413,7 @@ public sealed partial class Plugin : IDalamudPlugin
         UpdateReview();
         UpdateSavedDrawReview();
         UpdateEditorGround();
+        UpdatePlayback();
         if (job is not { Work.IsCompleted: true } done) return;
         job = null;
         result = done;

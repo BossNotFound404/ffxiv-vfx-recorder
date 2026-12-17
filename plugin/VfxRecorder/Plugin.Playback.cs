@@ -1,0 +1,197 @@
+using Dalamud.Bindings.ImGui;
+
+namespace VfxRecorder;
+
+// S10: play the selected preset from the panel through VFXEditor, once or repeated, and learn
+// from VFXEditor how an effect is played when the user plays it there.
+public sealed partial class Plugin
+{
+    private enum PlayAction { None, Once, Loop, Stop }
+
+    private sealed record PlayRequest(PlayAction Action, string Path, PresetSpawn Spawn);
+
+    private volatile PlayRequest? playRequest;
+    private string? loopPath;
+    private PresetSpawn loopSpawn;
+    private long loopRespawnAt;
+    private readonly HashSet<object> ownSpawns = [];
+    private string playNotice = "";
+    private string? playError;
+    private long playCheckedTicks;
+    private bool editorSeen;
+    // Verification waits for the effect to be on screen before it samples.
+    private long verifyPlaybackAt;
+    private const long LoopDelayMs = 300, VerifySettleMs = 1000;
+
+    private bool Looping => loopPath != null;
+
+    private void DrawPlayback(EffectPreset preset)
+    {
+        if (ImGui.SmallButton("复制路径")) ImGui.SetClipboardText(preset.Path);
+        ImGui.SameLine();
+        if (ImGui.SmallButton("打开 VFXEditor"))
+            playNotice = commands.ProcessCommand("/vfxedit") ? "" : "未找到 /vfxedit。请用 /xlplugins 安装或启用 VFXEditor。";
+        ImGui.TextUnformatted("播放位置");
+        var spawn = preset.PlaySpawn;
+        foreach (var option in new[] { PresetSpawn.Ground, PresetSpawn.Self, PresetSpawn.Target })
+        {
+            ImGui.SameLine();
+            if (ImGui.RadioButton(EffectPreset.SpawnLabel(option) + "###spawn" + option, spawn == option) && option != spawn)
+                SetPresetSpawn(preset, option, $"已记为「{EffectPreset.SpawnLabel(option)}」。");
+        }
+        if (preset.KnownSpawn == null)
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled("（按路径推测）");
+        }
+        if (ImGui.IsItemHovered() || ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("脚下：放在角色站的位置，地面范围提示多用这种。\n自身：挂在自己角色身上。\n目标：挂在当前选中的目标身上，需要先选中目标。\n在 VFXEditor 里播放过这个特效时，录制器会照它用的方式自动记下。");
+        bool usable = playError == null && editorSeen;
+        ImGui.BeginDisabled(!usable || IsBusy());
+        if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn);
+        ImGui.SameLine();
+        if (ImGui.Button("循环播放")) playRequest = new(PlayAction.Loop, preset.Path, spawn);
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        ImGui.BeginDisabled(!usable);
+        if (ImGui.Button("停止")) playRequest = new(PlayAction.Stop, preset.Path, spawn);
+        ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("停止循环，并清掉 VFXEditor 里所有正在显示的预览，包括在编辑器里自己放的。");
+        if (playError != null) WrappedPresetText(playError);
+        else if (Looping) ImGui.TextDisabled($"正在循环播放 · 由 VFXEditor {editorVersion} 播放，它的窗口不用打开");
+        if (playNotice.Length > 0) WrappedPresetText(playNotice);
+    }
+
+    private string editorVersion = "";
+
+    private void SetPresetSpawn(EffectPreset preset, PresetSpawn spawn, string notice)
+    {
+        if (presetLibrary is not { } library) return;
+        try
+        {
+            library.SetSpawn(preset.Path, spawn);
+            SyncPresetSelection(library, presetGroup);
+            playNotice = notice;
+        }
+        catch (Exception error) { playNotice = "无法保存播放位置。" + error.Message; }
+    }
+
+    private VfxEditorPlayback? Editor()
+    {
+        try
+        {
+            var editor = VfxEditorPlayback.Find(a => pi.GetPlugin(a) is { InternalName: "VFXEditor", IsLoaded: true });
+            (playError, editorSeen, editorVersion) = (null, true, editor.Version);
+            return editor;
+        }
+        catch (InvalidOperationException error)
+        {
+            (playError, editorSeen) = (error.Message, true);
+            loopPath = null;
+            return null;
+        }
+    }
+
+    // Framework thread.
+    private void UpdatePlayback()
+    {
+        var request = Interlocked.Exchange(ref playRequest, null);
+        bool due = request != null || Looping || verifyPlaybackAt != 0 || autoPlay != null ||
+            Environment.TickCount64 - playCheckedTicks > 500;
+        if (!due) return;
+        playCheckedTicks = Environment.TickCount64;
+        var editor = Editor();
+        if (editor == null) return;
+        try
+        {
+            if (request is { Action: PlayAction.Stop })
+            {
+                loopPath = null;
+                verifyPlaybackAt = 0;
+                editor.Clear();
+                ownSpawns.Clear();
+                playNotice = "";
+            }
+            else if (request != null)
+            {
+                loopPath = request.Action == PlayAction.Loop ? request.Path : null;
+                loopSpawn = request.Spawn;
+                PlayOnce(editor, request.Path, request.Spawn);
+            }
+            if (autoPlay is { } automatic)
+            {
+                autoPlay = null;
+                if (!Looping) PlayOnce(editor, automatic.Path, automatic.Spawn);
+            }
+            var shown = editor.Spawned();
+            ownSpawns.RemoveWhere(key => !shown.Any(s => Equals(s.Key, key)));
+            if (loopPath is { } path && !shown.Any(s => s.Path == path))
+            {
+                // Played to its end: repeat after a short pause, as VFXEditor's own loop does.
+                if (loopRespawnAt == 0) loopRespawnAt = Environment.TickCount64 + LoopDelayMs;
+                else if (Environment.TickCount64 >= loopRespawnAt) PlayOnce(editor, path, loopSpawn);
+            }
+            if (verifyPlaybackAt != 0 && Environment.TickCount64 >= verifyPlaybackAt && verificationRun is { Phase: VerifyPhase.AwaitPlayback } run)
+            {
+                verifyPlaybackAt = 0;
+                if (shown.Any(s => s.Path == loopPath)) run.StartPlaying.TrySetResult();
+                else playNotice = "特效没有出现在 VFXEditor 的预览里，没有开始采样。请检查播放位置，或自己播放后点「已在播放，采样」。";
+            }
+            LearnSpawn(shown);
+        }
+        catch (Exception error)
+        {
+            loopPath = null;
+            verifyPlaybackAt = 0;
+            playNotice = "播放没有完成：" + error.GetBaseException().Message;
+            log.Warning(error, "VFXEditor playback failed");
+        }
+    }
+
+    private void PlayOnce(VfxEditorPlayback editor, string path, PresetSpawn spawn)
+    {
+        loopRespawnAt = 0;
+        var before = editor.Spawned().Select(s => s.Key).ToHashSet();
+        editor.Play(path, spawn);
+        var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
+        if (added.Count == 0)
+            throw new InvalidOperationException(spawn == PresetSpawn.Target
+                ? "VFXEditor 没有播放出来。「目标」需要先选中一个目标。"
+                : "VFXEditor 没有播放出来。请确认角色已经载入，路径在游戏里存在（VFXEditor 会弹出提示）。");
+        foreach (var s in added) ownSpawns.Add(s.Key);
+        playNotice = "";
+    }
+
+    // A preview the user started in VFXEditor tells how this effect is played.
+    private void LearnSpawn(List<(object Key, string Path, PresetSpawn? Spawn)> shown)
+    {
+        if (pickedPreset is not { } preset) return;
+        var theirs = shown.FirstOrDefault(s => s.Path == preset.Path && s.Spawn != null && !ownSpawns.Contains(s.Key));
+        if (theirs.Spawn is { } spawn && spawn != preset.KnownSpawn)
+            SetPresetSpawn(preset, spawn, $"已按 VFXEditor 里的播放方式，把这个预设记为「{EffectPreset.SpawnLabel(spawn)}」。");
+    }
+
+    // S10: starting a take plays the effect once, when recording has started.
+    private volatile PlayRequest? autoPlay;
+
+    // The loop a verification started ends with it.
+    private void StopVerificationPlayback()
+    {
+        verifyPlaybackAt = 0;
+        if (!verificationLooping) return;
+        verificationLooping = false;
+        playRequest = new(PlayAction.Stop, "", PresetSpawn.Ground);
+    }
+
+    private void StartVerificationPlayback(EffectPreset preset)
+    {
+        verificationLooping = true;
+        verifyPlaybackAt = Environment.TickCount64 + VerifySettleMs;
+        playRequest = new(PlayAction.Loop, preset.Path, preset.PlaySpawn);
+    }
+
+    private bool CanPlay => editorSeen && playError == null;
+
+    private bool verificationLooping;
+}

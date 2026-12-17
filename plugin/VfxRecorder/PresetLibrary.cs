@@ -7,6 +7,9 @@ namespace VfxRecorder;
 
 internal enum PresetCaptureKind { Unverified, Fan, Tower }
 
+// S10: where VFXEditor plays a preset: at the player's feet, on the player, or on the target.
+internal enum PresetSpawn { Ground, Self, Target }
+
 internal sealed record EffectPreset(string Path, string Name, string Note, string Group)
 {
     [JsonIgnore]
@@ -15,6 +18,36 @@ internal sealed record EffectPreset(string Path, string Name, string Note, strin
         PresetLibrary.FanPath => PresetCaptureKind.Fan,
         PresetLibrary.TowerPath => PresetCaptureKind.Tower,
         _ => PresetCaptureKind.Unverified,
+    };
+
+    // S10: "ground", "self" or "target"; absent in presets from before S10 and when not yet known.
+    public string? Spawn { get; init; }
+
+    [JsonIgnore]
+    internal PresetSpawn? KnownSpawn => ParseSpawn(Spawn);
+
+    // Known, else guessed from where the game keeps the effect.
+    [JsonIgnore]
+    internal PresetSpawn PlaySpawn => KnownSpawn ?? GuessSpawn(Path);
+
+    internal static PresetSpawn GuessSpawn(string path) =>
+        path.StartsWith("vfx/lockon/", StringComparison.Ordinal) ? PresetSpawn.Self :      // markers above a character
+        path.StartsWith("vfx/channeling/", StringComparison.Ordinal) ? PresetSpawn.Target : // tethers
+        PresetSpawn.Ground;                                                                // area markers and the rest
+
+    internal static PresetSpawn? ParseSpawn(string? value) => value switch
+    {
+        "ground" => PresetSpawn.Ground, "self" => PresetSpawn.Self, "target" => PresetSpawn.Target, _ => null,
+    };
+
+    internal static string SpawnName(PresetSpawn spawn) => spawn switch
+    {
+        PresetSpawn.Self => "self", PresetSpawn.Target => "target", _ => "ground",
+    };
+
+    internal static string SpawnLabel(PresetSpawn spawn) => spawn switch
+    {
+        PresetSpawn.Self => "自身", PresetSpawn.Target => "目标", _ => "脚下",
     };
 }
 
@@ -102,7 +135,7 @@ internal sealed class PresetLibrary
         if (note.Length > MaxNoteLength || note.Any(c => char.IsControl(c) && c is not ('\n' or '\t')))
             throw new InvalidDataException($"备注最多 {MaxNoteLength} 个字符，可换行。");
         return new(NormalizePath(p.Path), Label(p.Name, MaxNameLength, "预设名称"), note,
-            Label(p.Group, MaxGroupLength, "分组名称"));
+            Label(p.Group, MaxGroupLength, "分组名称")) { Spawn = EffectPreset.ParseSpawn(p.Spawn) is { } s ? EffectPreset.SpawnName(s) : null };
     }
 
     private static string? FindGroup(Document doc, string name) => doc.Groups.Find(g => GroupComparer.Equals(g, name));
@@ -130,8 +163,23 @@ internal sealed class PresetLibrary
             var items = new List<EffectPreset>(state.Presets);
             int index = items.FindIndex(p => p.Path == item.Path);
             if (index < 0) items.Add(item);
-            else items[index] = item;
+            else items[index] = item with { Spawn = items[index].Spawn };   // the form does not show it (S10)
             Commit(state with { Presets = items, SelectedPath = select || state.SelectedPath == "" ? item.Path : state.SelectedPath });
+        }
+    }
+
+    // S10: how this effect is played, as chosen on the panel or seen in VFXEditor.
+    internal void SetSpawn(string path, PresetSpawn spawn)
+    {
+        string key = NormalizePath(path);
+        lock (sync)
+        {
+            var items = new List<EffectPreset>(state.Presets);
+            int index = items.FindIndex(p => p.Path == key);
+            if (index < 0) throw new InvalidDataException("找不到该预设。");
+            if (items[index].KnownSpawn == spawn) return;
+            items[index] = items[index] with { Spawn = EffectPreset.SpawnName(spawn) };
+            Commit(state with { Presets = items });
         }
     }
 

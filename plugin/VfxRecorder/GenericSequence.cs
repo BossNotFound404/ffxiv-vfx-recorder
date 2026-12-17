@@ -319,6 +319,12 @@ internal static class GenericSequence
         IReadOnlyDictionary<string, FormatState>? States = null, string? Interrupted = null,
         string Manifest = "ok", int BackupCount = 0, string? Next = null)
     {
+        // S10, for the library page: null outside the library, "" directly in it.
+        internal string? Group { get; init; }
+        internal string? Preview { get; init; }
+        internal double? Seconds { get; init; }
+        internal string? PresetName { get; init; }
+        internal long Modified { get; init; }
         internal bool ManifestReadable => Manifest == "ok";
         internal bool CanExport => Raw is "raw" or "packed" && Interrupted == null && ManifestReadable;
         internal string FramesText => Frames > 0 ? $"{Frames} 帧" : "帧数未知";
@@ -367,7 +373,14 @@ internal static class GenericSequence
             ReadString(e, "folder") ?? "", ReadString(e, "name") ?? "", ReadString(e, "index") ?? "", ReadInt(e, "frames"),
             e.GetProperty("formats").EnumerateArray().Select(f => f.GetString() ?? "").Where(x => Array.IndexOf(AllFormats, x) >= 0).ToArray(),
             ReadString(e, "raw") ?? "", ReadStates(e), ReadString(e, "interrupted"),
-            ReadString(e, "manifest") ?? "ok", BackupCount(e), ReadString(e, "next"))).ToArray();
+            ReadString(e, "manifest") ?? "ok", BackupCount(e), ReadString(e, "next"))
+        {
+            Group = e.TryGetProperty("group", out var g) && g.ValueKind == JsonValueKind.String ? g.GetString() : null,
+            Preview = ReadString(e, "preview"),
+            Seconds = e.TryGetProperty("seconds", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetDouble() : null,
+            PresetName = ReadString(e, "presetName"),
+            Modified = e.TryGetProperty("modified", out var m) && m.ValueKind == JsonValueKind.Number ? m.GetInt64() : 0,
+        }).ToArray();
     }
 
     private static int BackupCount(JsonElement e) =>

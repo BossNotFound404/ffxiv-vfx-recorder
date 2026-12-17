@@ -74,7 +74,7 @@ public sealed partial class Plugin
             WrappedPresetText(run.StopReason.Length > 0 ? run.StopReason : phase switch
             {
                 VerifyPhase.Empty => $"正在采空场 {run.Samples}/{EmptySamples}。保持机位，先不要播放特效。",
-                VerifyPhase.AwaitPlayback => "空场已采好。请在 VFXEditor 循环播放当前预设，或准备连续触发。画面中央出现目标后点下方按钮，期间只播放这一项。最多等 2 分钟。",
+                VerifyPhase.AwaitPlayback => "空场已采好。点「循环播放并采样」，录制器会让 VFXEditor 循环播放这个预设，出现后自动采样。也可以自己播放或连续触发，画面中央出现目标后点「已在播放，采样」。期间只播放这一项，最多等 2 分钟。",
                 VerifyPhase.Playing => $"正在采播放画面 {run.Samples}/{PlayingSamples}。保持机位，让目标持续可见；短特效请重复触发。",
                 VerifyPhase.Pixel => run.PixelChecks ? $"正在核对候选绘制的实际像素。请保持播放和机位。已开始 {run.Samples} 次单笔取样。"
                     : "正在比较空场与播放样本……",
@@ -86,8 +86,15 @@ public sealed partial class Plugin
             });
             int total = phase == VerifyPhase.Empty ? EmptySamples : phase == VerifyPhase.Playing ? PlayingSamples : 0;
             if (total > 0) ImGui.ProgressBar(Math.Clamp(run.Samples / (float)total, 0, 1), new System.Numerics.Vector2(-1, 0), $"{run.Samples}/{total}");
-            if (run.StopReason.Length == 0 && phase == VerifyPhase.AwaitPlayback &&
-                ImGui.Button("特效正在播放，采播放样本")) run.StartPlaying.TrySetResult();
+            if (run.StopReason.Length == 0 && phase == VerifyPhase.AwaitPlayback)
+            {
+                // S10: the recorder plays it and samples once it is on screen.
+                ImGui.BeginDisabled(!CanPlay || verifyPlaybackAt != 0);
+                if (ImGui.Button("循环播放并采样")) StartVerificationPlayback(selected);
+                ImGui.EndDisabled();
+                ImGui.SameLine();
+                if (ImGui.Button("已在播放，采样")) run.StartPlaying.TrySetResult();
+            }
             if (run.StopReason.Length == 0 && phase != VerifyPhase.Analyze && ImGui.Button("取消本次验证"))
                 Interlocked.Exchange(ref verificationCancel, 1);
             return;
@@ -152,6 +159,9 @@ public sealed partial class Plugin
         {
             if (Interlocked.Exchange(ref verificationCancel, 0) != 0)
                 StopVerification(active, "本次验证已取消。可以清空目标后重新采样。");
+            // S10: the samples are taken; the loop this verification started ends.
+            if (active.Phase is VerifyPhase.CheckScene or VerifyPhase.Analyze || active.Stop.IsCancellationRequested)
+                StopVerificationPlayback();
             try
             {
                 if (!active.Stop.IsCancellationRequested && active.Phase != VerifyPhase.Analyze)
@@ -188,6 +198,7 @@ public sealed partial class Plugin
             }
             active.Stop.Dispose();
             verificationRun = null;
+            StopVerificationPlayback();
         }
 
         string? path = pickedPreset?.Path;

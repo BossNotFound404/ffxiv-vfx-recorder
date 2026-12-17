@@ -181,6 +181,7 @@ public sealed partial class Plugin
     private void DrawPresetDetails(EffectPreset selected)
     {
         WrappedPresetText(selected.Path);
+        DrawPlayback(selected);
         WrappedPresetText(selected.CaptureKind switch
         {
             PresetCaptureKind.Tower => "在下面验证后录制。固定机位，只播放一个 m0119 分摊塔地面预览。",

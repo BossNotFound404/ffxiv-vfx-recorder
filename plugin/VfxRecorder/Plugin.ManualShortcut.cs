@@ -34,6 +34,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ShowLegacyRecorder { get; set; }
     // S9: the brightest frame as a transparent picture in every export.
     public bool ExportPreview { get; set; } = true;
+    // S10: play the preset once through VFXEditor when a take has started.
+    public bool PlayOnRecord { get; set; } = true;
 }
 
 public sealed partial class Plugin

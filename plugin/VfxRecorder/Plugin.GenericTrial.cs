@@ -163,6 +163,16 @@ public sealed partial class Plugin
         ImGui.BeginDisabled(keys.Length == 0 || !CanBegin());
         if (ImGui.Button($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
         ImGui.EndDisabled();
+        ImGui.SameLine();
+        bool playOnRecord = shortcutSettings.PlayOnRecord;
+        if (ImGui.Checkbox("开始录制后自动播放一次", ref playOnRecord))
+        {
+            shortcutSettings.PlayOnRecord = playOnRecord;
+            pi.SavePluginConfig(shortcutSettings);
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("录制真正开始时，让 VFXEditor 按步骤 1 的播放位置播放一次，开头不会漏掉。\n已经在循环播放时不再另放。需要 VFXEditor；用快捷键开始也一样。");
+        if (shortcutSettings.PlayOnRecord && !CanPlay && editorSeen) ImGui.TextDisabled("没有可用的 VFXEditor：录制开始后请自己播放。");
         DrawExportOptions();
         // S7b: the settings live under 「更多操作」 so they can be set before verifying.
         ImGui.TextDisabled(ShortcutSummary());
@@ -184,6 +194,8 @@ public sealed partial class Plugin
             if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
             ImGui.SameLine();
             if (ImGui.SmallButton("复制导入脚本路径")) ImGui.SetClipboardText(Path.Combine(output.Folder, GenericSequence.Importer));
+            ImGui.SameLine();
+            if (ImGui.SmallButton("在素材库中查看")) ShowInLibrary(output.Folder);
             if (output.RawKept || stillFolder == output.Folder)
             {
                 ImGui.SameLine();
@@ -354,112 +366,6 @@ public sealed partial class Plugin
     private long reexportReadTicks;
     private Task<GenericSequence.ExportEntry>? verifyTask;
     private string? verifyFolder;
-    private const int ReexportListLimit = 30;
-
-    // 0.7: export the currently selected formats again from the raw data of earlier recordings.
-    private void DrawReexport()
-    {
-        ImGui.Separator();
-        ImGui.TextUnformatted("重新导出旧录制");
-        if (reexportTask is { } task)
-        {
-            if (!task.IsCompleted)
-            {
-                if (reexportRunning is { } running && Environment.TickCount64 - reexportReadTicks > 250)
-                {
-                    reexportReadTicks = Environment.TickCount64;
-                    reexportProgress = GenericSequence.ReadProgress(GenericSequence.ReexportProgressPath(running)) ?? reexportProgress;
-                }
-                var p = reexportProgress;
-                ImGui.ProgressBar(p is { Total: > 0 } ? Math.Clamp(p.Done / (float)p.Total, 0, 1) : 0, new System.Numerics.Vector2(-1, 0),
-                    p is { Total: > 0 } ? $"{p.Done}/{p.Total}" : "");
-                WrappedPresetText($"正在重新导出 {reexportRunning?.Name}……");
-                return;
-            }
-            try
-            {
-                reexportNotice = task.GetAwaiter().GetResult();
-                ScanExports(); // shows the new formats
-            }
-            catch (GenericSequence.FormatsExistException e) { reexportNotice = e.Message; reexportConfirm = reexportRunning?.Folder; }
-            catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : "重新导出未完成。" + ShortBurstFailure(e); }
-            reexportTask = null;
-            reexportProgress = null;
-        }
-        string[] formats = ChosenFormats();
-        WrappedPresetText($"用原始数据为以前的通用录制补充导出：{string.Join("、", formats.Select(GenericSequence.FormatName))}" +
-            "（在上方「导出设置」中选择格式）。新文件放进原导出目录，已有的格式不会被覆盖，除非确认。");
-        if (reexportNotice.Length > 0) WrappedPresetText(reexportNotice);
-        bool busy = IsBusy() || genericTrial != null || compactTask != null || StillBusy;
-        ImGui.BeginDisabled(busy || reexportScan is { IsCompleted: false });
-        if (ImGui.SmallButton(reexportEntries.Length == 0 ? "列出以前的录制" : "刷新列表"))
-        {
-            reexportNotice = "";
-            reexportConfirm = null;
-            ScanExports();
-        }
-        ImGui.EndDisabled();
-        if (reexportScan is { IsCompleted: true } scan)
-        {
-            // Every finished scan replaces the list, also one that already has entries (S9b).
-            reexportScan = null;
-            try { reexportEntries = scan.GetAwaiter().GetResult(); if (reexportEntries.Length == 0) reexportNotice = "采集目录里没有通用录制的导出。"; }
-            catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : ShortBurstFailure(e); }
-        }
-        if (verifyTask is { IsCompleted: true } verified)
-        {
-            try
-            {
-                var updated = verified.GetAwaiter().GetResult();
-                reexportEntries = reexportEntries.Select(e => e.Folder == updated.Folder ? updated : e).ToArray();
-                reexportNotice = $"{updated.Name}：核验完成。" + (updated.DamagedText ?? "所列格式完整。");
-            }
-            catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : "核验未完成。" + ShortBurstFailure(e); }
-            verifyTask = null;
-            verifyFolder = null;
-        }
-        ImGui.BeginDisabled(busy || verifyTask != null);
-        if (reexportEntries.Length > ReexportListLimit)
-            WrappedPresetText($"共 {reexportEntries.Length} 条录制，这里只列出最近的 {ReexportListLimit} 条。");
-        foreach (var entry in reexportEntries.Take(ReexportListLimit))
-        {
-            ImGui.TextUnformatted(entry.ManifestText is { } manifest
-                ? $"{entry.Name} · {manifest} · {entry.FramesText} · 等待恢复"
-                : $"{entry.Name} · {entry.FramesText} · 已有：{entry.HaveText} · {entry.RawText}");
-            if (entry.DamagedText is { } damaged) WrappedPresetText(damaged);
-            if (entry.PendingText is { } pending)
-                WrappedPresetText(pending + "（备份目录中的 journal.json 记录了每一步。）");
-            if (!entry.ManifestReadable) continue;
-            ImGui.SameLine();
-            if (ImGui.SmallButton((verifyFolder == entry.Folder ? "核验中……" : "核验") + "###verify" + entry.Folder))
-            {
-                var assembly = pi.AssemblyLocation;
-                string? ffmpeg = shortcutSettings.FfmpegPath;
-                verifyFolder = entry.Folder;
-                reexportNotice = "";
-                verifyTask = Task.Run(() => GenericSequence.VerifyExportAsync(assembly, entry, ffmpeg, lifetime.Token));
-            }
-            if (!entry.CanExport) continue;
-            ImGui.SameLine();
-            bool confirm = reexportConfirm == entry.Folder;
-            if (ImGui.SmallButton((confirm ? "确认覆盖并导出" : "导出所选格式") + "###re" + entry.Folder))
-                StartReexport(entry, formats, overwrite: confirm);
-            // The latest recording has its own button above; one open panel is drawn once.
-            bool latest = genericOutput?.Folder == entry.Folder && LatestOutputShown;
-            if (!latest)
-            {
-                ImGui.SameLine();
-                DrawStillButton(entry.Index, entry.Folder, entry.Folder);
-            }
-            if (confirm)
-            {
-                ImGui.SameLine();
-                if (ImGui.SmallButton("取消###reCancel" + entry.Folder)) { reexportConfirm = null; reexportNotice = ""; }
-            }
-            if (!latest) DrawStill(entry.Folder);
-        }
-        ImGui.EndDisabled();
-    }
 
     private void ScanExports()
     {
@@ -639,11 +545,13 @@ public sealed partial class Plugin
             var preset = pickedPreset!;   // checked by GenericStartProblem: the plan belongs to it
             var assembly = pi.AssemblyLocation;
             var options = GenericExportOptions();
+            // S10: decided now; played on the framework thread once the add-on has the request.
+            PlayRequest? play = shortcutSettings.PlayOnRecord && CanPlay ? new(PlayAction.Once, preset.Path, preset.PlaySpawn) : null;
             next.Work = Task.Run(async () =>
             {
                 var label = RecordingLabel.Create(next.Session.Directory, preset, target.GameBuild, DateTimeOffset.Now);
                 var take = await GenericSequence.RecordAsync(next.Session, next.Keys, next.Frames, next.Stop.Token,
-                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; }, label).ConfigureAwait(false);
+                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = play; }, label).ConfigureAwait(false);
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;
                 var result = await GenericSequence.ExportAsync(assembly, take, options, next.Stop.Token).ConfigureAwait(false);

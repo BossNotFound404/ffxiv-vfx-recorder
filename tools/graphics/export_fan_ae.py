@@ -411,8 +411,32 @@ def scan_exports(folder):
     return {"exports": rows}
 
 
+def _library_group(container):
+    """S10: the library group an export folder in `container` belongs to; "" directly in the
+    library, None outside it (exports from before S9 lie next to their raw data)."""
+    container = Path(container)
+    if container.name == recording_name.LIBRARY:
+        return ""
+    return container.name if container.parent.name == recording_name.LIBRARY else None
+
+
+def _shown(child, report):
+    """S10: what the library page shows besides the state: the picture, the length, when."""
+    preview = report.get("preview")
+    picture = child / preview["file"] if isinstance(preview, dict) and isinstance(preview.get("file"), str) and \
+        Path(preview["file"]).name == preview["file"] else None
+    timeline, fps = report.get("timelineSourceIndices"), report.get("outputFps")
+    seconds = round(len(timeline) / fps, 2) if isinstance(timeline, list) and isinstance(fps, (int, float)) and fps > 0 else None
+    label = report.get("label") if isinstance(report.get("label"), dict) else {}
+    preset = label.get("preset") if isinstance(label.get("preset"), dict) else {}
+    return {"preview": str(picture) if picture and picture.is_file() else None, "seconds": seconds,
+            "recordedAt": label.get("recordedAt") if isinstance(label.get("recordedAt"), str) else None,
+            "presetName": preset.get("name") if isinstance(preset.get("name"), str) else None}
+
+
 def _scan_container(folder):
     rows = []
+    group = _library_group(folder)
     pending = interrupted_reexports(folder)
     listed = set()
     for child in sorted(Path(folder).iterdir()):
@@ -426,7 +450,7 @@ def _scan_container(folder):
             # R2: a pending recovery is listed even when its manifest is gone or unreadable.
             if child.name in pending:
                 problem = "missing" if not (child / "sequence.json").is_file() else "unreadable"
-                rows.append(pending_row(folder, child.name, pending[child.name], problem))
+                rows.append({**pending_row(folder, child.name, pending[child.name], problem), "group": group})
                 listed.add(child.name)
             continue
         index = recording_name.find_index(child, report)
@@ -443,11 +467,12 @@ def _scan_container(folder):
                      "formats": [f for f, r in states.items() if r["state"] in ("found", "verified")],
                      "formatStates": states, "interrupted": (pending.get(child.name) or [None])[0],
                      "interruptedBackups": pending.get(child.name, []), "manifest": "ok",
-                     "raw": status, "modified": int((child / "sequence.json").stat().st_mtime)})
+                     "raw": status, "modified": int((child / "sequence.json").stat().st_mtime),
+                     "group": group, **_shown(child, report)})
         listed.add(child.name)
     for name, backups in pending.items():
         if name not in listed:  # the export folder itself is gone
-            rows.append(pending_row(folder, name, backups, "folder-missing"))
+            rows.append({**pending_row(folder, name, backups, "folder-missing"), "group": group})
     return rows
 
 
