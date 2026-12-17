@@ -40,7 +40,7 @@ class UserFileTests(Library):
         multiply.unlink()
         add.write_bytes(add.read_bytes() + b"USER")
         before = self.snapshot()
-        with self.assertRaisesRegex(FileExistsError, "不完整"):
+        with self.assertRaisesRegex(FileExistsError, "H.264 双视频（不完整"):
             tool.add_formats(self.index, self.out, ["h264"])
         self.assertEqual(self.snapshot(), before)
         tool.add_formats(self.index, self.out, ["h264"], overwrite=True)

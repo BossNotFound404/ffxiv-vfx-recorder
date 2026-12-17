@@ -493,7 +493,8 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
             return
         if existing := occupied_formats(folder, report, names):
             whole = present_formats(folder, report)
-            raise FileExistsError("已有文件：" + "、".join(f if f in whole else f + "（不完整或改动过）" for f in existing) +
+            shown = {"exr": "EXR 序列", **{f: v["label"] for f, v in video_layers.VIDEO_FORMATS.items()}}
+            raise FileExistsError("已有文件：" + "、".join(shown[f] + ("" if f in whole else "（不完整或改动过）") for f in existing) +
                                   "。确认后会重新生成并替换它们，目录里的其他文件会保留。")
 
     refuse_silent_overwrite(asked)
