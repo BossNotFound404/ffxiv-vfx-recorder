@@ -137,9 +137,7 @@ public sealed partial class Plugin : IDalamudPlugin
         if (tabs && ImGui.BeginTabItem("录制###recordTab"))
         {
             ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.8f, 1f, 1f), "步骤 1 · 选择特效");
-            ImGui.BeginDisabled(IsBusy());
             DrawPresetPicker();
-            ImGui.EndDisabled();
             if ((verificationRun != null || genericTrial != null) && Environment.TickCount64 - shortcutNoticeTicks > 8000)
                 shortcutNotice = "";
             if (shortcutNotice.Length > 0) WrappedPresetText(shortcutNotice);

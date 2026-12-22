@@ -106,12 +106,18 @@ public sealed partial class Plugin
             return;
         }
 
+        // Everything but playback is locked during work (S11b): the effect has to be played for it.
+        bool busy = IsBusy();
+        ImGui.BeginDisabled(busy);
         DrawPresetGroups(library);
         DrawPresetChoices(library);
-        if (pickedPreset is { } selected) DrawPresetDetails(selected);
+        ImGui.EndDisabled();
+        if (pickedPreset is { } selected) DrawPresetDetails(selected, busy);
         else WrappedPresetText("请在当前分组选择预设。空分组可通过「管理与分享」添加预设。");
+        ImGui.BeginDisabled(busy);
         if (ImGui.CollapsingHeader("管理与分享")) DrawPresetManagement(library);
         DrawPresetForm(library);
+        ImGui.EndDisabled();
         if (library.LoadWarning.Length != 0) WrappedPresetText(library.LoadWarning);
         if (presetNotice.Length != 0) WrappedPresetText(presetNotice);
     }
@@ -178,17 +184,19 @@ public sealed partial class Plugin
         }
     }
 
-    private void DrawPresetDetails(EffectPreset selected)
+    private void DrawPresetDetails(EffectPreset selected, bool busy)
     {
         WrappedPresetText(selected.Path);
-        DrawPlayback(selected);
+        DrawPlayback(selected, busy);
         WrappedPresetText(selected.CaptureKind switch
         {
             PresetCaptureKind.Tower => "在下面验证后录制。固定机位，只播放一个 m0119 分摊塔地面预览。",
             PresetCaptureKind.Fan => "在下面验证后录制。固定机位，让蓝扇从出现到消失都在画面里。",
             _ => "待验证。可以在下面采样，检查播放时出现的绘制差异。",
         });
+        ImGui.BeginDisabled(busy);
         DrawPresetTextures(selected);
+        ImGui.EndDisabled();
     }
 
     private void DrawPresetManagement(PresetLibrary library)

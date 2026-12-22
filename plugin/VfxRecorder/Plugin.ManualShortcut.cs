@@ -145,6 +145,7 @@ public sealed partial class Plugin
         if (verificationTarget is not { Last: { } receipt } target || target.Path != preset.Path ||
             genericPlan is not { } plan || plan.RunId != receipt.RunId)
             return "请先完成步骤 2 的验证，再开始录制。";
+        if (TetherProblem(preset) is { } tether) return tether;
         return plan.Plan.Keys.Any(k => genericChecked.Contains(k.Key)) ? null : "请至少勾选一组要录的绘制。";
     }
 

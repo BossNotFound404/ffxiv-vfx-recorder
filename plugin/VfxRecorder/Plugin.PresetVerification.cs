@@ -100,14 +100,14 @@ public sealed partial class Plugin
             return;
         }
 
-        WrappedPresetText("固定机位，把目标放在画面中央，把录制器、VFXEditor 面板和鼠标移到边缘。先清空目标，点下方按钮采空场；然后按提示播放特效。");
+        WrappedPresetText("固定机位，让特效出现在画面中央，把录制器、VFXEditor 面板和鼠标移到边缘。点下方按钮先采空场（特效还在播放时会自动停掉），再按提示播放特效。");
         var current = verificationTarget;
         bool ready = current != null && current.Path == selected.Path;
         if (ready && current!.CacheNotice.Length > 0) WrappedPresetText(current.CacheNotice);
         if (verificationLookupPath == selected.Path && verificationNotice.Length > 0) WrappedPresetText(verificationNotice);
-        ImGui.BeginDisabled(!ready || !CanBegin());
+        ImGui.BeginDisabled(!ready || !CanBegin() || verifyAfterStop != null);
         if (ImGui.Button(ready && current!.Last != null ? "重新验证（采 3 份空场）" : "开始验证（采 3 份空场）"))
-            Interlocked.CompareExchange(ref verificationStartPath, selected.Path, null);
+            StartVerification(selected.Path);
         ImGui.EndDisabled();
         if (ready && current!.Last is { } last)
         {
@@ -158,7 +158,7 @@ public sealed partial class Plugin
         if (verificationRun is { } active)
         {
             if (Interlocked.Exchange(ref verificationCancel, 0) != 0)
-                StopVerification(active, "本次验证已取消。可以清空目标后重新采样。");
+                StopVerification(active, "本次验证已取消。可以重新开始采样。");
             // S10: the samples are taken; the loop this verification started ends.
             if (active.Phase is VerifyPhase.CheckScene or VerifyPhase.Analyze || active.Stop.IsCancellationRequested)
                 StopVerificationPlayback();

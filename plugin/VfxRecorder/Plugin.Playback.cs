@@ -26,12 +26,18 @@ public sealed partial class Plugin
 
     private bool Looping => loopPath != null;
 
-    private void DrawPlayback(EffectPreset preset)
+    // Playing would spoil an empty-scene sample. Once those are taken, the effect is what is waited
+    // for, and a take can use it at any time (S11b).
+    private bool PlaybackBlocked => verifyAfterStop != null || IsBusy() && genericTrial == null &&
+        verificationRun is not { StopReason.Length: 0, Phase: not (VerifyPhase.Empty or VerifyPhase.CheckScene or VerifyPhase.Analyze) };
+
+    private void DrawPlayback(EffectPreset preset, bool busy)
     {
         if (ImGui.SmallButton("复制路径")) ImGui.SetClipboardText(preset.Path);
         ImGui.SameLine();
         if (ImGui.SmallButton("打开 VFXEditor"))
             playNotice = commands.ProcessCommand("/vfxedit") ? "" : "未找到 /vfxedit。请用 /xlplugins 安装或启用 VFXEditor。";
+        ImGui.BeginDisabled(busy);
         ImGui.TextUnformatted("播放位置");
         var advice = AdviceFor(preset.Path);
         var spawn = SpawnFor(preset);
@@ -42,14 +48,15 @@ public sealed partial class Plugin
                     spawn == option) && option != preset.KnownSpawn)
                 SetPresetSpawn(preset, option, $"已记为「{EffectPreset.SpawnLabel(option)}」。");
         }
+        ImGui.EndDisabled();
         ImGui.SameLine();
         ImGui.TextDisabled(preset.KnownSpawn == null ? "未记录" : "已记在预设里");
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(advice.Reason + "\n\n脚下：放在角色站的位置。自身：挂在自己角色身上。目标：挂在当前选中的目标身上。自己 → 目标：连线专用，从自己连到选中的目标。\n" +
                 "没有记录时按推荐播放，播放成功后自动记进预设；在 VFXEditor 里播放过的，照那里的方式记下。随时可以改选。");
-        if (spawn == PresetSpawn.Link) WrappedPresetText("连线从自己连到选中的目标，播放和录制前都要先选中目标。它通常不会自己消失，看完点「停止」。");
+        if (spawn == PresetSpawn.Link) WrappedPresetText("连线从自己连到选中的目标。从验证到录制都保持选中同一个目标。连线通常不会自己消失，看完点「停止」。");
         bool usable = playError == null && editorSeen;
-        ImGui.BeginDisabled(!usable || IsBusy());
+        ImGui.BeginDisabled(!usable || PlaybackBlocked);
         if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn);
         ImGui.SameLine();
         if (ImGui.Button("循环播放")) playRequest = new(PlayAction.Loop, preset.Path, spawn);
@@ -61,6 +68,7 @@ public sealed partial class Plugin
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("停止循环，并清掉 VFXEditor 里所有正在显示的预览，包括在编辑器里自己放的。");
         if (playError != null) WrappedPresetText(playError);
+        else if (verificationRun is { Phase: VerifyPhase.Empty }) ImGui.TextDisabled("正在采空场，采完就能播放。");
         else if (Looping) ImGui.TextDisabled($"正在循环播放 · 由 VFXEditor {editorVersion} 播放，它的窗口不用打开");
         if (playNotice.Length > 0) WrappedPresetText(playNotice);
     }
@@ -100,15 +108,27 @@ public sealed partial class Plugin
     private void UpdatePlayback()
     {
         var request = Interlocked.Exchange(ref playRequest, null);
-        bool due = request != null || Looping || verifyPlaybackAt != 0 || autoPlay != null || linkEnds != null ||
+        bool due = request != null || Looping || verifyPlaybackAt != 0 || autoPlay != null || linkEnds != null || verifyAfterStop != null ||
             Environment.TickCount64 - playCheckedTicks > 500;
         if (!due) return;
         playCheckedTicks = Environment.TickCount64;
         var editor = Editor();
+        if (verifyAfterStop is { } waiting && Environment.TickCount64 >= waiting.At)
+        {
+            verifyAfterStop = null;
+            Interlocked.CompareExchange(ref verificationStartPath, waiting.Path, null);
+        }
         if (editor == null) return;
         try
         {
             GuardLink(editor);
+            if (recordedLink && genericTrial is not { Recording: true, Exporting: false })
+            {
+                // The take is over; a tether would stay for good.
+                recordedLink = false;
+                linkEnds = null;
+                editor.ClearLinks();
+            }
             if (request is { Action: PlayAction.Stop })
             {
                 loopPath = null;
@@ -119,6 +139,7 @@ public sealed partial class Plugin
             }
             else if (request != null)
             {
+                verificationLooping |= verificationRun != null;   // ends with the verification it was played for
                 loopPath = request.Action == PlayAction.Loop ? request.Path : null;
                 loopSpawn = request.Spawn;
                 PlayOnce(editor, request.Path, request.Spawn);
@@ -126,7 +147,11 @@ public sealed partial class Plugin
             if (autoPlay is { } automatic)
             {
                 autoPlay = null;
-                if (!Looping) PlayOnce(editor, automatic.Path, automatic.Spawn);
+                if (!Looping && linkEnds == null)
+                {
+                    PlayOnce(editor, automatic.Path, automatic.Spawn);
+                    recordedLink = automatic.Spawn == PresetSpawn.Link;
+                }
             }
             var shown = editor.Spawned();
             ownSpawns.RemoveWhere(key => !shown.Any(s => Equals(s.Key, key)));
@@ -258,5 +283,25 @@ public sealed partial class Plugin
 
     private bool CanPlay => editorSeen && playError == null;
 
-    private bool verificationLooping;
+    private bool verificationLooping, recordedLink;
+
+    // An effect still on screen ends before the empty scene is sampled.
+    private (string Path, long At)? verifyAfterStop;
+
+    private void StartVerification(string path)
+    {
+        if (!CanPlay || !Looping && ownSpawns.Count == 0)
+        {
+            Interlocked.CompareExchange(ref verificationStartPath, path, null);
+            return;
+        }
+        playRequest = new(PlayAction.Stop, path, PresetSpawn.Ground);
+        verifyAfterStop = (path, Environment.TickCount64 + 500);
+    }
+
+    // A take that plays its own tether needs the target from the start.
+    private string? TetherProblem(EffectPreset preset) =>
+        shortcutSettings.PlayOnRecord && CanPlay && !Looping && linkEnds == null && SpawnFor(preset) == PresetSpawn.Link &&
+        (targets.Target is not { } target || target.Address == verificationObjects.LocalPlayer?.Address)
+            ? "连线要先选中自己以外的一个目标，再开始录制。" : null;
 }
