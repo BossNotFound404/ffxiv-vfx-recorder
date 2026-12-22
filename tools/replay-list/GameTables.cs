@@ -1,7 +1,10 @@
+using System.Numerics;
 using System.Text;
 using System.Text.RegularExpressions;
 using Lumina;
 using Lumina.Data;
+using Lumina.Data.Files;
+using Lumina.Data.Parsing.Layer;
 using Lumina.Data.Structs.Excel;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
@@ -78,6 +81,82 @@ internal sealed partial class GameTables : IGameTables
         var rows = omens[path].ToList();
         return rows.Count == 0 ? null : EffectSize.Read(rows.SelectMany(r => omenUses[r.RowId]), rows.Any(r => !r.RestrictYScale));
     }
+
+    private readonly Dictionary<ushort, Dictionary<int, (SceneGroup, double, double)>> scenes = [];
+    private readonly Dictionary<uint, SceneGroup?> objects = [];
+
+    // Only the duties that are an InstanceContent of their own.
+    private InstanceContent? Instance(ushort duty) => game.GetExcelSheet<ContentFinderCondition>()!.GetRowOrDefault(duty) is { ContentLinkType: 1 } c
+        ? game.GetExcelSheet<InstanceContent>()!.GetRowOrDefault(c.Content.RowId) : null;
+
+    public uint? SceneDirector(ushort duty) => Parts(duty).Count > 0 && Instance(duty) is { } instance ? 0x80030000u | instance.RowId : null;
+
+    public (SceneGroup Group, double X, double Z)? ScenePart(ushort duty, int part) => Parts(duty).TryGetValue(part, out var found) ? found : null;
+
+    // The duty numbers its parts; each number is an object placed in one of the layout files of its area.
+    private Dictionary<int, (SceneGroup, double, double)> Parts(ushort duty)
+    {
+        if (scenes.TryGetValue(duty, out var known)) return known;
+        var parts = scenes[duty] = [];
+        if (Instance(duty)?.ContentDirectorManagedSG.ValueNullable is not { } managed) return parts;
+        var wanted = managed.Where(m => m.LayoutId != 0).ToLookup(m => (uint)m.LayoutId, m => (int)m.SubrowId);
+        string area = game.GetExcelSheet<ContentFinderCondition>()!.GetRow(duty).TerritoryType.Value.Bg.ExtractText();
+        if (wanted.Count == 0 || !area.Contains('/')) return parts;
+        foreach (var name in new[] { "bg", "planmap", "planevent", "planlive", "planner", "vfx", "sound" })
+        {
+            LgbFile? file;
+            try { file = game.GetFile<LgbFile>($"bg/{area[..area.LastIndexOf('/')]}/{name}.lgb"); }
+            catch (Exception e) when (e is not OutOfMemoryException) { continue; }   // a layout the library cannot read
+            foreach (var placed in file?.Layers.SelectMany(l => l.InstanceObjects) ?? [])
+            {
+                if (!wanted.Contains(placed.InstanceId) || placed.Object is not LayerCommon.SharedGroupInstanceObject shared) continue;
+                var at = placed.Transform;
+                if (Group(shared.AssetPath, Matrix4x4.CreateScale(at.Scale.X, at.Scale.Y, at.Scale.Z)) is { } group)
+                    foreach (int part in wanted[placed.InstanceId]) parts[part] = (group, Math.Round(at.Translation.X, 1), Math.Round(at.Translation.Z, 1));
+            }
+        }
+        return parts;
+    }
+
+    public SceneGroup? ObjectGroup(uint id)
+    {
+        if (objects.TryGetValue(id, out var known)) return known;
+        if (game.GetExcelSheet<EObj>()!.GetRowOrDefault(id) is not { } o) return objects[id] = null;
+        string path = o.SgbPath.ValueNullable?.SgbPath.ExtractText() ?? "";
+        return objects[id] = path.Length > 0 && Group(path, Matrix4x4.Identity) is { } group ? group : new("", []);
+    }
+
+    private SceneGroup? Group(string path, Matrix4x4 root)
+    {
+        var pieces = new List<ScenePiece>();
+        if (!Collect(path, root, pieces, 0)) return null;
+        return new(GroupName().Replace(path[(path.LastIndexOf('/') + 1)..], ""), pieces.Distinct().ToArray());
+    }
+
+    private bool Collect(string path, Matrix4x4 parent, List<ScenePiece> pieces, int depth)
+    {
+        SgbFile? file;
+        try { file = depth < 8 ? game.GetFile<SgbFile>(path) : null; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+        if (file == null) return false;
+        foreach (var o in file.LayerGroups.SelectMany(g => g.Layers).SelectMany(l => l.InstanceObjects))
+        {
+            var t = o.Transform;
+            var here = Matrix4x4.CreateScale(t.Scale.X, t.Scale.Y, t.Scale.Z) * Matrix4x4.CreateRotationX(t.Rotation.X) * Matrix4x4.CreateRotationY(t.Rotation.Y) *
+                Matrix4x4.CreateRotationZ(t.Rotation.Z) * Matrix4x4.CreateTranslation(t.Translation.X, t.Translation.Y, t.Translation.Z) * parent;
+            if (o.Object is LayerCommon.SharedGroupInstanceObject inner) Collect(inner.AssetPath, here, pieces, depth + 1);
+            else if (o.Object is LayerCommon.VFXInstanceObject { AssetPath.Length: > 0 } effect)
+            {
+                static double Length(float x, float y, float z) => Math.Round(new Vector3(x, y, z).Length(), 2);
+                pieces.Add(new(effect.AssetPath, Math.Round(here.M41, 2), Math.Round(here.M42, 2), Math.Round(here.M43, 2),
+                    Length(here.M11, here.M12, here.M13), Length(here.M21, here.M22, here.M23), Length(here.M31, here.M32, here.M33)));
+            }
+        }
+        return true;
+    }
+
+    [GeneratedRegex(@"^sg[a-z]{2}_[a-z0-9]{4}_|\.sgb$")]
+    private static partial Regex GroupName();
 
     public IReadOnlyList<string>? AnimationEffects(string timeline, string? skeleton)
     {

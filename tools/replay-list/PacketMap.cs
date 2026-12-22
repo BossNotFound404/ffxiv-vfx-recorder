@@ -2,11 +2,15 @@ namespace ReplayList;
 
 // Every game version numbers its packets anew, but what is inside stays in place. So each kind is found by
 // its contents, checked against the game's own tables.
-internal sealed record PacketMap(ushort? Cast, ushort? Spawn, ushort? Control, IReadOnlySet<ushort> Results)
+internal sealed record PacketMap(ushort? Cast, ushort? Spawn, ushort? Control, IReadOnlySet<ushort> Results, ushort? Scene = null, ushort? Object = null)
 {
     internal const int CastLength = 32, SpawnLength = 656, ControlLength = 24;
     internal const int SpawnBase = 64, SpawnName = 68, SpawnOwner = 84, SpawnModel = 112;
     internal const ushort HeadMarker = 34, Tether = 35, StatusGained = 20, StatusLost = 21;
+    // The duty switches a part of its scene: which duty, the new state, which part. And an object set down in it.
+    internal const int SceneLength = 16, SceneState = 4, ScenePart = 8;
+    internal const int ObjectLength = 64, ObjectBase = 4, ObjectTurn = 34, ObjectX = 52, ObjectZ = 60;
+    private const byte EventObject = 7;
     // One, eight, sixteen, twenty-four and thirty-two targets.
     private static readonly HashSet<int> ResultLengths = [120, 632, 1208, 1784, 2360];
 
@@ -50,6 +54,10 @@ internal sealed record PacketMap(ushort? Cast, ushort? Spawn, ushort? Control, I
                 if (hits >= 0.02 * groups[key].Count) results.Add(key.Item1);
             }
         }
-        return new(cast, spawn, control, results);
+        // Every one of these names the duty itself.
+        var scene = tables.SceneDirector(replay.Duty) is { } duty
+            ? Best(SceneLength, 0.95, s => replay.U32(s.Offset) == duty && replay.U32(s.Offset + 12) == 0 && tables.ScenePart(replay.Duty, replay.Data[s.Offset + ScenePart]) != null) : null;
+        var placed = Best(ObjectLength, 0.1, s => replay.Data[s.Offset + 1] == EventObject && tables.ObjectGroup(replay.U32(s.Offset + ObjectBase)) != null);
+        return new(cast, spawn, control, results, scene, placed);
     }
 }

@@ -7,6 +7,11 @@ internal sealed record ActionInfo(uint Id, string Name, double CastSeconds, int 
     string? Omen, string? CastEffect, string? StartEffect, string? StartTimeline, string? EndTimeline, string? HitTimeline);
 internal sealed record NpcInfo(string Name, uint ModelRow, string? Skeleton);
 
+// One effect of a scene group, with its place and scale from the middle of the group.
+internal sealed record ScenePiece(string Path, double X, double Y, double Z, double ScaleX, double ScaleY, double ScaleZ);
+// What the game puts into a scene as one thing: a tower is a pillar of light and a glow at its foot.
+internal sealed record SceneGroup(string Name, IReadOnlyList<ScenePiece> Pieces);
+
 internal interface IGameTables
 {
     ActionInfo? Action(uint id);
@@ -19,9 +24,15 @@ internal interface IGameTables
     byte[] Data(string path);
     // What the game's actions make of an area marker; null for any other effect.
     MarkerInfo? Marker(string path);
+    // What a duty's scene records begin with; null for duties without them.
+    uint? SceneDirector(ushort duty);
+    (SceneGroup Group, double X, double Z)? ScenePart(ushort duty, int part);
+    // An object without effects gives an empty group, an unknown one null.
+    SceneGroup? ObjectGroup(uint id);
 }
 
 internal sealed record Use(int Attempt, double Seconds, double? X, double? Z, double? Angle);
+internal sealed record SceneLink(string Group, int Parts, double X, double Y, double Z, double ScaleX, double ScaleY, double ScaleZ);
 internal sealed record Skill(uint Id, string Name, double Cast, int Shape, int Range, int Width);
 
 internal sealed class Effect(string path, string kind)
@@ -29,6 +40,8 @@ internal sealed class Effect(string path, string kind)
     public string Path { get; } = path;
     public string Kind { get; } = kind;
     public List<Skill> Skills { get; } = [];
+    // The scene groups it is part of.
+    public List<SceneLink> Scene { get; } = [];
     public SortedSet<string> Casters { get; } = new(StringComparer.Ordinal);
     public List<Use> Uses { get; } = [];
     public bool Missing { get; set; }
@@ -44,7 +57,9 @@ internal sealed record Report(uint Build, bool Complete, Attempt[] Attempts, Eff
 // What the enemies showed in one recording. Players appear nowhere in it: neither names nor ids.
 internal static class EffectList
 {
-    internal const string Area = "地面范围", Casting = "读条", Motion = "技能动作", Hit = "命中", Marker = "点名", Tether = "连线";
+    internal const string Area = "地面范围", Casting = "读条", Motion = "技能动作", Hit = "命中", Marker = "点名", Tether = "连线", Scene = "场地机关";
+
+    private const ushort SceneOn = 1, SceneOff = 4;
 
     internal static Report Read(ReplayFile replay, IGameTables tables)
     {
@@ -56,6 +71,8 @@ internal static class EffectList
         if (map.Control == null) problems.Add("没有认出点名和连线的记录。");
         if (map.Cast != null && map.Results.Count == 0) problems.Add("没有认出技能生效的记录：不读条的技能会缺失。");
 
+        if (map.Scene == null && tables.SceneDirector(replay.Duty) != null) problems.Add("没有场地机关的记录：这场没有出现，或者没有认出来。");
+
         var attempts = Attempts(replay, map);
         var effects = new Dictionary<(string, string), Effect>();
         var actors = new Dictionary<uint, (NpcInfo? Npc, bool Pet)>();
@@ -63,6 +80,7 @@ internal static class EffectList
         var unknownAnimations = new HashSet<string>();
         var told = new HashSet<(uint Actor, uint Ms, string Path, string Kind)>();
         int strangers = 0;
+        var lit = new Dictionary<(int Attempt, int Part), ushort>();
 
         string Name(string name) => replay.HiddenNames.GetValueOrDefault(name, name);
 
@@ -93,8 +111,39 @@ internal static class EffectList
             else unknownAnimations.Add($"{npc.Skeleton} {timeline}");
         }
 
+        void AddGroup(SceneGroup group, Segment s, Use use)
+        {
+            int parts = group.Pieces.Select(p => p.Path).Distinct(StringComparer.Ordinal).Count();
+            foreach (var piece in group.Pieces)
+            {
+                Add(piece.Path, Scene, s, use, null, null);
+                var links = effects[(piece.Path, Scene)].Scene;
+                var link = new SceneLink(group.Name, parts, piece.X, piece.Y, piece.Z, piece.ScaleX, piece.ScaleY, piece.ScaleZ);
+                if (!links.Contains(link)) links.Add(link);
+            }
+        }
+
         foreach (var s in replay.Segments)
         {
+            if (s.Opcode == map.Scene && s.Length == PacketMap.SceneLength)
+            {
+                int part = replay.Data[s.Offset + PacketMap.ScenePart];
+                ushort state = replay.U16(s.Offset + PacketMap.SceneState);
+                if (tables.ScenePart(replay.Duty, part) is not { } place) continue;
+                var use = At(s.Ms, place.X, place.Z);
+                // Lit, then put out again: one appearance.
+                bool ends = state == SceneOff && lit.GetValueOrDefault((use.Attempt, part)) == SceneOn;
+                lit[(use.Attempt, part)] = state;
+                if (!ends) AddGroup(place.Group, s with { Actor = (uint)part }, use);
+                continue;
+            }
+            if (s.Opcode == map.Object && s.Length == PacketMap.ObjectLength)
+            {
+                if (tables.ObjectGroup(replay.U32(s.Offset + PacketMap.ObjectBase)) is { } group)
+                    AddGroup(group, s, At(s.Ms, Math.Round(replay.F32(s.Offset + PacketMap.ObjectX), 1), Math.Round(replay.F32(s.Offset + PacketMap.ObjectZ), 1),
+                        Math.Round(replay.U16(s.Offset + PacketMap.ObjectTurn) * 360.0 / 65535 - 180, 1)));
+                continue;
+            }
             if (s.Opcode == map.Spawn && s.Length == PacketMap.SpawnLength)
             {
                 uint owner = replay.U32(s.Offset + PacketMap.SpawnOwner);
@@ -138,9 +187,9 @@ internal static class EffectList
         if (strangers > 0) problems.Add($"有 {strangers} 次技能不知道是谁放的，没有列出。");
         int missing = effects.Values.Count(e => e.Missing);
         if (missing > 0) problems.Add($"有 {missing} 个特效文件在现在的游戏里已经没有了，列表里标为“文件已不在”。");
-        var order = new[] { Area, Marker, Tether, Casting, Motion, Hit };
+        var order = new[] { Area, Marker, Tether, Scene, Casting, Motion, Hit };
         return new(replay.Build, replay.Complete, attempts,
-            effects.Values.OrderBy(e => Array.IndexOf(order, e.Kind)).ThenByDescending(e => e.Uses.Count).ThenBy(e => e.Path, StringComparer.Ordinal).ToArray(), problems.ToArray());
+            effects.Values.OrderBy(e => Array.IndexOf(order, e.Kind)).ThenBy(e => e.Scene.Count == 0 ? "" : e.Scene[0].Group, StringComparer.Ordinal).ThenByDescending(e => e.Uses.Count).ThenBy(e => e.Path, StringComparer.Ordinal).ToArray(), problems.ToArray());
     }
 
     // From one restart to the next. Zero is the first blow a player lands on an enemy: a chapter only marks

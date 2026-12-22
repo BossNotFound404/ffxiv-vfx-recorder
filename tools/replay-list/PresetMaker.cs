@@ -12,17 +12,18 @@ internal static class PresetMaker
     internal static void Fill(Report report, IGameTables tables, string source)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var groups = report.Effects.SelectMany(e => e.Scene.Select(l => (l.Group, Stem: Stem(e.Path)))).Distinct().ToLookup(g => g.Group, g => g.Stem);
         foreach (var same in report.Effects.Where(e => !e.Missing).GroupBy(e => e.Path.ToLowerInvariant()))
-            if (Make(same.ToList(), tables, source, names) is { } preset)
+            if (Make(same.ToList(), tables, source, names, groups) is { } preset)
                 foreach (var effect in same) effect.Preset = preset;
     }
 
-    private static PresetEntry? Make(List<Effect> same, IGameTables tables, string source, HashSet<string> names)
+    private static PresetEntry? Make(List<Effect> same, IGameTables tables, string source, HashSet<string> names, ILookup<string, string> groups)
     {
         string path;
         try { path = PresetLibrary.NormalizePath(same[0].Path); }
         catch (InvalidDataException) { return null; }
-        string stem = path[(path.LastIndexOf('/') + 1)..^".avfx".Length];
+        string stem = Stem(path);
         // The skill that used it most stands first.
         var skills = same.SelectMany(e => e.Skills.Select(s => (Skill: s, Count: e.SkillUses[s.Id]))).GroupBy(s => s.Skill.Id)
             .Select(g => (g.First().Skill, Count: g.Sum(s => s.Count))).OrderByDescending(s => s.Count).ThenBy(s => s.Skill.Id).ToList();
@@ -30,12 +31,22 @@ internal static class PresetMaker
 
         // One skill's name would mislead for what many of them share.
         string name = titles.Count > 4 ? $"通用{same[0].Kind} {Cut(stem, 80)}" : titles.Count > 0 ? $"{Cut(titles[0], 40)} {same[0].Kind}" : $"{same[0].Kind} {Cut(stem, 80)}";
+        var scene = same.SelectMany(e => e.Scene).ToList();
+        if (titles.Count == 0 && scene.Count > 0) name = $"{EffectList.Scene} {Cut(scene[0].Group, 40)} · {Cut(stem, 60)}";
         if (!names.Add(name)) names.Add(name = $"{name} {Cut(stem, 60)}");
 
         var note = new List<string> { source };
         if (titles.Count > 0) note.Add("技能：" + Cut(string.Join("、", titles), 500));
         var casters = same.SelectMany(e => e.Casters).Select(Clean).Distinct().ToList();
         if (casters.Count > 0) note.Add("施放者：" + Cut(string.Join("、", casters), 300));
+
+        foreach (var link in scene.Take(3))
+        {
+            var others = groups[link.Group].Where(s => s != stem).ToList();
+            note.Add(others.Count == 0 ? $"机关 {link.Group}，只有这一个部件。" : $"机关 {link.Group} 的部件，同一机关还有：{Cut(string.Join("、", others), 300)}。");
+            note.Add("在机关里的位置：" + Place(link));
+        }
+        if (scene.Count > 3) note.Add($"还用在另外 {scene.Count - 3} 处机关里。");
 
         SpawnAdvice advice;
         try { advice = SpawnAdvice.FromEffect(tables.Data(path)); }
@@ -51,9 +62,19 @@ internal static class PresetMaker
             var others = sizes.Skip(1).Select(s => Describe(s.Key.Shape, s.Key.Range, s.Key.Width)).Where(d => d != "").Distinct().ToList();
             if (others.Count > 0) note.Add("这场里还用过：" + Cut(string.Join("、", others), 300));
         }
+        else if (advice.Spawn == PresetSpawn.Ground && scene.Count > 0 && scene[0] is var l && l.ScaleX != 1 && l.ScaleX == l.ScaleY && l.ScaleX == l.ScaleZ)
+            size = EffectSize.Valid(l.ScaleX);
         else if (same.Any(e => e.Kind is EffectList.Motion or EffectList.Casting) && advice.Spawn == PresetSpawn.Self)
             note.Add("怪物动作里的特效：挂在自己身上时，位置和大小可能和实战不同。");
         return new(path, name, string.Join("\n", note), EffectPreset.SpawnName(advice.Spawn), size, width);
+    }
+
+    private static string Stem(string path) => Path.GetFileNameWithoutExtension(path);
+
+    private static string Place(SceneLink l)
+    {
+        string where = l is { X: 0, Y: 0, Z: 0 } ? "正中心" : FormattableString.Invariant($"偏离中心 X {l.X:0.##}、高 {l.Y:0.##}、Z {l.Z:0.##} 米");
+        return where + (l is { ScaleX: 1, ScaleY: 1, ScaleZ: 1 } ? "，原始大小。" : FormattableString.Invariant($"，放大 {l.ScaleX:0.##} × {l.ScaleY:0.##} × {l.ScaleZ:0.##} 倍。"));
     }
 
     // What to fill in for the recorder to play this skill's size, given the shape it takes the marker for.

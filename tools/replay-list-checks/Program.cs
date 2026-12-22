@@ -33,6 +33,9 @@ foreach (var (cast, spawn, control, result) in new (ushort, ushort, ushort, usho
         for (uint i = 0; i < 4; i++) { Cast(start + 5000 + i * 5000, Boss, 7, 5); Result(start + 9900 + i * 5000, Boss, 7, Player); }
         Cast(start + 6000, Pet, 7, 5); Cast(start + 6000, PetsPet, 7, 5);
         Result(start + 30000, Boss, 8, Player);
+        Scene(start + 3000, 1, 2); Scene(start + 6000, 4, 2); Scene(start + 9000, 4, 2); Scene(start + 12000, 1, 3);
+        made.Add((ushort)(cast + 1), 64, start + 4000, Boss, b => { b[1] = 7; U32(b, 4, 2015000); U16(b, 34, 32767); BinaryPrimitives.WriteSingleLittleEndian(b[52..], 98.84f); BinaryPrimitives.WriteSingleLittleEndian(b[60..], 81); });
+        made.Add((ushort)(cast + 2), 16, start + 3000, Player, b => U32(b, 0, 7));
         Control(start + 1000, 20, 0, 0); Control(start + 1100, 21, 0, 0);
         Control(start + 2000, 34, 3, 0); made.Add(control, 24, start + 2000, Player, b => { U16(b, 0, 34); U32(b, 4, 3); }); Control(start + 3000, 35, 0, 4);
     }
@@ -40,6 +43,11 @@ foreach (var (cast, spawn, control, result) in new (ushort, ushort, ushort, usho
     var map = PacketMap.Find(replay, new Fake());
     Check(map.Cast == cast && map.Spawn == spawn && map.Control == control && map.Results.SetEquals([result]), "按内容认出每种记录");
     var report = EffectList.Read(replay, new Fake());
+    Check(map.Scene == cast + 3 && map.Object == cast + 1, "按内容认出场地机关和场景物件");
+    var pillar = report.Effects.Single(e => e.Path == "bg/a/pillar.avfx");
+    Check(pillar.Kind == EffectList.Scene && pillar.Uses.Count == 6 && pillar.Uses[0] is { Attempt: 1, Seconds: 3, X: 100, Z: 92, Angle: null }, "亮起再熄灭只算一次，位置来自场景");
+    Check(pillar.Scene.Single() is { Group: "b1", Parts: 2 } && report.Effects.Single(e => e.Path == "bg/a/glow.avfx").Scene.Single() is { Y: 1.5, ScaleX: 2 }, "同一机关的部件连在一起");
+    Check(report.Effects.Single(e => e.Path == "bg/a/object.avfx").Uses[0] is { Seconds: 4, X: 98.8, Z: 81, Angle: 0 }, "场景物件带位置");
     Check(report.Complete && report.Problems.Length == 0, "完整的录像没有警告：" + string.Join(" ", report.Problems));
     Check(report.Attempts.Length == 2 && report.Attempts[0].Pull == 10 && report.Attempts[1].Pull == 70, "分出两次开怪");
     var area = report.Effects.Single(e => e.Kind == EffectList.Area);
@@ -55,6 +63,7 @@ foreach (var (cast, spawn, control, result) in new (ushort, ushort, ushort, usho
     var cut = made.Bytes()[..^5];
     Check(!new ReplayFile(cut).Complete && EffectList.Read(new ReplayFile(cut), new Fake()).Problems.Any(p => p.Contains("不完整")), "断开的录像会说明");
 
+    void Scene(uint ms, ushort state, byte part) => made.Add((ushort)(cast + 3), 16, ms, Player, b => { U32(b, 0, 0x80037000); U16(b, 4, state); b[8] = part; });
     void Spawn(uint ms, uint id, uint owner) => made.Add(spawn, 656, ms, id, b => { U32(b, 64, 1000); U32(b, 68, 2000); U32(b, 84, owner); U16(b, 112, 333); });
     void Cast(uint ms, uint id, ushort action, float seconds) => made.Add(cast, 32, ms, id, b =>
     { U16(b, 0, action); BinaryPrimitives.WriteSingleLittleEndian(b[8..], seconds); U16(b, 24, Place(100)); U16(b, 28, Place(90)); });
@@ -65,7 +74,7 @@ foreach (var (cast, spawn, control, result) in new (ushort, ushort, ushort, usho
 // Nothing to recognise: say so, and do not guess.
 var empty = new Made(); empty.Add(1, 40, 5, Boss, _ => { });
 var nothing = EffectList.Read(new ReplayFile(empty.Bytes()), new Fake());
-Check(nothing.Effects.Length == 0 && nothing.Problems.Length == 3 && nothing.Attempts.Length == 1, "认不出时说明原因，不猜");
+Check(nothing.Effects.Length == 0 && nothing.Problems.Length == 4 && nothing.Attempts.Length == 1, "认不出时说明原因，不猜");
 bool refused = false;
 try { _ = new ReplayFile(new byte[2000]); } catch (InvalidDataException) { refused = true; }
 Check(refused, "不是录像的文件被拒绝");
@@ -91,6 +100,10 @@ Check(two[1].Preset == two[2].Preset && two[1].Preset!.Path == "vfx/x/b.avfx" &&
 var shared = Made2("vfx/x/e.avfx", EffectList.Casting, [.. Enumerable.Range(1, 5).Select(i => ((uint)i, "技能" + i, 1, 0, 0, 1))]);
 PresetMaker.Fill(new(1, true, [], [shared], []), new Fake(), "来源");
 Check(shared.Preset!.Name == "通用读条 e", "很多技能共用的特效不用某一个技能的名字");
+var parts = new[] { Made2("bg/a/pillar.avfx", EffectList.Scene), Made2("bg/a/glow.avfx", EffectList.Scene) };
+parts[0].Scene.Add(new("b1", 2, 0, 0, 0, 1, 1, 1)); parts[1].Scene.Add(new("b1", 2, 0, 1.5, 0, 2, 2, 2));
+PresetMaker.Fill(new(1, true, [], parts, []), new Fake(), "来源");
+Check(parts[0].Preset is { Name: "场地机关 b1 · pillar" } p0 && p0.Note.Contains("还有：glow") && p0.Note.Contains("正中心，原始大小") && parts[1].Preset!.Note.Contains("高 1.5") && parts[1].Preset!.Note.Contains("放大 2 × 2 × 2 倍") && parts[1].Preset!.Size == 2 && parts[0].Preset!.Size == null, "预设写明同一机关的部件、位置和大小");
 string temp = Directory.CreateTempSubdirectory("replay-list-").FullName;
 try
 {
@@ -125,7 +138,12 @@ sealed class Fake : IGameTables
     public string? Tether(uint id) => id == 4 ? "tether4" : null;
     public IReadOnlyList<string>? AnimationEffects(string timeline, string? skeleton) => timeline == "move8" ? ["instant"] : timeline == "move" ? ["motion"] : null;
     public bool Exists(string path) => true;
-    public byte[] Data(string path) => throw new InvalidDataException();
+    // Scene effects hang on nobody; the others cannot be read here.
+    public byte[] Data(string path) => path.StartsWith("bg/") ? [0x58, 0x46, 0x56, 0x41, 0, 0, 0, 0] : throw new InvalidDataException();
+    public uint? SceneDirector(ushort duty) => duty == 5 ? 0x80037000 : null;
+    public (SceneGroup Group, double X, double Z)? ScenePart(ushort duty, int part) => part is 2 or 3
+        ? (new("b1", [new("bg/a/pillar.avfx", 0, 0, 0, 1, 1, 1), new("bg/a/glow.avfx", 0, 1.5, 0, 2, 2, 2)]), 100, 92) : null;
+    public SceneGroup? ObjectGroup(uint id) => id == 2015000 ? new("b2", [new("bg/a/object.avfx", 0, 0, 0, 1, 1, 1)]) : null;
     public MarkerInfo? Marker(string path) => path.StartsWith("vfx/omen/") ? new(MarkerShape.Line, [], false) : null;
 }
 
