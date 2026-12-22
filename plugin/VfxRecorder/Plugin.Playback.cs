@@ -54,7 +54,8 @@ public sealed partial class Plugin
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(advice.Reason + "\n\n脚下：放在角色站的位置。自身：挂在自己角色身上。目标：挂在当前选中的目标身上。自己 → 目标：连线专用，从自己连到选中的目标。\n" +
                 "没有记录时按推荐播放，播放成功后自动记进预设；在 VFXEditor 里播放过的，照那里的方式记下。随时可以改选。");
-        if (spawn == PresetSpawn.Link) WrappedPresetText("连线从自己连到选中的目标。从验证到录制都保持选中同一个目标。连线通常不会自己消失，看完点「停止」。");
+        if (spawn == PresetSpawn.Link) WrappedPresetText("连线从自己连到终点，从验证到录制不要换终点。连线通常不会自己消失，看完点「停止」。");
+        if (spawn == PresetSpawn.Link) DrawStandin(busy);
         bool usable = playError == null && editorSeen;
         ImGui.BeginDisabled(!usable || PlaybackBlocked);
         if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn);
@@ -186,9 +187,19 @@ public sealed partial class Plugin
         {
             // The game gets this path directly: a missing file must not reach it.
             if (!presetData.FileExists(path)) throw new InvalidOperationException("游戏里没有这个特效文件。");
-            var (from, to) = (verificationObjects.LocalPlayer, targets.Target);
-            editor.PlayLink(path, from?.Address ?? 0, to?.Address ?? 0);
-            linkEnds = ((from!.GameObjectId, from.Address), (to!.GameObjectId, to.Address));
+            var from = verificationObjects.LocalPlayer;
+            if (standin.Exists)
+            {
+                if (!standin.Shown || !standin.Alive) throw new InvalidOperationException("替身还在载入，请稍等再播放。");
+                editor.PlayLink(path, from?.Address ?? 0, standin.Address);
+                linkEnds = ((from!.GameObjectId, from.Address), (0, standin.Address, true));
+            }
+            else
+            {
+                var to = targets.Target;
+                editor.PlayLink(path, from?.Address ?? 0, to?.Address ?? 0);
+                linkEnds = ((from!.GameObjectId, from.Address), (to!.GameObjectId, to.Address, false));
+            }
         }
         else editor.Play(path, spawn);
         var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
@@ -220,28 +231,32 @@ public sealed partial class Plugin
 
     // The two characters of a tether on screen. The effect refers to both, so it goes before either
     // is gone: checked every frame, and not kept over a change of area.
-    private ((ulong Id, nint Address) From, (ulong Id, nint Address) To)? linkEnds;
+    private ((ulong Id, nint Address) From, (ulong Id, nint Address, bool Standin) To)? linkEnds;
 
     // Nobody watches the two characters once this plugin is gone.
     private void ClearLinkOnUnload()
     {
-        if (linkEnds == null || framework.IsFrameworkUnloading) return;
-        linkEnds = null;
-        void Clear() => Editor()?.ClearLinks();
+        if (linkEnds == null && !standin.Exists || framework.IsFrameworkUnloading) return;
+        void Clear()
+        {
+            linkEnds = null;
+            Editor()?.ClearLinks();
+            standin.Remove();
+        }
         try
         {
             if (framework.IsInFrameworkUpdateThread) Clear();
             else framework.RunOnFrameworkThread(Clear).Wait(TimeSpan.FromSeconds(1));
         }
-        catch (Exception error) { log.Warning(error, "Could not remove the tether"); }
+        catch (Exception error) { log.Warning(error, "Could not remove the tether or its stand-in"); }
     }
 
     private void GuardLink(VfxEditorPlayback editor)
     {
         if (linkEnds is not { } ends) return;
-        bool Here((ulong Id, nint Address) end) => verificationObjects.SearchById(end.Id)?.Address == end.Address;
+        bool Here(ulong id, nint address) => verificationObjects.SearchById(id)?.Address == address;
         if (client.IsLoggedIn && !condition[ConditionFlag.BetweenAreas] && !condition[ConditionFlag.BetweenAreas51] &&
-            Here(ends.From) && Here(ends.To))
+            Here(ends.From.Id, ends.From.Address) && (ends.To.Standin ? standin.Alive && standin.Address == ends.To.Address : Here(ends.To.Id, ends.To.Address)))
         {
             if (!editor.Spawned().Any(s => s.Spawn == null)) linkEnds = null;   // stopped or ended
             return;
@@ -301,7 +316,7 @@ public sealed partial class Plugin
 
     // A take that plays its own tether needs the target from the start.
     private string? TetherProblem(EffectPreset preset) =>
-        shortcutSettings.PlayOnRecord && CanPlay && !Looping && linkEnds == null && SpawnFor(preset) == PresetSpawn.Link &&
+        shortcutSettings.PlayOnRecord && CanPlay && !Looping && linkEnds == null && SpawnFor(preset) == PresetSpawn.Link && !standin.Exists &&
         (targets.Target is not { } target || target.Address == verificationObjects.LocalPlayer?.Address)
-            ? "连线要先选中自己以外的一个目标，再开始录制。" : null;
+            ? "连线要先选中自己以外的一个目标，或放一个替身，再开始录制。" : null;
 }

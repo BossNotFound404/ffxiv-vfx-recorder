@@ -13,7 +13,7 @@
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="Dalamud;Dalamud.Bindings.ImGui;Lumina">
+    <Reference Include="Dalamud;Dalamud.Bindings.ImGui;FFXIVClientStructs;InteropGenerator.Runtime;Lumina;Lumina.Excel">
       <HintPath>$(DalamudLibPath)\%(Identity).dll</HintPath>
       <Private>false</Private>
     </Reference>

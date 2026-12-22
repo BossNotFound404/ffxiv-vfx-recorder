@@ -89,6 +89,7 @@ public sealed partial class Plugin : IDalamudPlugin
         });
         pi.UiBuilder.Draw += Draw;
         pi.UiBuilder.OpenMainUi += Show;
+        RegisterStandin();
         framework.Update += Update;
     }
 
@@ -413,6 +414,7 @@ public sealed partial class Plugin : IDalamudPlugin
         UpdateReview();
         UpdateSavedDrawReview();
         UpdateEditorGround();
+        UpdateStandin();
         UpdatePlayback();
         if (job is not { Work.IsCompleted: true } done) return;
         job = null;
@@ -503,6 +505,7 @@ public sealed partial class Plugin : IDalamudPlugin
         pi.UiBuilder.OpenMainUi -= Show;
         framework.Update -= Update;
         ClearLinkOnUnload();
+        standinLeaving?.UnregisterAction();
         commands.RemoveHandler("/vfxrec");
         sceneProvider.UnregisterFunc();
         busyProvider.UnregisterFunc();
