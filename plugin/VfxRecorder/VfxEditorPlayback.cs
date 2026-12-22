@@ -124,7 +124,7 @@ internal sealed class VfxEditorPlayback
     internal void Resize(object key, EffectScale scale)
     {
         if (!CanResize || !spawned.Contains(key)) return;
-        scaleEffect!.Invoke(key, [new System.Numerics.Vector3((float)scale.Ground, (float)scale.Height, (float)scale.Ground)]);
+        scaleEffect!.Invoke(key, [new System.Numerics.Vector3((float)scale.X, (float)scale.Y, (float)scale.Z)]);
         updateEffect!.Invoke(key, null);
     }
 

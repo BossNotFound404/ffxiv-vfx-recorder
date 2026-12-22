@@ -78,12 +78,20 @@ internal static class PlaybackChecks
         var preset = library.Presets.Single(p => p.Path == path);
         Require(preset.KnownSpawn == null, "新预设还没有记录播放位置。");
         // M2: the size, metres for an area marker.
-        Require(EffectSize.Ranges([(5, 2), (5, 5), (3, 2), (3, 2), (3, 7), (0, 2)]) is [(3, 3), (5, 2)], "应按使用次数排列技能范围。");
-        Require(EffectSize.Ranges([(40, 12), (40, 4), (5, 2)]).Length == 0 && EffectSize.Ranges([]).Length == 0, "直线类不应推荐半径。");
-        Require(EffectSize.Valid(0) == null && EffectSize.Valid(double.NaN) == null && EffectSize.Valid(101) == null && EffectSize.Valid(5.004) == 5, "特效大小的范围检查错误。");
-        library.SetSize(path, 8, 2.5);
+        var round = EffectSize.Read([(5, 2, 0), (5, 5, 0), (3, 2, 0), (3, 2, 0), (3, 7, 0), (0, 2, 0)], false);
+        Require(round is { Shape: MarkerShape.Round, Usual: [{ Range: 3, Actions: 3 }, { Range: 5, Actions: 2 }] }, "应按使用次数排列技能范围。");
+        var line = EffectSize.Read([(40, 12, 6), (40, 4, 6), (40, 12, 10), (9, 8, 4), (5, 2, 0), (30, 12, 0)], false);
+        Require(line is { Shape: MarkerShape.Line, Usual: [{ Range: 40, Width: 6, Actions: 2 }, { Range: 40, Width: 10 }] }, "直线应推荐长和宽，不计冲锋和没有宽度的。");
+        Require(EffectSize.Read([(40, 11, 6)], false) is { Shape: MarkerShape.Cross, Usual.Length: 0 } && EffectSize.Read([], true) is { Shape: MarkerShape.Round, Usual.Length: 0, FreeHeight: true }, "十字和没有技能的提示不应有推荐。");
+        Require(EffectSize.For(EffectSize.Read([(80, 12, 5)], true), null, null, null).Scale == new EffectScale(2.5, 1, 80), "土魔剑应为 2.5 / 1 / 80。");
+        Require(EffectSize.For(line, 1, null, null) == new EffectDimensions(40, 6, 1), "只有长度的旧直线预设应改用推荐值。");
+        Require(EffectSize.For(line, 20, 4, 3).Scale == new EffectScale(2, 3, 20), "填过的长宽高应照用。");
+        Require(EffectSize.For(round, null, null, null).Scale == new EffectScale(3, 1, 3), "范围提示的高度默认应为 1 倍。");
+        Require(EffectSize.For(null, 2, null, null).Scale == new EffectScale(2, 2, 2) && EffectSize.For(null, null, null, null).Scale == EffectScale.One, "其他特效应整体放大。");
+        Require(EffectSize.Valid(0) == null && EffectSize.Valid(double.NaN) == null && EffectSize.Valid(201) == null && EffectSize.Valid(5.004) == 5, "特效大小的范围检查错误。");
+        library.SetSize(path, 8, 4, 2.5);
         library.SavePreset(path, "头顶标记", "", PresetLibrary.DefaultGroup);
-        Require(new PresetLibrary(Path.Combine(directory, "播放位置")).Presets.Single(p => p.Path == path) is { Size: 8, Height: 2.5 }, "大小应记进预设，编辑时不丢。");
+        Require(new PresetLibrary(Path.Combine(directory, "播放位置")).Presets.Single(p => p.Path == path) is { Size: 8, Width: 4, Height: 2.5 }, "大小应记进预设，编辑时不丢。");
         library.SetSpawn(path, PresetSpawn.Link);
         Require(library.Presets.Single(p => p.Path == path) is { Spawn: "link", KnownSpawn: PresetSpawn.Link }, "「自己 → 目标」应能记进预设。");
         library.SetSpawn(path, PresetSpawn.Target);
@@ -96,15 +104,16 @@ internal static class PlaybackChecks
         library.ExportFile(file, [path], [PresetLibrary.DefaultGroup]);
         var shared = JsonNode.Parse(File.ReadAllText(file))!["presets"]!.AsArray().Single()!;
         Require((string?)shared["spawn"] == "target", "分享文件应带上播放位置。");
-        Require((double?)shared["size"] == 8 && (double?)shared["height"] == 2.5, "分享文件应带上大小。");
+        Require((double?)shared["size"] == 8 && (double?)shared["width"] == 4 && (double?)shared["height"] == 2.5, "分享文件应带上大小。");
         shared["spawn"] = "sideways";
         var pack = JsonNode.Parse(File.ReadAllText(file))!;
         pack["presets"]![0]!["spawn"] = "sideways";
         pack["presets"]![0]!["size"] = -3;
+        pack["presets"]![0]!["width"] = 999;
         File.WriteAllText(file, pack.ToJsonString());
         var other = new PresetLibrary(Path.Combine(directory, "接收播放位置"));
         other.ImportFile(file);
-        Require(other.Presets.Single(p => p.Path == path)is { KnownSpawn: null, Size: null }, "无法识别的播放位置和大小应当作未知。");
+        Require(other.Presets.Single(p => p.Path == path)is { KnownSpawn: null, Size: null, Width: null }, "无法识别的播放位置和大小应当作未知。");
 
         // The adapter binds by member shape, plays each way, sees what VFXEditor shows and clears it.
         var editor = VfxEditorPlayback.Bind(typeof(VfxEditor.Spawn.VfxSpawn).Assembly);
@@ -164,10 +173,10 @@ internal static class PlaybackChecks
         vfxs.Add(types[0] == typeof(nint) ? (object)(nint)1 : effect, entry);
         Require(editor.IsActive && editor.Spawned() is [{ Path: PresetLibrary.FanPath, Spawn: PresetSpawn.Self }],
             "读不出已安装的 VFXEditor 的预览列表。");
-        if (editor.CanResize) editor.Resize(effect, new(5, 1));   // listed, without a game object: its own code returns at once
+        if (editor.CanResize) editor.Resize(effect, new(5, 1, 5));   // listed, without a game object: its own code returns at once
         vfxs.Clear();
         Require(editor.CanResize, "已安装的 VFXEditor 应能调整大小。");
-        editor.Resize(effect, new(5, 1));   // no longer listed: must not reach the game
+        editor.Resize(effect, new(5, 1, 5));   // no longer listed: must not reach the game
         Require(editor.CanLink, "已安装的 VFXEditor 应支持「自己 → 目标」。");
         foreach (var (from, to) in new (nint, nint)[] { (0, 1), (1, 0), (1, 1) })
             try { editor.PlayLink("vfx/a.avfx", from, to); throw new Exception("缺少目标时不应播放。"); }

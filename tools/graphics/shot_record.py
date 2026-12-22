@@ -195,9 +195,17 @@ def build(index, capture, report):
         ground["heightMetres"] = float(np.linalg.norm(_apply(from_pixel, middle[3]) - _apply(from_pixel, middle[2])))
 
     # What the effect itself says goes before what was asked for. An area marker is one metre at 1.
-    size, height, seen_object = raw["effect"].get("size"), None, sample.get("effect")
+    # A line is one metre long and one to each side at 1; its size is no single number.
+    size, tall, across, seen_object = raw["effect"].get("size"), None, raw["effect"].get("width"), sample.get("effect")
+    length = size if across is not None else None
     if seen_object and None not in seen_object["scale"]:
-        size, height = seen_object["scale"][0], seen_object["scale"][1]
+        x, tall, z = seen_object["scale"]
+        if across is None:
+            size = x
+        else:
+            across, length = 2 * x, z
+    if across is not None:
+        size = None
     marker = any(i.get("sheet") == "Omen" for i in raw["effect"].get("ids") or [])
 
     forward = camera.forward()
@@ -207,7 +215,8 @@ def build(index, capture, report):
         "schema": SCHEMA,
         "units": {"length": "metre (one game unit, 米)", "angle": "degree", "axes": "x east, y up, z south"},
         "effect": {**{k: raw["effect"].get(k) for k in ("path", "sha256", "spawn", "ids")}, "origin": origin,
-                   "playedSize": size, "playedHeight": height, "radiusMetres": size if marker else None,
+                   "playedSize": size, "playedHeight": tall, "radiusMetres": size if marker else None,
+                   "lengthMetres": length, "widthMetres": across,
                    "headingDegrees": None if heading is None else math.degrees(heading), "originFrom": source, "object": sample.get("effect")},
         "link": _link(sample) if spawn == "link" and sample.get("end") else None,
         "camera": {"fixed": fixed, "movedPixels": moved, "position": center, "fromOrigin": center - np.array(origin),
@@ -242,6 +251,8 @@ def summary(record):
         parts.append(f"画面中部宽 {ground['widthMetres']:.1f} 米")
     if record["effect"]["radiusMetres"]:
         parts.append(f"范围半径 {record['effect']['radiusMetres']:g} 米")
+    if record["effect"]["lengthMetres"]:
+        parts.append(f"范围长 {record['effect']['lengthMetres']:g} × 宽 {record['effect']['widthMetres']:g} 米")
     if link:
         parts.append(f"连线 {link['distance']:.1f} 米")
     if not camera["fixed"]:

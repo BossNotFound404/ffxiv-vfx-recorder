@@ -87,9 +87,9 @@ class ExportTests(unittest.TestCase):
         return {"qpc": qpc, "camera": {"position": real.position.tolist(), "lookAt": [0, 0, 0], "viewProjection": flat, "view": flat, "projection": flat,
                                        "fov": FOV, "aspect": 16 / 9, "near": 0.1, "distance": 20, "dirH": 0, "dirV": -1.5},
                 "player": actor("player", player), "end": end and actor("standin", end),
-                "effect": effect and {"position": list(effect), "rotation": [0, 0, 0, 1], "scale": [more.get("scale", 1)] * 3}}
+                "effect": effect and {"position": list(effect), "rotation": [0, 0, 0, 1], "scale": list(more.get("scale", (1, 1, 1)))}}
 
-    def export(self, samples, spawn="ground", anchors=None, token="fixture-07", real=None):
+    def export(self, samples, spawn="ground", anchors=None, token="fixture-07", real=None, **asked):
         self.generic()
         self.label()
         real = real or self.top
@@ -97,7 +97,7 @@ class ExportTests(unittest.TestCase):
         points = anchors if anchors is not None else [{"world": list(p), "screen": (real.pixel(p) * 2).tolist()} for p in ((100, 0, 50), (103, 0, 52), (98, 2, 49))]
         shot_record.raw_path(self.index).write_text(json.dumps({
             "schema": shot_record.RAW_SCHEMA, "requestToken": token, "viewport": [64, 36], "anchors": points, "samples": samples,
-            "effect": {"path": "vfx/omen/eff/a.avfx", "sha256": "ab", "spawn": spawn, "ids": [{"sheet": "Omen", "row": 120}]},
+            "effect": {"path": "vfx/omen/eff/a.avfx", "sha256": "ab", "spawn": spawn, "ids": [{"sheet": "Omen", "row": 120}], **asked},
             "place": {"gameBuild": "2026.12.01", "territory": 448}}), encoding="utf-8")
         self.out = self.root / "素材库" / "组" / test_s9.NAME
         report = tool.export_paced(self.index, self.out, formats=["exr"])
@@ -128,13 +128,25 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(shot["time"]["firstVisibleFrame"], 1)
 
     def test_the_size_it_was_played_at(self):
-        _, shot = self.export([self.sample(0, self.top, effect=(100, 0, 50), scale=5)])
+        _, shot = self.export([self.sample(0, self.top, effect=(100, 0, 50), scale=(5, 1, 5))])
         self.assertEqual((shot["effect"]["playedSize"], shot["effect"]["radiusMetres"]), (5, 5))
         self.assertIn("范围半径 5 米", shot["summary"])
+        self.assertEqual((shot["effect"]["playedHeight"], shot["picture"]), (1, {"width": 32, "height": 18}))
         self.tearDownExport()
         _, shot = self.export([self.sample(0, self.top)])
         self.assertIsNone(shot["effect"]["playedSize"])
         self.assertNotIn("范围半径", shot["summary"])
+
+    def test_a_line_has_a_length_and_a_width(self):
+        _, shot = self.export([self.sample(0, self.top, effect=(100, 0, 50), scale=(2.5, 1, 80))], size=40, width=10)
+        effect = shot["effect"]
+        self.assertEqual((effect["lengthMetres"], effect["widthMetres"], effect["radiusMetres"], effect["playedSize"]), (80, 5, None, None))
+        self.assertIn("范围长 80 × 宽 5 米", shot["summary"])
+        self.assertNotIn("半径", shot["summary"])
+        self.assertEqual(shot["picture"], {"width": 32, "height": 18})
+        self.tearDownExport()
+        _, shot = self.export([self.sample(0, self.top)], size=40, width=10)      # the effect itself was not seen
+        self.assertEqual((shot["effect"]["lengthMetres"], shot["effect"]["widthMetres"]), (40, 10))
 
     def test_the_size_of_the_picture_does_not_change_the_metres(self):
         _, small = self.export([self.sample(0, self.top)])

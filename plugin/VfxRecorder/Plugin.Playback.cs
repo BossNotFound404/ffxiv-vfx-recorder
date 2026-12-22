@@ -229,7 +229,12 @@ public sealed partial class Plugin
         // It worked this way: the preset keeps it, also when it is shared.
         if (pickedPreset is { KnownSpawn: null } preset && preset.Path == path)
             SetPresetSpawn(preset, spawn, $"已把播放位置「{EffectPreset.SpawnLabel(spawn)}」记进预设。");
-        if (editor.CanResize && spawn != PresetSpawn.Link && pickedPreset is { Size: null } sized && sized.Path == path && IsAreaMarker(path)) SetSize(sized, size.Ground, sized.Height);
+        if (editor.CanResize && spawn != PresetSpawn.Link && pickedPreset is { } sized && sized.Path == path && MarkerOf(path) is { } marker &&
+            (sized.Size == null || marker.HasWidth && sized.Width == null))
+        {
+            var played = DimensionsFor(sized);
+            SetSize(sized, played.Size, played.Width, sized.Height);
+        }
     }
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SpawnAdvice> spawnAdvice = new();

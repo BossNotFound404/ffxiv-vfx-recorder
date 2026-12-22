@@ -26,6 +26,8 @@ internal sealed record EffectPreset(string Path, string Name, string Note, strin
 
     // M2: played this large; metres of radius for an area marker, a factor for anything else.
     public double? Size { get; init; }
+    // Of a line, whose size is its length.
+    public double? Width { get; init; }
     // Upwards, when that is not the same.
     public double? Height { get; init; }
 
@@ -133,7 +135,7 @@ internal sealed class PresetLibrary
             throw new InvalidDataException($"备注最多 {MaxNoteLength} 个字符，可换行。");
         return new(NormalizePath(p.Path), Label(p.Name, MaxNameLength, "预设名称"), note,
             Label(p.Group, MaxGroupLength, "分组名称")) { Spawn = EffectPreset.ParseSpawn(p.Spawn) is { } s ? EffectPreset.SpawnName(s) : null,
-            Size = EffectSize.Valid(p.Size), Height = EffectSize.Valid(p.Height) };
+            Size = EffectSize.Valid(p.Size), Width = EffectSize.Valid(p.Width), Height = EffectSize.Valid(p.Height) };
     }
 
     private static string? FindGroup(Document doc, string name) => doc.Groups.Find(g => GroupComparer.Equals(g, name));
@@ -161,7 +163,7 @@ internal sealed class PresetLibrary
             var items = new List<EffectPreset>(state.Presets);
             int index = items.FindIndex(p => p.Path == item.Path);
             if (index < 0) items.Add(item);
-            else items[index] = item with { Spawn = items[index].Spawn, Size = items[index].Size, Height = items[index].Height };   // the form does not show it (S10)
+            else items[index] = item with { Spawn = items[index].Spawn, Size = items[index].Size, Width = items[index].Width, Height = items[index].Height };   // the form does not show it (S10)
             Commit(state with { Presets = items, SelectedPath = select || state.SelectedPath == "" ? item.Path : state.SelectedPath });
         }
     }
@@ -181,7 +183,7 @@ internal sealed class PresetLibrary
         }
     }
 
-    internal void SetSize(string path, double size, double? height)
+    internal void SetSize(string path, double size, double? width, double? height)
     {
         string key = NormalizePath(path);
         double valid = EffectSize.Valid(size) ?? throw new InvalidDataException("特效大小无效。");
@@ -190,9 +192,9 @@ internal sealed class PresetLibrary
             var items = new List<EffectPreset>(state.Presets);
             int index = items.FindIndex(p => p.Path == key);
             if (index < 0) throw new InvalidDataException("找不到该预设。");
-            double? tall = EffectSize.Valid(height);
-            if (items[index].Size == valid && items[index].Height == tall) return;
-            items[index] = items[index] with { Size = valid, Height = tall };
+            double? wide = EffectSize.Valid(width), tall = EffectSize.Valid(height);
+            if (items[index].Size == valid && items[index].Width == wide && items[index].Height == tall) return;
+            items[index] = items[index] with { Size = valid, Width = wide, Height = tall };
             Commit(state with { Presets = items });
         }
     }

@@ -13,7 +13,7 @@ internal sealed record ShotCamera(Vector3 Position, Vector3 LookAt, float[] View
 internal sealed record ShotActor(string Kind, Vector3 Position, float Rotation, float Radius);
 internal sealed record ShotEffect(Vector3 Position, Quaternion Rotation, Vector3 Scale);
 internal sealed record ShotAnchor(Vector3 World, Vector2 Screen);
-internal sealed record ShotSubject(string Path, string AssetSha256, string? Spawn, (string Sheet, uint Row)[] Ids, double? Size = null);
+internal sealed record ShotSubject(string Path, string AssetSha256, string? Spawn, (string Sheet, uint Row)[] Ids, EffectDimensions? Size = null);
 internal sealed record ShotPlace(string GameBuild, uint Territory, uint Map, string Recorder, string? Studio, string? Editor);
 
 internal sealed class ShotLog(ShotSubject subject, ShotPlace place)
@@ -73,7 +73,7 @@ internal sealed class ShotLog(ShotSubject subject, ShotPlace place)
             head = JsonSerializer.Serialize(new
             {
                 schema = Schema, requestToken,
-                effect = new { path = subject.Path, sha256 = subject.AssetSha256, spawn = subject.Spawn, size = subject.Size, ids = subject.Ids.Select(i => new { sheet = i.Sheet, row = i.Row }) },
+                effect = new { path = subject.Path, sha256 = subject.AssetSha256, spawn = subject.Spawn, size = subject.Size?.Size, width = subject.Size?.Width, ids = subject.Ids.Select(i => new { sheet = i.Sheet, row = i.Row }) },
                 place = new { gameBuild = place.GameBuild, territory = place.Territory, map = place.Map, recorder = place.Recorder, studio = place.Studio, editor = place.Editor },
                 viewport = new[] { N(viewport.X), N(viewport.Y) },
                 anchors = anchors.Select(a => new { world = V(a.World), screen = new[] { N(a.Screen.X), N(a.Screen.Y) } }),
