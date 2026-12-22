@@ -66,6 +66,12 @@ public sealed partial class Plugin
             WrappedPresetText(MarkerOf(preset.Path) == null ? "挂在角色身上的特效按原始大小播放。"
                 : "挂在角色身上时不能调整大小，这个范围提示会按很小的原始大小播放。要按实战大小播放，请选「脚下」。");
         EffectScale size = ScaleFor(preset);
+        if (floorNotice is { } floor && floor.Path == preset.Path)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f));
+            WrappedPresetText(floor.Text);
+            ImGui.PopStyleColor();
+        }
         bool usable = playError == null && editorSeen;
         ImGui.BeginDisabled(!usable || PlaybackBlocked);
         if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn, size);
@@ -123,6 +129,7 @@ public sealed partial class Plugin
             Environment.TickCount64 - playCheckedTicks > 500;
         if (!due) return;
         playCheckedTicks = Environment.TickCount64;
+        CheckFloor();
         var editor = Editor();
         if (verifyAfterStop is { } waiting && Environment.TickCount64 >= waiting.At)
         {

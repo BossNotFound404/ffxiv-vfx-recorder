@@ -70,6 +70,14 @@ internal static class PlaybackChecks
             "连线应推荐「自己 → 目标」。");
         Require(SpawnAdvice.FromPath("vfx/omen/eff/a.avfx").Spawn == PresetSpawn.Ground &&
                 SpawnAdvice.FromPath(PresetLibrary.FanPath).Spawn == PresetSpawn.Self, "读不到文件时的推荐错误。");
+        byte[] particle(int value) => Chunk("Ptcl", Chunk("LpSt", new byte[4]), Chunk("PrVT", BitConverter.GetBytes(value)));
+        bool paints(params int[] kinds) => SpawnAdvice.FromEffect(Chunk("AVFX", [.. kinds.Select(particle), Chunk("Bind", kind(0), start)])) is { Spawn: PresetSpawn.Self, PaintsFloor: true };
+        Require(paints(5, 10) && paints(11, 8) && !paints(1, 2, 5, 8) && !paints() && !SpawnAdvice.FromPath(PresetLibrary.FanPath).PaintsFloor, "应只认出带贴花的特效。");
+        Require(FloorAdvice.Warning(true, 100, 0) is { } high && high.Contains("高出地板 100 米") && FloorAdvice.Warning(true, -3.5f, 0) is { } low && low.Contains("低于地板 3.5 米"),
+            "离地板太远时应提醒。");
+        Require(FloorAdvice.Warning(false, 100, 0) == null && FloorAdvice.Warning(true, 0.04f, 0) == null && FloorAdvice.Warning(true, 21, 20.5f) == null &&
+                FloorAdvice.Warning(true, 100, null) == null && FloorAdvice.Warning(true, null, 0) == null && FloorAdvice.Warning(true, float.NaN, 0) == null,
+            "没有贴花、站在地板上或不知道地板时不应提醒。");
         try { SpawnAdvice.FromEffect(new byte[12]); throw new InvalidOperationException("损坏的文件不应给出推荐。"); }
         catch (InvalidDataException) { }
         const string path = "vfx/lockon/eff/test.avfx";
