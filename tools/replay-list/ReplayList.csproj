@@ -17,6 +17,7 @@
     <Reference Include="Lumina;Lumina.Excel">
       <HintPath>$(DalamudLibPath)\%(Identity).dll</HintPath>
     </Reference>
+    <Compile Include="../../plugin/VfxRecorder/PresetLibrary.cs;../../plugin/VfxRecorder/SpawnAdvice.cs;../../plugin/VfxRecorder/EffectSize.cs" LinkBase="Recorder" />
     <EmbeddedResource Include="page.html" LogicalName="page.html" />
   </ItemGroup>
 </Project>

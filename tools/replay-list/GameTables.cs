@@ -5,6 +5,7 @@ using Lumina.Data;
 using Lumina.Data.Structs.Excel;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
+using VfxRecorder;
 
 namespace ReplayList;
 
@@ -16,6 +17,8 @@ internal sealed partial class GameTables : IGameTables
     private readonly Dictionary<string, IReadOnlyList<string>?> animations = new(StringComparer.Ordinal);
     private readonly Dictionary<uint, string> headMarkers, tethers;
     private readonly ExcelSheet<Lumina.Excel.Sheets.Action> actionSheet;
+    private ILookup<string, Omen>? omens;
+    private ILookup<uint, (int, int, int)>? omenUses;
 
     internal GameTables(string sqpack)
     {
@@ -65,6 +68,16 @@ internal sealed partial class GameTables : IGameTables
     public string? HeadMarker(uint id) => headMarkers.GetValueOrDefault(id);
     public string? Tether(uint id) => tethers.GetValueOrDefault(id);
     public bool Exists(string path) => game.FileExists(path);
+    public byte[] Data(string path) => game.GetFile(path)?.Data ?? throw new InvalidDataException("找不到特效文件。");
+
+    // As the recorder's Plugin.Size.cs reads it.
+    public MarkerInfo? Marker(string path)
+    {
+        omens ??= game.GetExcelSheet<Omen>()!.Where(o => !o.Path.IsEmpty).ToLookup(o => $"vfx/omen/eff/{o.Path.ExtractText()}.avfx".ToLowerInvariant());
+        omenUses ??= actionSheet.Where(a => a.Omen.RowId != 0).ToLookup(a => a.Omen.RowId, a => ((int)a.EffectRange, (int)a.CastType, (int)a.XAxisModifier));
+        var rows = omens[path].ToList();
+        return rows.Count == 0 ? null : EffectSize.Read(rows.SelectMany(r => omenUses[r.RowId]), rows.Any(r => !r.RestrictYScale));
+    }
 
     public IReadOnlyList<string>? AnimationEffects(string timeline, string? skeleton)
     {

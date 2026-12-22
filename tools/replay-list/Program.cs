@@ -40,6 +40,7 @@ int Run()
     var report = EffectList.Read(replay, tables);
     MarkPresets(report);
     string duty = tables.DutyName(replay.Duty), date = file.LastWriteTime.ToString("yyyy-MM-dd HH.mm");
+    PresetMaker.Fill(report, tables, $"来自 {date[..10]} 的{duty}录像。");
     string folder = output ?? Path.Combine(AppContext.BaseDirectory, "回放清单");
     Directory.CreateDirectory(folder);
     string name = Safe($"{duty} {date}");

@@ -2,11 +2,22 @@ using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
 using ReplayList;
+using VfxRecorder;
 
 // Made-up recordings: no game and no real recording is needed.
 const uint Player = 0x10AABBCC, Boss = 0x40000001, Pet = 0x40000002, PetsPet = 0x40000003;
 const string PlayerName = "某位玩家";
 int checks = 0;
+// A pack saved from the page, imported by the recorder's own code into a copy of a library.
+if (args is [var packFile, var libraryFolder])
+{
+    var copy = new PresetLibrary(libraryFolder);
+    var before = copy.Presets.ToDictionary(p => p.Path);
+    Console.WriteLine(copy.ImportFile(packFile));
+    foreach (var p in copy.Presets.Where(p => !before.ContainsKey(p.Path))) Console.WriteLine($"{p.Group} | {p.Name} | {p.Spawn} | {p.Size} x {p.Width} | {p.Path} | {p.Note.Replace("\n", " / ")}");
+    Console.WriteLine(before.Values.All(p => copy.Presets.Contains(p)) ? "原有预设没有变" : "原有预设被改动");
+    return;
+}
 void Check(bool ok, string what) { checks++; if (!ok) throw new Exception("没有通过：" + what); }
 
 foreach (var (cast, spawn, control, result) in new (ushort, ushort, ushort, ushort)[] { (804, 300, 373, 872), (567, 502, 153, 99) })
@@ -58,6 +69,42 @@ Check(nothing.Effects.Length == 0 && nothing.Problems.Length == 3 && nothing.Att
 bool refused = false;
 try { _ = new ReplayFile(new byte[2000]); } catch (InvalidDataException) { refused = true; }
 Check(refused, "不是录像的文件被拒绝");
+
+// Sizes, and a pack the recorder itself accepts.
+var round = new MarkerInfo(MarkerShape.Round, [], false); var line = new MarkerInfo(MarkerShape.Line, [], false);
+Check(PresetMaker.SizeOf(13, 40, 0, round) == (40, null) && PresetMaker.SizeOf(12, 60, 80, line) == (60, 80), "扇形用半径，直线用长和宽");
+Check(EffectSize.For(line, 6, PresetMaker.SizeOf(2, 6, 0, line).Width, null).Scale is { X: 6, Z: 6 }, "直线提示被圆形技能使用时仍是圆的");
+Check(PresetMaker.SizeOf(11, 40, 10, line) == (null, null) && PresetMaker.SizeOf(8, 40, 10, line) == (null, null) && PresetMaker.SizeOf(12, 40, 10, round) == (null, null), "得不出的大小留空");
+Effect Made2(string path, string kind, params (uint Id, string Name, int Shape, int Range, int Width, int Count)[] skills)
+{
+    var e = new Effect(path, kind);
+    foreach (var s in skills) { e.Skills.Add(new(s.Id, s.Name, 5, s.Shape, s.Range, s.Width)); e.SkillUses[s.Id] = s.Count; }
+    return e;
+}
+var two = new[] {
+    Made2("vfx/omen/eff/a.avfx", EffectList.Area, (1, "少", 12, 60, 80, 1), (2, "多", 12, 100, 16, 3)),
+    Made2("vfx/x/B.avfx", EffectList.Casting, (3, "同名", 1, 0, 0, 1)), Made2("vfx/x/b.avfx", EffectList.Motion, (3, "同名", 1, 0, 0, 1)),
+    Made2("vfx/x/c.avfx", EffectList.Casting, (4, "同名", 1, 0, 0, 1)), Made2("vfx/lockon/eff/d.avfx", EffectList.Marker), Made2("bad path.avfx", EffectList.Motion) };
+PresetMaker.Fill(new(1, true, [], two, []), new Fake(), "来源");
+Check(two[0].Preset is { Name: "多 地面范围", Spawn: "ground", Size: 100, Width: 16 } first && first.Note.Contains("60 × 80 米"), "取用得最多的大小，其余写进备注");
+Check(two[1].Preset == two[2].Preset && two[1].Preset!.Path == "vfx/x/b.avfx" && two[3].Preset!.Name != two[1].Preset!.Name && two[4].Preset!.Name == "点名 d" && two[5].Preset == null, "一个路径一个预设，名字不重复");
+var shared = Made2("vfx/x/e.avfx", EffectList.Casting, [.. Enumerable.Range(1, 5).Select(i => ((uint)i, "技能" + i, 1, 0, 0, 1))]);
+PresetMaker.Fill(new(1, true, [], [shared], []), new Fake(), "来源");
+Check(shared.Preset!.Name == "通用读条 e", "很多技能共用的特效不用某一个技能的名字");
+string temp = Directory.CreateTempSubdirectory("replay-list-").FullName;
+try
+{
+    var library = new PresetLibrary(temp);
+    library.SavePreset("vfx/x/c.avfx", "我的名字", "我的备注", PresetLibrary.DefaultGroup);
+    var web = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    var entries = two.Where(e => e.Preset != null).Select(e => e.Preset!).Distinct().Select(p => { var o = JsonSerializer.SerializeToNode(p, web)!.AsObject(); o["group"] = "副本"; return o; }).ToArray();
+    string pack = Path.Combine(temp, "pack.json");
+    File.WriteAllText(pack, JsonSerializer.Serialize(new { schema = "vfx-recorder-preset-pack", version = 1, groups = new[] { "副本" }, presets = entries }));
+    library.ImportFile(pack);
+    Check(library.Presets.Single(p => p.Path == "vfx/omen/eff/a.avfx") is { Group: "副本", KnownSpawn: PresetSpawn.Ground, Size: 100, Width: 16 }, "录制器导入后带着位置和长宽");
+    Check(library.Presets.Single(p => p.Path == "vfx/x/c.avfx") is { Name: "我的名字", Note: "我的备注" } && library.Presets.Count == 6, "已有的预设不改动");
+}
+finally { Directory.Delete(temp, true); }
 Console.WriteLine($"replay-list checks passed: {checks}");
 
 static void U16(Span<byte> b, int at, ushort v) => BinaryPrimitives.WriteUInt16LittleEndian(b[at..], v);
@@ -78,6 +125,8 @@ sealed class Fake : IGameTables
     public string? Tether(uint id) => id == 4 ? "tether4" : null;
     public IReadOnlyList<string>? AnimationEffects(string timeline, string? skeleton) => timeline == "move8" ? ["instant"] : timeline == "move" ? ["motion"] : null;
     public bool Exists(string path) => true;
+    public byte[] Data(string path) => throw new InvalidDataException();
+    public MarkerInfo? Marker(string path) => path.StartsWith("vfx/omen/") ? new(MarkerShape.Line, [], false) : null;
 }
 
 sealed class Made

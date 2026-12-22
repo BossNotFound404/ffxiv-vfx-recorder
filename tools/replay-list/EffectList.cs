@@ -1,3 +1,6 @@
+using System.Text.Json.Serialization;
+using VfxRecorder;
+
 namespace ReplayList;
 
 internal sealed record ActionInfo(uint Id, string Name, double CastSeconds, int Shape, int Range, int Width,
@@ -13,6 +16,9 @@ internal interface IGameTables
     // The effects an animation starts; null when there is no such animation file.
     IReadOnlyList<string>? AnimationEffects(string timeline, string? skeleton);
     bool Exists(string path);
+    byte[] Data(string path);
+    // What the game's actions make of an area marker; null for any other effect.
+    MarkerInfo? Marker(string path);
 }
 
 internal sealed record Use(int Attempt, double Seconds, double? X, double? Z, double? Angle);
@@ -27,6 +33,8 @@ internal sealed class Effect(string path, string kind)
     public List<Use> Uses { get; } = [];
     public bool Missing { get; set; }
     public bool InPresets { get; set; }
+    public PresetEntry? Preset { get; set; }
+    [JsonIgnore] public Dictionary<uint, int> SkillUses { get; } = [];
 }
 
 internal sealed record Attempt(int Number, double Start, double? Pull, double End);
@@ -73,7 +81,9 @@ internal static class EffectList
                 effect.Skills.Add(new(action.Id, Name(action.Name), action.CastSeconds, action.Shape, action.Range, action.Width));
             if (!string.IsNullOrEmpty(caster)) effect.Casters.Add(caster);
             // Two parts of one action can name the same effect. Several players marked at once are several effects.
-            if (told.Add((s.Actor, s.Ms, path, kind))) effect.Uses.Add(use);
+            if (!told.Add((s.Actor, s.Ms, path, kind))) return;
+            effect.Uses.Add(use);
+            if (action != null) effect.SkillUses[action.Id] = effect.SkillUses.GetValueOrDefault(action.Id) + 1;
         }
 
         void AddAnimation(string? timeline, string kind, Segment s, Use use, ActionInfo action, NpcInfo npc)

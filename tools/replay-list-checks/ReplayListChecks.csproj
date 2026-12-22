@@ -6,6 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../replay-list/ReplayFile.cs;../replay-list/PacketMap.cs;../replay-list/EffectList.cs" />
+    <Compile Include="../replay-list/ReplayFile.cs;../replay-list/PacketMap.cs;../replay-list/EffectList.cs;../replay-list/PresetMaker.cs;../../plugin/VfxRecorder/PresetLibrary.cs;../../plugin/VfxRecorder/SpawnAdvice.cs;../../plugin/VfxRecorder/EffectSize.cs" />
   </ItemGroup>
 </Project>

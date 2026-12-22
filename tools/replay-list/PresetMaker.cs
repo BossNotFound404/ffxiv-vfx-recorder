@@ -1,0 +1,70 @@
+using VfxRecorder;
+
+namespace ReplayList;
+
+// One entry of a preset pack, as the recorder imports it; the page adds the group.
+internal sealed record PresetEntry(string Path, string Name, string Note, string? Spawn, double? Size, double? Width);
+
+// The recorder's own rules decide where an effect is played and how large, so both always agree.
+internal static class PresetMaker
+{
+    // The recorder keeps one preset for each path: an effect listed under two kinds is given the same one.
+    internal static void Fill(Report report, IGameTables tables, string source)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var same in report.Effects.Where(e => !e.Missing).GroupBy(e => e.Path.ToLowerInvariant()))
+            if (Make(same.ToList(), tables, source, names) is { } preset)
+                foreach (var effect in same) effect.Preset = preset;
+    }
+
+    private static PresetEntry? Make(List<Effect> same, IGameTables tables, string source, HashSet<string> names)
+    {
+        string path;
+        try { path = PresetLibrary.NormalizePath(same[0].Path); }
+        catch (InvalidDataException) { return null; }
+        string stem = path[(path.LastIndexOf('/') + 1)..^".avfx".Length];
+        // The skill that used it most stands first.
+        var skills = same.SelectMany(e => e.Skills.Select(s => (Skill: s, Count: e.SkillUses[s.Id]))).GroupBy(s => s.Skill.Id)
+            .Select(g => (g.First().Skill, Count: g.Sum(s => s.Count))).OrderByDescending(s => s.Count).ThenBy(s => s.Skill.Id).ToList();
+        var titles = skills.Select(s => Clean(s.Skill.Name)).Where(n => n.Length > 0 && !n.StartsWith("_rsv_", StringComparison.Ordinal)).Distinct().ToList();
+
+        // One skill's name would mislead for what many of them share.
+        string name = titles.Count > 4 ? $"通用{same[0].Kind} {Cut(stem, 80)}" : titles.Count > 0 ? $"{Cut(titles[0], 40)} {same[0].Kind}" : $"{same[0].Kind} {Cut(stem, 80)}";
+        if (!names.Add(name)) names.Add(name = $"{name} {Cut(stem, 60)}");
+
+        var note = new List<string> { source };
+        if (titles.Count > 0) note.Add("技能：" + Cut(string.Join("、", titles), 500));
+        var casters = same.SelectMany(e => e.Casters).Select(Clean).Distinct().ToList();
+        if (casters.Count > 0) note.Add("施放者：" + Cut(string.Join("、", casters), 300));
+
+        SpawnAdvice advice;
+        try { advice = SpawnAdvice.FromEffect(tables.Data(path)); }
+        catch (InvalidDataException) { advice = SpawnAdvice.FromPath(path); }
+
+        double? size = null, width = null;
+        if (advice.Spawn == PresetSpawn.Ground && tables.Marker(path) is { } marker && same.FirstOrDefault(e => e.Kind == EffectList.Area) is not null)
+        {
+            var sizes = skills.Where(s => s.Skill.Range > 0).GroupBy(s => (s.Skill.Shape, s.Skill.Range, s.Skill.Width))
+                .Select(g => (g.Key, Count: g.Sum(s => s.Count))).OrderByDescending(g => g.Count).ToList();
+            if (sizes.Count > 0) (size, width) = SizeOf(sizes[0].Key.Shape, sizes[0].Key.Range, sizes[0].Key.Width, marker);
+            if (sizes.Count > 0 && size == null) note.Add("大小要自己确认：这种形状不能从技能直接得出。");
+            var others = sizes.Skip(1).Select(s => Describe(s.Key.Shape, s.Key.Range, s.Key.Width)).Where(d => d != "").Distinct().ToList();
+            if (others.Count > 0) note.Add("这场里还用过：" + Cut(string.Join("、", others), 300));
+        }
+        else if (same.Any(e => e.Kind is EffectList.Motion or EffectList.Casting) && advice.Spawn == PresetSpawn.Self)
+            note.Add("怪物动作里的特效：挂在自己身上时，位置和大小可能和实战不同。");
+        return new(path, name, string.Join("\n", note), EffectPreset.SpawnName(advice.Spawn), size, width);
+    }
+
+    // What to fill in for the recorder to play this skill's size, given the shape it takes the marker for.
+    internal static (double? Size, double? Width) SizeOf(int shape, int range, int width, MarkerInfo marker) => shape switch
+    {
+        1 or 2 or 3 or 5 or 7 or 10 or 13 when EffectSize.Valid(range) is { } r => marker.HasWidth ? EffectSize.Valid(2 * r) is { } w ? (r, w) : (null, null) : (r, null),
+        4 or 12 when marker.HasWidth && EffectSize.Valid(range) is { } r && EffectSize.Valid(width) is { } w => (r, w),
+        _ => (null, null),   // a cross is put together by the game, a charge is as long as the way to its target
+    };
+
+    private static string Describe(int shape, int range, int width) => shape is 4 or 8 or 11 or 12 ? $"{range} × {width} 米" : range > 0 ? $"{range} 米" : "";
+    private static string Clean(string text) => string.Concat(text.Where(c => !char.IsControl(c))).Trim();
+    private static string Cut(string text, int most) => text.Length <= most ? text : text[..(most - 1)] + "…";
+}
