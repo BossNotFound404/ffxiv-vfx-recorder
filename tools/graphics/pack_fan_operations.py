@@ -33,6 +33,7 @@ DEFAULT_IMPORTER = "导入全屏蓝扇.jsx"
 GENERIC_IMPORTER = "导入通用特效序列.jsx"
 GENERIC_SCHEMA = "generic-native-operation-sequence-v1"
 GENERIC_KEY = re.compile(r"[0-9a-f]{16}")
+MAX_GENERIC_KEYS = 128
 EXR_TEMPLATE = "_ae/exr-linear-off-template.aep"
 EXR_TEMPLATE_IMAGE = "_ae/exr-linear-off-template.exr"
 
@@ -261,7 +262,7 @@ def inspect_index(path):
     if generic:
         keys = record.get("genericKeys")
         if (record.get("captureExtent") != "full_target" or record.get("status") != "complete"
-                or not isinstance(keys, list) or not 1 <= len(keys) <= 16 or len(set(keys)) != len(keys)
+                or not isinstance(keys, list) or not 1 <= len(keys) <= MAX_GENERIC_KEYS or len(set(keys)) != len(keys)
                 or not all(isinstance(k, str) and GENERIC_KEY.fullmatch(k) for k in keys)
                 or record.get("layerModel") != "affine_rgb_black_white_plates_gray_check"
                 or not record.get("manualStopMode")):

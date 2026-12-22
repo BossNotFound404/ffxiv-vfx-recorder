@@ -14,7 +14,7 @@ namespace VfxRecorder;
 // 0.7: also (or only) as H.264 / ProRes 4444 dual videos, and re-export from raw data.
 internal static class GenericSequence
 {
-    internal const int MaxKeys = 16, DefaultFrames = 240, MaxFrames = 360;
+    internal const int MaxKeys = 128, DefaultFrames = 240, MaxFrames = 360;
     internal const string Importer = "导入通用特效序列.jsx";
     private const int IndexLimit = 8 * 1024 * 1024;
 
@@ -32,7 +32,7 @@ internal static class GenericSequence
         internal string CountText => $"候选共 {Keys.Length} 组，其中完整混合 {DefaultCount} 组";
         internal string? DefaultOverflowNotice => DefaultCount <= MaxKeys ? null :
             $"完整混合的候选有 {DefaultCount} 组，超过每次 {MaxKeys} 组的上限，只预选了排在前面的 {MaxKeys} 组；" +
-            $"另外 {DefaultCount - MaxKeys} 组在列表中未勾选，可先取消一组再勾选需要的组。";
+            $"另外 {DefaultCount - MaxKeys} 组在列表中未勾选，这样录出来的素材会缺东西。可先取消不需要的组，再勾选需要的组。";
     }
     internal sealed record Take(FanSequenceRequest Request, string Index, string IndexSha256, int Frames,
         string[] Keys, int[] AffineMismatchFrames, string? StopReason)
@@ -44,8 +44,11 @@ internal static class GenericSequence
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
     internal static bool IsKey(string? key) => key is { Length: 16 } && key.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
+    // How many draws the installed capture extension takes at once: 16 before M2g.
+    internal static int KeyLimit(JsonElement ready) => ReadInt(ready, "genericOperationMaxKeys");
+
     internal static bool Supported(JsonElement ready) => ReadFlag(ready, "genericOperationSupported") &&
-        ReadInt(ready, "genericOperationMaxKeys") == MaxKeys && ReadInt(ready, "genericOperationMaxFrames") >= MaxFrames;
+        KeyLimit(ready) >= 1 && ReadInt(ready, "genericOperationMaxFrames") >= MaxFrames;
 
     // Session-scoped keys exist only in identity reports written by this game
     // process. Particle emitters change their element count every frame, so
@@ -124,6 +127,8 @@ internal static class GenericSequence
             await Task.Delay(PollDelay, cancellation).ConfigureAwait(false);
         }
         Require(Supported(ready.Value.Notice), "当前采集扩展不支持通用试录。请安装 0.5.0 以上的原生扩展并重启游戏。");
+        // Never record fewer than asked: the material would look finished with parts missing.
+        Require(keys.Length <= KeyLimit(ready.Value.Notice), $"已选 {keys.Length} 组绘制，但装着的采集扩展一次最多录 {KeyLimit(ready.Value.Notice)} 组。请关闭游戏，换上与录制器同一版的采集扩展。");
         var request = ready.Value.Request with { ManualStop = true, RequestedFrames = frames, Paced60 = true,
             Reference = WantsReference(ready.Value.Notice, true), Stage = WantsStage(ready.Value.Notice, true),
             Continuous = WantsContinuous(ready.Value.Notice, true) };

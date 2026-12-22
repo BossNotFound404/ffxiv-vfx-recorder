@@ -21,6 +21,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 WIDTH, HEIGHT, EDGE = 320, 180, 16
+MAX_KEYS = 128
 TOLERANCE = 0.002
 
 
@@ -180,7 +181,7 @@ def main():
     with launch(output / "session", exe, args) as session:
         folder = session.folder
         _, marker = session.ready()
-        check(marker.get("genericOperationSupported") is True and marker.get("genericOperationMaxKeys") == 16, marker)
+        check(marker.get("genericOperationSupported") is True and marker.get("genericOperationMaxKeys") == MAX_KEYS, marker)
 
         # 1. Identity report: generic keys for the crack (ordinal 2) and smoke (ordinal 4).
         _, identity, _ = session.request(0, ":draw-identity")
@@ -193,19 +194,23 @@ def main():
 
         # 2. Rejected requests stay unaccepted (no report, process alive).
         path, marker2 = session.ready()
+        fillers = [f"{n:016x}" for n in range(1, MAX_KEYS)]   # keys nothing is drawn with
         for bad in (f":generic-manual60:1:{crack}", f":generic-manual60:40:{crack},{crack}",
-                    ":generic-manual60:40:ABCDEF0123456789", ":generic-manual60:40:"):
+                    ":generic-manual60:40:ABCDEF0123456789", ":generic-manual60:40:",
+                    f":generic-manual60:40:{crack},{smoke}," + ",".join(fillers)):   # one too many
             write_signal(Path(str(path) + ".arm"), marker2["token"] + bad)
             time.sleep(.3)
             check(not path.exists() and session.process.poll() is None, "Unexpected acceptance: " + bad)
 
         # 3. Generic recording of crack + smoke, the spark is interleaved but not selected.
+        # The request is as long as it can be, with the two real keys at its ends.
+        asked = [crack, *fillers[:MAX_KEYS - 2], smoke]
         started = time.monotonic()
-        index_path, index, _ = session.request(0, f":generic-manual60:{args.frames}:{crack},{smoke}", seconds=60)
+        index_path, index, _ = session.request(0, f":generic-manual60:{args.frames}:" + ",".join(asked), seconds=60)
         results["recordSeconds"] = round(time.monotonic() - started, 3)
         check(index.get("schema") == "generic-native-operation-sequence-v1", index.get("schema"))
         check(index.get("status") == "complete", index.get("status"))
-        check(index.get("genericKeys") == [crack, smoke], index.get("genericKeys"))
+        check(index.get("genericKeys") == asked, index.get("genericKeys"))
         frames = index["frames"]
         check(len(frames) == args.frames, f"Expected {args.frames} frames, got {len(frames)}")
         ground = read_plane(folder / "holdout-ground.rgba16f")

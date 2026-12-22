@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 
 from export_fan_ae import add_formats, export_paced, scan_exports
-from pack_fan_operations import GENERIC_SCHEMA
+from pack_fan_operations import GENERIC_SCHEMA, inspect_index
 import raw_pack
 from test_fan_operations import FanOperationTests
 import video_layers
@@ -99,6 +99,17 @@ class Release07Tests(unittest.TestCase):
             frame.update(genericDraws=frame["addDraws"], affineMismatch=False)
         self.record["matchedTarget"] = True
         self.write_index()
+
+    def test_up_to_128_draws_are_accepted(self):
+        self.generic()
+        for count, accepted in ((17, True), (128, True), (129, False)):
+            self.record["genericKeys"] = [f"{n:016x}" for n in range(1, count + 1)]
+            self.write_index()
+            if accepted:
+                inspect_index(self.index)
+            else:
+                with self.assertRaises(ValueError):
+                    inspect_index(self.index)
 
     def test_default_h264_and_prores_match_the_layers(self):
         self.generic()

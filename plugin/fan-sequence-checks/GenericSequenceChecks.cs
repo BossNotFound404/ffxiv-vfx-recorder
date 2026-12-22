@@ -266,13 +266,14 @@ internal static class GenericSequenceChecks
             Path.Combine(folder, session.Stem + (shot == 1 ? "" : $"-shot-{shot}") + ".json"),
             new JsonObject { ["hostExecutable"] = FanProbeSession.Host, ["processId"] = session.ProcessId,
                 ["sessionShot"] = shot, ["events"] = new JsonArray(rows.Select(r => (JsonNode)r).ToArray()) }.ToJsonString());
-        var steady = Enumerable.Range(0, 44).Select(Key).ToArray();
-        var relit = Enumerable.Range(100, 6).Select(Key).ToArray();
+        const int steadyCount = 156;   // with the glow, 29 more than one take holds
+        var steady = Enumerable.Range(0, steadyCount).Select(Key).ToArray();
+        var relit = Enumerable.Range(1000, 6).Select(Key).ToArray();
         Report(2, []);
         foreach (int shot in new[] { 5, 6, 7 })
         {
-            var rows = steady.Select((k, i) => Row(i, k, true, 15)).Concat(relit.Select((k, i) => Row(200 + i, k, true, 7))).ToList();
-            if (shot == 6) rows.Add(Row(300, glow, true, 15));
+            var rows = steady.Select((k, i) => Row(i, k, true, 15)).Concat(relit.Select((k, i) => Row(400 + i, k, true, 7))).ToList();
+            if (shot == 6) rows.Add(Row(500, glow, true, 15));
             Report(shot, rows);
         }
         string comparison = Path.Combine(folder, "comparison.json");
@@ -285,12 +286,17 @@ internal static class GenericSequenceChecks
         }.ToJsonString());
         var plan = GenericSequence.Collect(comparison, session);
         int at = Array.FindIndex(plan.Keys, k => k.Key == glow);
-        Require(plan.Keys.Length == 51, $"应列出全部 51 组候选，实际 {plan.Keys.Length}。");
+        Require(plan.Keys.Length == 163, $"应列出全部 163 组候选，实际 {plan.Keys.Length}。");
         Require(at >= 33, $"测试前提：短暂发光应排在第 33 位之后（实际第 {at + 1} 位）。");
         Require(plan.Keys[at].Default && plan.Keys[at].Label.Contains("仅 1 张"), "短暂发光应是可识别的完整混合候选。");
-        Require(plan.CountText.Contains("51") && plan.CountText.Contains("45"), "候选计数应显示真实总数：" + plan.CountText);
-        Require(plan.Defaults().Length == GenericSequence.MaxKeys && !plan.Defaults().Contains(glow), "默认仍只预选 16 组。");
-        Require(plan.DefaultOverflowNotice is { } n && n.Contains("45") && n.Contains("29"), "超过 16 组时应说明有多少组未预选。");
+        Require(plan.CountText.Contains("163") && plan.CountText.Contains("157"), "候选计数应显示真实总数：" + plan.CountText);
+        Require(plan.Defaults().Length == GenericSequence.MaxKeys && !plan.Defaults().Contains(glow), "默认只预选一次能录的组数。");
+        Require(plan.DefaultOverflowNotice is { } n && n.Contains("157") && n.Contains("29"), "超过上限时应说明有多少组未预选。");
+        foreach (var (limit, works) in new[] { (16, true), (128, true), (0, false) })
+        {
+            using var ready = System.Text.Json.JsonDocument.Parse($"{{\"genericOperationSupported\":true,\"genericOperationMaxKeys\":{limit},\"genericOperationMaxFrames\":360}}");
+            Require(GenericSequence.Supported(ready.RootElement) == works && GenericSequence.KeyLimit(ready.RootElement) == limit, "旧采集扩展应能继续录，但按它自己的上限。");
+        }
     }
 
     // 0.7.1: the scan list carries per-format integrity and interrupted re-exports;

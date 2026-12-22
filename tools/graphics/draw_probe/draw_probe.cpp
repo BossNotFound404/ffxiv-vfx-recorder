@@ -304,7 +304,7 @@ bool operation_mode = false;
 bool tower_operation_mode = false;
 // Generic affine operation sessions select draws by session-scoped generic
 // keys that a preceding identity report published.
-constexpr unsigned max_generic_keys = 16;
+constexpr unsigned max_generic_keys = 128;
 bool generic_operation_mode = false;
 std::array<uint64_t, max_generic_keys> generic_selectors{};
 unsigned generic_selector_count = 0;
@@ -2272,7 +2272,8 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
     HANDLE file = CreateFileW(request_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return arm_request::none;
-    char buffer[512]{};
+    char buffer[4096]{};   // max_generic_keys of 17 characters each, and the rest of the command
+    static_assert(sizeof(buffer) > max_generic_keys * 17 + 512);
     DWORD n = 0;
     bool read = ReadFile(file, buffer, sizeof(buffer), &n, nullptr);
     CloseHandle(file);
@@ -2358,7 +2359,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
         }
         return arm_request::none;
     }
-    // TOKEN:generic-manual60:FRAMES:KEY[,KEY...] with 1..16 distinct keys.
+    // TOKEN:generic-manual60:FRAMES:KEY[,KEY...] with 1..max_generic_keys distinct keys.
     constexpr std::string_view generic_prefix = ":generic-manual60:";
     if (pixel_capture_enabled && (fan_enabled || whole_tower) && suffix.substr(0, generic_prefix.size()) == generic_prefix) {
         auto tail = suffix.substr(generic_prefix.size());
