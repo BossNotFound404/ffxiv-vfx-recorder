@@ -40,8 +40,16 @@ public sealed partial class Plugin
     private void DrawStandin(bool busy)
     {
         var player = verificationObjects.LocalPlayer;
-        WrappedPresetText(!standin.Exists ? "终点：选中的目标。棚里没有目标时，可以放一个只有自己看得见的替身。"
-            : player == null ? "终点：替身。" : FormattableString.Invariant($"终点：替身，距离 {Vector3.Distance(player.Position, standin.Position):0.0} 米。"));
+        // Live, in the game's metres: the same numbers the record of the shot keeps, so that they can be
+        // held against the range of an action. Actions reach from hitbox to hitbox.
+        string Reach(Vector3 end, float radius)
+        {
+            float flat = Vector2.Distance(new(player!.Position.X, player.Position.Z), new(end.X, end.Z));
+            return FormattableString.Invariant($"中心距离 {flat:0.00} 米，去掉双方判定圈 {Math.Max(0, flat - player.HitboxRadius - radius):0.00} 米");
+        }
+        WrappedPresetText(player == null ? "终点：等角色载入。" : standin.Exists ? $"终点：替身。{Reach(standin.Position, player.HitboxRadius)}。"
+            : targets.Target is { } end && end.Address != player.Address ? $"终点：选中的目标。{Reach(end.Position, end.HitboxRadius)}。"
+            : "终点：选中的目标。棚里没有目标时，可以放一个只有自己看得见的替身。");
         bool allowed = StandinAllowed;
         ImGui.BeginDisabled(busy || !allowed);
         if (ImGui.Button(standin.Exists ? "把替身移到我脚下" : "把替身放在我脚下")) standinRequest = 1;
