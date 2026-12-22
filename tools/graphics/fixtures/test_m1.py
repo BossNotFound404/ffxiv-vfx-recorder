@@ -33,13 +33,13 @@ class Pinhole:
         depth = d @ self.forward
         return np.array([self.size[0] / 2 + self.focal * (d @ self.right) / depth, self.size[1] / 2 - self.focal * (d @ self.up) / depth])
 
-    def matrix(self):
+    def matrix(self, shift=(0, 0)):
         """The game's kind of matrix: row vectors, reversed depth, no far plane."""
         view = np.eye(4)
         view[:3, 0], view[:3, 1], view[:3, 2] = self.right, self.up, -self.forward
         view[3, :3] = [-self.position @ self.right, -self.position @ self.up, self.position @ self.forward]
         y = 1 / math.tan(FOV / 2)
-        projection = np.array([[y * self.size[1] / self.size[0], 0, 0, 0], [0, y, 0, 0], [0, 0, 0, -1], [0, 0, 0.1, 0]])
+        projection = np.array([[y * self.size[1] / self.size[0], 0, 0, 0], [0, y, 0, 0], [-2 * shift[0] / self.size[0], 2 * shift[1] / self.size[1], 0, -1], [0, 0, 0.1, 0]])
         return view @ projection
 
 
@@ -79,8 +79,8 @@ class ExportTests(unittest.TestCase):
     write_index, edge_tile, write_frame, decode, make_paced = (
         _base.write_index, _base.edge_tile, _base.write_frame, _base.decode, _base.make_paced)
 
-    def sample(self, qpc, real, player=(100, 0, 50), **more):
-        flat = real.matrix().ravel().tolist()
+    def sample(self, qpc, real, player=(100, 0, 50), shift=(0, 0), **more):
+        flat = real.matrix(shift).ravel().tolist()
         actor = lambda kind, p: {"kind": kind, "position": list(p), "rotation": 0.0, "radius": 0.5}
         end = more.get("end")
         effect = more.get("effect")
@@ -119,7 +119,7 @@ class ExportTests(unittest.TestCase):
         self.assertAlmostEqual(camera["heightAboveGround"], 20, places=5)
         self.assertAlmostEqual(camera["pitchDownDegrees"], 90, places=4)
         self.assertEqual((shot["effect"]["origin"], shot["effect"]["originFrom"], shot["effect"]["ids"][0]["row"]), ([101, 0, 50], "effect", 120))
-        self.assertEqual(report["shot"]["summary"], f"垂直俯视 · 镜头离地 20.0 米 · 画面覆盖 {high * 16 / 9:.1f} × {high:.1f} 米")
+        self.assertEqual(report["shot"]["summary"], f"俯视（90.0°） · 镜头离地 20.0 米 · 画面覆盖 {high * 16 / 9:.1f} × {high:.1f} 米")
         row = tool.scan_exports(self.root)["exports"][0]
         self.assertEqual(row["shot"], report["shot"]["summary"])
         # East is right and north is up in this shot.
@@ -163,6 +163,16 @@ class ExportTests(unittest.TestCase):
         _, shot = self.export([self.sample(0, self.top), self.sample(14500, other)])
         self.assertFalse(shot["camera"]["fixed"])
         self.assertIn("镜头动过", shot["summary"])
+
+    def test_anti_aliasing_is_not_a_moving_camera(self):
+        # The shift is real: the game's own answer includes it. The same camera without it is what is kept.
+        shifts = [(0.4, -0.3), (-0.45, 0.2), (0.1, 0.45), (-0.2, -0.45)]
+        moved = [{"world": list(p), "screen": ((self.top.pixel(p) + shifts[0]) * 2).tolist()} for p in ((100, 0, 50), (103, 0, 52))]
+        _, shot = self.export([self.sample(q, self.top, shift=s) for q, s in zip((0, 11500, 13500, 15500), shifts)], anchors=moved)
+        self.assertTrue(shot["camera"]["fixed"] and shot["check"]["reliable"], shot["notes"])
+        self.assertLess(shot["camera"]["movedPixels"], 1e-6)
+        self.assertLess(shot["check"]["maxErrorPixels"], 1e-6)
+        np.testing.assert_allclose(shot["ground"]["atOrigin"]["pixel"], self.top.pixel((100, 0, 50)), atol=1e-5)
 
     def test_disagreeing_with_the_game_is_said(self):
         _, shot = self.export([self.sample(0, self.top)], anchors=[{"world": [100, 0, 50], "screen": [40, 18]}])

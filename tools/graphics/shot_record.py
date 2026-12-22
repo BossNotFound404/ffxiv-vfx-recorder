@@ -44,12 +44,21 @@ def read_raw(index, token):
 
 
 class Camera:
-    """World (metres) to picture (pixels) with the game's row-vector view-projection."""
+    """World (metres) to picture (pixels) with the game's row-vector view-projection.
 
-    def __init__(self, sample, width, height):
+    The game shifts the picture by a part of a pixel every frame for its anti-aliasing.
+    A still camera therefore never has the same matrix twice; `steady` takes that out.
+    """
+
+    def __init__(self, sample, width, height, steady=True):
         self.matrix = np.asarray(sample["camera"]["viewProjection"], np.float64).reshape(4, 4)
         if not np.isfinite(self.matrix).all():
             raise ValueError("镜头矩阵无效。")
+        if steady:
+            # Right and up are at right angles to the view; what they have along it is the shift.
+            along = self.matrix[:3, 3]
+            for axis in (0, 1):
+                self.matrix[:, axis] -= (self.matrix[:3, axis] @ along) / (along @ along) * self.matrix[:, 3]
         self.width, self.height = width, height
         # Clip x, y, w to homogeneous pixels.
         self.screen = np.array([[width / 2, 0, 0], [0, -height / 2, 0], [width / 2, height / 2, 1]])
@@ -156,7 +165,7 @@ def build(index, capture, report):
     anchors, view = raw.get("anchors") or [], raw.get("viewport") or [0, 0]
     if anchors and view[0] and view[1]:
         # Taken with the first state; the window can be another size than the recorded picture.
-        found, _ = Camera(samples[0], width, height).pixels([a["world"] for a in anchors])
+        found, _ = Camera(samples[0], width, height, steady=False).pixels([a["world"] for a in anchors])
         told = np.array([a["screen"] for a in anchors]) * [width / view[0], height / view[1]]
         error = float(np.max(np.linalg.norm(found - told, axis=1)))
         check = {"points": len(anchors), "maxErrorPixels": error, "reliable": error <= CHECK_PIXELS}
@@ -218,9 +227,10 @@ def summary(record):
     """One line for people."""
     camera, ground, link = record["camera"], record["ground"], record["link"]
     pitch = camera["pitchDownDegrees"]
-    parts = ["垂直俯视" if pitch > 89 else f"俯角 {pitch:.0f}°" if pitch >= 0 else f"仰角 {-pitch:.0f}°", f"镜头离地 {camera['heightAboveGround']:.1f} 米"]
-    if ground["widthMetres"] and ground["heightMetres"] and ground["uniformScale"]:
-        parts.append(f"画面覆盖 {ground['widthMetres']:.1f} × {ground['heightMetres']:.1f} 米")
+    steep = pitch > 85
+    parts = [f"俯视（{pitch:.1f}°）" if steep else f"俯角 {pitch:.0f}°" if pitch >= 0 else f"仰角 {-pitch:.0f}°", f"镜头离地 {camera['heightAboveGround']:.1f} 米"]
+    if ground["cornersMetres"] and steep:
+        parts.append(f"画面覆盖{'' if ground['uniformScale'] else '约'} {ground['widthMetres']:.1f} × {ground['heightMetres']:.1f} 米")
     elif ground["widthMetres"]:
         parts.append(f"画面中部宽 {ground['widthMetres']:.1f} 米")
     if link:
