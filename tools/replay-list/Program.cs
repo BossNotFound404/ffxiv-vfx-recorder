@@ -7,6 +7,7 @@ using ReplayList;
 Console.OutputEncoding = Encoding.UTF8;
 string? game = null, output = null, presets = null, chosen = null;
 bool open = true;
+var owned = new HashSet<string>();
 for (int i = 0; i < args.Length; i++)
 {
     if (args[i] == "--game" && i + 1 < args.Length) game = args[++i];
@@ -41,11 +42,12 @@ int Run()
     MarkPresets(report);
     string duty = tables.DutyName(replay.Duty), date = file.LastWriteTime.ToString("yyyy-MM-dd HH.mm");
     PresetMaker.Fill(report, tables, $"来自 {date[..10]} 的{duty}录像。");
+    foreach (var set in report.Sets) set.InPresets = set.Preset is { } made && owned.Contains(made.Path);
     string folder = output ?? Path.Combine(AppContext.BaseDirectory, "回放清单");
     Directory.CreateDirectory(folder);
     string name = Safe($"{duty} {date}");
     var json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, Encoder = JavaScriptEncoder.Default };
-    string data = JsonSerializer.Serialize(new { schema = "replay-effect-list/1", duty, date, report.Build, report.Complete, report.Attempts, report.Problems, report.Effects }, json);
+    string data = JsonSerializer.Serialize(new { schema = "replay-effect-list/1", duty, date, report.Build, report.Complete, report.Attempts, report.Problems, report.Effects, sets = report.Sets.Select(s => new { s.Group, s.Names, s.Parts, s.Before, s.InPresets, s.Preset, notes = PresetMaker.Caveats(s) }) }, json);
     using var template = new StreamReader(typeof(ReplayFile).Assembly.GetManifestResourceStream("page.html")!);
     string page = Path.Combine(folder, name + ".html");
     File.WriteAllText(page, template.ReadToEnd().Replace("/*DATA*/null", data), new UTF8Encoding(false));
@@ -53,6 +55,7 @@ int Run()
 
     Console.WriteLine($"{duty}：{replay.Segments.Count} 条记录，{report.Attempts.Count(a => a.Pull != null)} 次开怪，{report.Effects.Length} 个特效，用时 {watch.Elapsed.TotalSeconds:0.0} 秒");
     foreach (var kind in report.Effects.GroupBy(e => e.Kind)) Console.WriteLine($"  {kind.Key} {kind.Count()} 个");
+    if (report.Sets.Length > 0) Console.WriteLine($"  机关阶段 {report.Sets.Length} 个，其中 {report.Sets.Count(s => s.Preset != null)} 个能整套播放");
     foreach (var problem in report.Problems) Console.WriteLine("  注意：" + problem);
     Console.WriteLine("清单：" + page);
     if (open) Process.Start(new ProcessStartInfo(page) { UseShellExecute = true });
@@ -87,6 +90,7 @@ void MarkPresets(Report report)
         using var document = JsonDocument.Parse(File.ReadAllBytes(presets));
         var known = document.RootElement.GetProperty("presets").EnumerateArray().Select(p => p.GetProperty("path").GetString()!).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var effect in report.Effects) effect.InPresets = known.Contains(effect.Path);
+        owned = known;
     }
     catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException) { Console.WriteLine("  注意：没能读取预设库，清单里不标“已有预设”。"); }
 }

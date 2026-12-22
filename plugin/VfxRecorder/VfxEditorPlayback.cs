@@ -23,7 +23,7 @@ internal sealed class VfxEditorPlayback
     private readonly ConstructorInfo? newEffect, newItem;
     private readonly FieldInfo? effectHandle;
     private readonly MethodInfo? removeEffect;
-    private readonly MethodInfo? scaleEffect, updateEffect;
+    private readonly MethodInfo? scaleEffect, updateEffect, moveEffect, turnEffect;
     // What is placed in the scene. Only this has a position and a scale: what hangs on a character is another
     // kind of game object behind the same field, and writing a scale into that one crashes the game (M2c).
     private readonly Type? placedEffect;
@@ -59,6 +59,8 @@ internal sealed class VfxEditorPlayback
         {
             placedEffect = placed;
             scaleEffect = key.GetMethod("UpdateScale", [typeof(System.Numerics.Vector3)]);
+            moveEffect = key.GetMethod("UpdatePosition", [typeof(System.Numerics.Vector3)]);
+            turnEffect = key.GetMethod("UpdateRotation", [typeof(float)]);
             // Applies position, scale and rotation to the game object; not public in 1.9.4.6.
             updateEffect = key.GetMethod("Update", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
         }
@@ -132,6 +134,17 @@ internal sealed class VfxEditorPlayback
         if (!CanResize || !IsPlaced(key) || !spawned.Contains(key)) return;
         scaleEffect!.Invoke(key, [new System.Numerics.Vector3((float)scale.X, (float)scale.Y, (float)scale.Z)]);
         updateEffect!.Invoke(key, null);
+    }
+
+    internal bool CanArrange => CanResize && moveEffect != null && turnEffect != null;
+
+    // One part of a set, where the set has it.
+    internal void Arrange(object key, System.Numerics.Vector3 position, float turn, EffectScale scale)
+    {
+        if (!CanArrange || !IsPlaced(key) || !spawned.Contains(key)) return;
+        moveEffect!.Invoke(key, [position]);
+        turnEffect!.Invoke(key, [turn]);
+        Resize(key, scale);
     }
 
     // The game object of an effect placed in the scene; 0 for any other, and when this form of the list does not tell.

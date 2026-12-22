@@ -131,6 +131,20 @@ internal static class PlaybackChecks
         other.ImportFile(file);
         Require(other.Presets.Single(p => p.Path == path)is { KnownSpawn: null, Size: null, Width: null }, "无法识别的播放位置和大小应当作未知。");
 
+        // M2f: a set of effects, played together.
+        const string set = PresetLibrary.SetFolder + "b1/flr_on.avfx";
+        void Write(string parts) => File.WriteAllText(file, "{\"schema\":\"vfx-recorder-preset-pack\",\"version\":1,\"groups\":[\"g\"],\"presets\":[{\"path\":\"" + set + "\",\"name\":\"整套\",\"note\":\"\",\"group\":\"g\"" + parts + "}]}");
+        PresetLibrary Imported(string name, string parts) { Write(parts); var l = new PresetLibrary(Path.Combine(directory, name)); l.ImportFile(file); return l; }
+        var sets = Imported("整套", ",\"parts\":[{\"path\":\"bg/a/B.avfx\"},{\"path\":\"bg/a/c.avfx\",\"x\":3,\"turn\":90,\"scaleY\":2}]");
+        sets.SavePreset(set, "改名", "", PresetLibrary.DefaultGroup);
+        var kept = new PresetLibrary(Path.Combine(directory, "整套")).Presets.Single(p => p.Path == set);
+        Require(kept is { IsSet: true, Name: "改名", Parts: [{ Path: "bg/a/b.avfx", ScaleX: 1 }, { X: 3, Turn: 90, ScaleX: 1, ScaleY: 2 }] }, "整套的部件应能导入、保存，编辑时不丢。");
+        Require(Imported("缺部件", "").Presets.Single(p => p.Path == set) is { IsSet: true, Parts: null } &&
+            Imported("坏大小", ",\"parts\":[{\"path\":\"bg/a/b.avfx\",\"scaleX\":0}]").Presets.Single(p => p.Path == set).Parts == null &&
+            Imported("坏路径", ",\"parts\":[{\"path\":\"bg/a/b.avfx\"},{\"path\":\"x\"}]").Presets.Single(p => p.Path == set).Parts == null, "部件不全的整套不应能播放，也不应弄坏预设库。");
+        var (at, facing) = kept.Parts![1].Place(new(10, 1, 20), MathF.PI / 2);
+        Require(System.Numerics.Vector3.Distance(at, new(10, 1, 17)) < 0.001f && Math.Abs(facing - MathF.PI) < 0.001f, "部件应跟着角色的朝向摆放。");
+
         // The adapter binds by member shape, plays each way, sees what VFXEditor shows and clears it.
         var editor = VfxEditorPlayback.Bind(typeof(VfxEditor.Spawn.VfxSpawn).Assembly);
         editor.Play("vfx/a.avfx", PresetSpawn.Ground);
@@ -193,6 +207,8 @@ internal static class PlaybackChecks
         vfxs.Clear();
         Require(editor.CanResize, "已安装的 VFXEditor 应能调整大小。");
         editor.Resize(effect, new(5, 1, 5));   // no longer listed: must not reach the game
+        Require(editor.CanArrange, "已安装的 VFXEditor 应能摆放整套的部件。");
+        editor.Arrange(effect, new(1, 2, 3), 1, new(5, 1, 5));
         Require(editor.CanLink, "已安装的 VFXEditor 应支持「自己 → 目标」。");
         foreach (var (from, to) in new (nint, nint)[] { (0, 1), (1, 0), (1, 1) })
             try { editor.PlayLink("vfx/a.avfx", from, to); throw new Exception("缺少目标时不应播放。"); }
@@ -212,6 +228,7 @@ internal static class PlaybackChecks
         handle.SetValue(effect, System.Reflection.Pointer.Box(memory, handle.FieldType));
         vfxs.Add(effect, entry);
         editor.Resize(effect, new(5, 8, 50));
+        editor.Arrange(effect, new(1, 2, 3), 1, new(5, 8, 50));
         nint address = editor.EffectAddress(effect);
         vfxs.Clear();
         Require(!editor.IsPlaced(effect) && address == 0 && !new Span<byte>(memory, 0x400).ContainsAnyExcept((byte)0xA5), "挂在角色身上的特效不能调整大小，也不能当作场景里的特效读取。");

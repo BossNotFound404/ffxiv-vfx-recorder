@@ -550,7 +550,7 @@ public sealed partial class Plugin
             var assembly = pi.AssemblyLocation;
             var options = GenericExportOptions();
             // S10: decided now; played on the framework thread once the add-on has the request.
-            PlayRequest? play = shortcutSettings.PlayOnRecord && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset), ScaleFor(preset)) : null;
+            PlayRequest? play = shortcutSettings.PlayOnRecord && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset), ScaleFor(preset), preset.Parts) : null;
             next.EffectPath = preset.Path;
             next.NeedsTarget = SpawnFor(preset) is PresetSpawn.Target or PresetSpawn.Link;
             next.Shot = BeginShot(preset, target.AssetSha256, target.GameBuild);

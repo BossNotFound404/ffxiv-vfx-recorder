@@ -104,22 +104,69 @@ var parts = new[] { Made2("bg/a/pillar.avfx", EffectList.Scene), Made2("bg/a/glo
 parts[0].Scene.Add(new("b1", 2, 0, 0, 0, 1, 1, 1)); parts[1].Scene.Add(new("b1", 2, 0, 1.5, 0, 2, 2, 2));
 PresetMaker.Fill(new(1, true, [], parts, []), new Fake(), "来源");
 Check(parts[0].Preset is { Name: "场地机关 b1 · pillar" } p0 && p0.Note.Contains("还有：glow") && p0.Note.Contains("正中心，原始大小") && parts[1].Preset!.Note.Contains("高 1.5") && parts[1].Preset!.Note.Contains("放大 2 × 2 × 2 倍") && parts[1].Preset!.Size == 2 && parts[0].Preset!.Size == null, "预设写明同一机关的部件、位置和大小");
+// Stages: a made-up scene file, as the pool of black water is built.
+var file = SceneFile(("on", [(1, "C019", 0, 0), (2, "C058", 0, 0), (4, "C058", 6, 0)]), ("on_a", [(1, "C019", 0, 0), (2, "C058", 0, 0), (4, "C058", 6, 0)]),
+    ("off", [(1, "C019", 0, 0), (2, "C019", 0, 0)]), ("down", [(1, "C058", 0, 0), (1, "C059", 0, 3), (2, "C059", 0, 1)]));
+var timelines = SceneStages.Read(file);
+Check(timelines.Select(t => t.Name).SequenceEqual(["on", "on_a", "off", "down"]) && timelines[3].Commands.SequenceEqual([new(1, StageAction.Show, 0), new(1, StageAction.Switch, 0), new(2, StageAction.Fade, 0)]), "读出阶段和每条命令");
+ScenePiece P(string name) => new($"bg/a/{name}.avfx", 0, 0, 0, 1, 1, 1);
+var stages = SceneStages.Of(timelines, new Dictionary<uint, ScenePiece> { [1] = P("small"), [2] = P("big"), [4] = P("edge") with { X = 3, Turn = 90 }, [9] = P("always") });
+Check(stages is [{ Names: ["on", "on_a"], Before: [] } a1, { Names: ["down"], Before: ["bg/a/big.avfx"] } b1] && a1.Parts.Select(p => Path.GetFileNameWithoutExtension(p.Piece.Path)).SequenceEqual(["big", "edge", "always"]) && a1.Parts[1].Start == 0.2 &&
+    b1.Parts is [{ Switched: true }, { Switched: false }], "相同的阶段合并，只会消失的不列，一直在的部件算进每个阶段");
+Check(SceneStages.Read([]).Count == 0 && SceneStages.Read(new byte[200]).Count == 0 && SceneStages.Read(file[..^30]).Count == 0, "读不懂的场景文件没有阶段，不报错");
+Check(SceneStages.Of([], new Dictionary<uint, ScenePiece> { [1] = P("x"), [2] = P("y") }) is [{ Names: [], Parts.Count: 2 }], "没有阶段的机关所有部件一起显示");
+var sets = new Report(1, true, [], [], []) { Sets = [.. stages.Select(s => new SceneSet("b1", s)), new SceneSet("b1", stages[0]), new SceneSet("b2", new(["only"], [new(P("x"), 0, false)], []))] };
+PresetMaker.Fill(sets, new Fake(), "来源");
+var set = sets.Sets[0].Preset!;
+Check(set is { Path: "vfx/scene_set/b1/on.avfx", Name: "场地机关 b1 · on 整套", Spawn: "ground", Parts: [_, { X: 3, Turn: 90 }, _] } && set.Note.Contains("edge 晚 0.2 秒") && sets.Sets[1].Preset!.Note.Contains("切换 small 的样式") && sets.Sets[1].Preset!.Note.Contains("留下的 big"), "整套预设写明部件和与实战的差别");
+Check(sets.Sets[2].Preset!.Path != set.Path && sets.Sets[2].Preset!.Name != set.Name && sets.Sets[3].Preset == null, "整套不重名，单个部件不做整套");
 string temp = Directory.CreateTempSubdirectory("replay-list-").FullName;
 try
 {
     var library = new PresetLibrary(temp);
     library.SavePreset("vfx/x/c.avfx", "我的名字", "我的备注", PresetLibrary.DefaultGroup);
     var web = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-    var entries = two.Where(e => e.Preset != null).Select(e => e.Preset!).Distinct().Select(p => { var o = JsonSerializer.SerializeToNode(p, web)!.AsObject(); o["group"] = "副本"; return o; }).ToArray();
+    var entries = two.Where(e => e.Preset != null).Select(e => e.Preset!).Append(set).Distinct().Select(p => { var o = JsonSerializer.SerializeToNode(p, web)!.AsObject(); o["group"] = "副本"; return o; }).ToArray();
     string pack = Path.Combine(temp, "pack.json");
     File.WriteAllText(pack, JsonSerializer.Serialize(new { schema = "vfx-recorder-preset-pack", version = 1, groups = new[] { "副本" }, presets = entries }));
     library.ImportFile(pack);
     Check(library.Presets.Single(p => p.Path == "vfx/omen/eff/a.avfx") is { Group: "副本", KnownSpawn: PresetSpawn.Ground, Size: 100, Width: 16 }, "录制器导入后带着位置和长宽");
-    Check(library.Presets.Single(p => p.Path == "vfx/x/c.avfx") is { Name: "我的名字", Note: "我的备注" } && library.Presets.Count == 6, "已有的预设不改动");
+    Check(library.Presets.Single(p => p.Path == "vfx/x/c.avfx") is { Name: "我的名字", Note: "我的备注" } && library.Presets.Count == 7, "已有的预设不改动");
+    Check(library.Presets.Single(p => p.IsSet).Parts is [{ Path: "bg/a/big.avfx" }, { X: 3, Turn: 90 }, _], "录制器导入整套后带着全部部件");
 }
 finally { Directory.Delete(temp, true); }
 Console.WriteLine($"replay-list checks passed: {checks}");
 
+// The part of a scene file that holds its timelines: entry -> name, slots, animation data.
+static byte[] SceneFile(params (string Name, (uint Object, string Tag, int Frame, int Trigger)[] Commands)[] timelines)
+{
+    var body = new List<byte>(new byte[0x14 + 0x24]);
+    void Int(int v) => body.AddRange(BitConverter.GetBytes(v)); void Short(int v) => body.AddRange(BitConverter.GetBytes((short)v)); void Text(string t) => body.AddRange(Encoding.ASCII.GetBytes(t));
+    void Put(int at, int v) { var b = BitConverter.GetBytes(v); for (int i = 0; i < 4; i++) body[at + i] = b[i]; }
+    int table = body.Count; Int(8); Int(timelines.Length);
+    int first = body.Count; body.AddRange(new byte[0x2C * timelines.Length]);
+    for (int i = 0; i < timelines.Length; i++)
+    {
+        int entry = first + 0x2C * i; var (name, commands) = timelines[i];
+        Put(entry + 4, body.Count - entry); Text(name + "\0");
+        var objects = commands.Select(c => c.Object).Distinct().ToList();
+        Put(entry + 8, body.Count - entry); Put(entry + 12, objects.Count);
+        for (int s = 0; s < objects.Count; s++) { Int(100 + s); Int((int)objects[s]); }
+        Put(entry + 20, body.Count - entry);
+        Text("TMLB"); Int(0); Int(objects.Count * 2 + commands.Length);
+        var lists = new List<(int At, int From, int[] Ids)>();
+        for (int s = 0; s < objects.Count; s++)
+        {
+            int at = body.Count; Text("TMAC"); Int(28); Short(1000 + s); Short(100 + s); Int(0); Int(0); Int(0); Int(1); lists.Add((at + 20, at + 8, [2000 + s]));
+            at = body.Count; Text("TMTR"); Int(24); Short(2000 + s); Short(0); Int(0); Int(0); Int(0);
+            var own = Enumerable.Range(0, commands.Length).Where(c => commands[c].Object == objects[s]).Select(c => 3000 + c).ToArray(); Put(at + 16, own.Length); lists.Add((at + 12, at + 8, own));
+        }
+        for (int c = 0; c < commands.Length; c++) { Text(commands[c].Tag); Int(28); Short(3000 + c); Short(commands[c].Frame); Int(1); Int(77); Int(commands[c].Trigger); Int(0); }
+        foreach (var (at, from, ids) in lists) { Put(at, body.Count - from); foreach (int id in ids) Short(id); }
+    }
+    Put(0x24, table - 0x14);
+    return [.. body];
+}
 static void U16(Span<byte> b, int at, ushort v) => BinaryPrimitives.WriteUInt16LittleEndian(b[at..], v);
 static void U32(Span<byte> b, int at, uint v) => BinaryPrimitives.WriteUInt32LittleEndian(b[at..], v);
 static ushort Place(double metres) => (ushort)Math.Round((metres + 1000) * 65535 / 2000);

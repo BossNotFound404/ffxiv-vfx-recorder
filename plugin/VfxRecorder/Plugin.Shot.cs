@@ -29,7 +29,7 @@ public sealed partial class Plugin
         try
         {
             string? Version(string name) => pi.InstalledPlugins.FirstOrDefault(p => p.InternalName == name && p.IsLoaded)?.Version.ToString();
-            return new ShotLog(new(preset.Path, assetSha256, preset.Spawn ?? (CanPlay ? EffectPreset.SpawnName(SpawnFor(preset)) : null), IdsOf(preset.Path), canResize && CanPlay && SpawnFor(preset) == PresetSpawn.Ground ? DimensionsFor(preset) : null),
+            return new ShotLog(new(preset.Path, assetSha256, preset.Spawn ?? (CanPlay ? EffectPreset.SpawnName(SpawnFor(preset)) : null), IdsOf(preset.Path), canResize && CanPlay && SpawnFor(preset) == PresetSpawn.Ground && !preset.IsSet ? DimensionsFor(preset) : null),
                 new(gameBuild, client.TerritoryType, client.MapId, DisplayVersion, Version("RoundTableStudio"), Version("VFXEditor")));
         }
         catch (Exception error)

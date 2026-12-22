@@ -9,7 +9,7 @@ public sealed partial class Plugin
 {
     private enum PlayAction { None, Once, Loop, Stop }
 
-    private sealed record PlayRequest(PlayAction Action, string Path, PresetSpawn Spawn, EffectScale? Scale = null)
+    private sealed record PlayRequest(PlayAction Action, string Path, PresetSpawn Spawn, EffectScale? Scale = null, IReadOnlyList<PresetPart>? Parts = null)
     {
         internal EffectScale Size => Scale ?? EffectScale.One;
     }
@@ -18,7 +18,11 @@ public sealed partial class Plugin
     private string? loopPath;
     private PresetSpawn loopSpawn;
     private EffectScale loopSize = EffectScale.One;
-    private bool canResize;
+    private IReadOnlyList<PresetPart>? loopParts;
+    // What the last set put on the screen.
+    private readonly HashSet<object> setSpawns = [];
+    private string setPath = "";
+    private bool canResize, canArrange;
     private long loopRespawnAt;
     private readonly HashSet<object> ownSpawns = [];
     private string playNotice = "";
@@ -38,14 +42,55 @@ public sealed partial class Plugin
 
     private void DrawPlayback(EffectPreset preset, bool busy)
     {
-        if (ImGui.SmallButton("复制路径")) ImGui.SetClipboardText(preset.Path);
+        if (ImGui.SmallButton("复制路径")) ImGui.SetClipboardText(preset.Parts is { } own ? string.Join("\n", own.Select(p => p.Path).Distinct()) : preset.Path);
         ImGui.SameLine();
         if (ImGui.SmallButton("打开 VFXEditor"))
             playNotice = commands.ProcessCommand("/vfxedit") ? "" : "未找到 /vfxedit。请用 /xlplugins 安装或启用 VFXEditor。";
+        var spawn = SpawnFor(preset);
+        if (preset.IsSet) DrawSet(preset);
+        else DrawPlace(preset, spawn, busy);
+        EffectScale size = ScaleFor(preset);
+        if (floorNotice is { } floor && floor.Path == preset.Path)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f));
+            WrappedPresetText(floor.Text);
+            ImGui.PopStyleColor();
+        }
+        bool usable = playError == null && editorSeen;
+        ImGui.BeginDisabled(!usable || PlaybackBlocked || preset.IsSet && (preset.Parts == null || !canArrange));
+        if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn, size, preset.Parts);
+        ImGui.SameLine();
+        if (ImGui.Button("循环播放")) playRequest = new(PlayAction.Loop, preset.Path, spawn, size, preset.Parts);
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        ImGui.BeginDisabled(!usable);
+        if (ImGui.Button("停止")) playRequest = new(PlayAction.Stop, preset.Path, spawn);
+        ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("停止循环，并清掉 VFXEditor 里所有正在显示的预览，包括在编辑器里自己放的。");
+        if (playError != null) WrappedPresetText(playError);
+        else if (verificationRun is { Phase: VerifyPhase.Empty }) ImGui.TextDisabled("正在采空场，采完就能播放。");
+        else if (Looping) ImGui.TextDisabled($"正在循环播放 · 由 VFXEditor {editorVersion} 播放，它的窗口不用打开");
+        if (playNotice.Length > 0) WrappedPresetText(playNotice);
+    }
+
+    private void DrawSet(EffectPreset preset)
+    {
+        if (preset.Parts is not { } parts)
+        {
+            WrappedPresetText("这个整套预设的部件信息丢失了，不能播放。请移除它，再从回放清单重新导入。");
+            return;
+        }
+        WrappedPresetText($"整套播放：{parts.Count} 个部件同时放在脚下，位置、朝向和大小按游戏的场景文件。");
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(string.Join("\n", parts.Select(p => p.Path)));
+        if (editorSeen && playError == null && !canArrange) WrappedPresetText("这个版本的 VFXEditor 不能摆放部件，请改为逐个播放。");
+    }
+
+    private void DrawPlace(EffectPreset preset, PresetSpawn spawn, bool busy)
+    {
         ImGui.BeginDisabled(busy);
         ImGui.TextUnformatted("播放位置");
         var advice = AdviceFor(preset.Path);
-        var spawn = SpawnFor(preset);
         foreach (var option in new[] { PresetSpawn.Ground, PresetSpawn.Self, PresetSpawn.Target, PresetSpawn.Link })
         {
             ImGui.SameLine();
@@ -65,29 +110,6 @@ public sealed partial class Plugin
         else if (spawn != PresetSpawn.Link)
             WrappedPresetText(MarkerOf(preset.Path) == null ? "挂在角色身上的特效按原始大小播放。"
                 : "挂在角色身上时不能调整大小，这个范围提示会按很小的原始大小播放。要按实战大小播放，请选「脚下」。");
-        EffectScale size = ScaleFor(preset);
-        if (floorNotice is { } floor && floor.Path == preset.Path)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f));
-            WrappedPresetText(floor.Text);
-            ImGui.PopStyleColor();
-        }
-        bool usable = playError == null && editorSeen;
-        ImGui.BeginDisabled(!usable || PlaybackBlocked);
-        if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn, size);
-        ImGui.SameLine();
-        if (ImGui.Button("循环播放")) playRequest = new(PlayAction.Loop, preset.Path, spawn, size);
-        ImGui.EndDisabled();
-        ImGui.SameLine();
-        ImGui.BeginDisabled(!usable);
-        if (ImGui.Button("停止")) playRequest = new(PlayAction.Stop, preset.Path, spawn);
-        ImGui.EndDisabled();
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("停止循环，并清掉 VFXEditor 里所有正在显示的预览，包括在编辑器里自己放的。");
-        if (playError != null) WrappedPresetText(playError);
-        else if (verificationRun is { Phase: VerifyPhase.Empty }) ImGui.TextDisabled("正在采空场，采完就能播放。");
-        else if (Looping) ImGui.TextDisabled($"正在循环播放 · 由 VFXEditor {editorVersion} 播放，它的窗口不用打开");
-        if (playNotice.Length > 0) WrappedPresetText(playNotice);
     }
 
     private string editorVersion = "";
@@ -109,7 +131,7 @@ public sealed partial class Plugin
         try
         {
             var editor = VfxEditorPlayback.Find(a => pi.GetPlugin(a) is { InternalName: "VFXEditor", IsLoaded: true });
-            (playError, editorSeen, editorVersion, canResize) = (null, true, editor.Version, editor.CanResize);
+            (playError, editorSeen, editorVersion, canResize, canArrange) = (null, true, editor.Version, editor.CanResize, editor.CanArrange);
             return editor;
         }
         catch (InvalidOperationException error)
@@ -159,36 +181,39 @@ public sealed partial class Plugin
             {
                 verificationLooping |= verificationRun != null;   // ends with the verification it was played for
                 loopPath = request.Action == PlayAction.Loop ? request.Path : null;
-                (loopSpawn, loopSize) = (request.Spawn, request.Size);
-                PlayOnce(editor, request.Path, request.Spawn, request.Size);
+                (loopSpawn, loopSize, loopParts) = (request.Spawn, request.Size, request.Parts);
+                PlayOnce(editor, request.Path, request.Spawn, request.Size, request.Parts);
             }
             if (autoPlay is { } automatic)
             {
                 autoPlay = null;
                 if (!Looping && linkEnds == null)
                 {
-                    PlayOnce(editor, automatic.Path, automatic.Spawn, automatic.Size);
+                    PlayOnce(editor, automatic.Path, automatic.Spawn, automatic.Size, automatic.Parts);
                     recordedLink = automatic.Spawn == PresetSpawn.Link;
                 }
             }
             var shown = editor.Spawned();
             ownSpawns.RemoveWhere(key => !shown.Any(s => Equals(s.Key, key)));
+            setSpawns.RemoveWhere(key => !ownSpawns.Contains(key));
+            // A set is on screen until its last part is gone.
+            bool Showing(string path) => loopParts != null && path == setPath ? setSpawns.Count > 0 : shown.Any(s => s.Path == path);
             if (resizeRequest is { } resize)
             {
                 resizeRequest = null;
                 if (loopPath == resize.Path) loopSize = resize.Size;
                 foreach (var s in shown.Where(s => s.Path == resize.Path && ownSpawns.Contains(s.Key) && s.Spawn == PresetSpawn.Ground)) editor.Resize(s.Key, resize.Size);
             }
-            if (loopPath is { } path && !shown.Any(s => s.Path == path))
+            if (loopPath is { } path && !Showing(path))
             {
                 // Played to its end: repeat after a short pause, as VFXEditor's own loop does.
                 if (loopRespawnAt == 0) loopRespawnAt = Environment.TickCount64 + LoopDelayMs;
-                else if (Environment.TickCount64 >= loopRespawnAt) PlayOnce(editor, path, loopSpawn, loopSize);
+                else if (Environment.TickCount64 >= loopRespawnAt) PlayOnce(editor, path, loopSpawn, loopSize, loopParts);
             }
             if (verifyPlaybackAt != 0 && Environment.TickCount64 >= verifyPlaybackAt && verificationRun is { Phase: VerifyPhase.AwaitPlayback } run)
             {
                 verifyPlaybackAt = 0;
-                if (shown.Any(s => s.Path == loopPath)) run.StartPlaying.TrySetResult();
+                if (loopPath is { } looped && Showing(looped)) run.StartPlaying.TrySetResult();
                 else playNotice = "特效没有出现在 VFXEditor 的预览里，没有开始采样。请检查播放位置，或自己播放后点「已在播放，采样」。";
             }
             LearnSpawn(shown);
@@ -202,9 +227,37 @@ public sealed partial class Plugin
         }
     }
 
-    private void PlayOnce(VfxEditorPlayback editor, string path, PresetSpawn spawn, EffectScale size)
+    // All parts in one frame, so that they start together.
+    private void PlaySet(VfxEditorPlayback editor, string path, IReadOnlyList<PresetPart> parts)
+    {
+        if (!editor.CanArrange) throw new InvalidOperationException("这个版本的 VFXEditor 不能摆放部件，请改为逐个播放。");
+        // Checked first: a set with a part missing would look finished.
+        if (parts.FirstOrDefault(p => !presetData.FileExists(p.Path)) is { } missing) throw new InvalidOperationException("游戏里没有这个部件：" + missing.Path);
+        var player = verificationObjects.LocalPlayer ?? throw new InvalidOperationException("读取不到当前角色，请等登录完成。");
+        setSpawns.Clear();
+        setPath = path;
+        foreach (var part in parts)
+        {
+            var before = editor.Spawned().Select(s => s.Key).ToHashSet();
+            editor.Play(part.Path, PresetSpawn.Ground);
+            var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
+            if (added.Count == 0) throw new InvalidOperationException($"VFXEditor 没有放出部件 {part.Path}，整套不完整。请点「停止」清掉其余部件。");
+            var (position, turn) = part.Place(player.Position, player.Rotation);
+            foreach (var s in added)
+            {
+                ownSpawns.Add(s.Key);
+                setSpawns.Add(s.Key);
+                editor.Arrange(s.Key, position, turn, part.Scale);
+            }
+        }
+        playNotice = "";
+    }
+
+    private void PlayOnce(VfxEditorPlayback editor, string path, PresetSpawn spawn, EffectScale size, IReadOnlyList<PresetPart>? parts)
     {
         loopRespawnAt = 0;
+        if (parts != null) { PlaySet(editor, path, parts); return; }
+        if (path.StartsWith(PresetLibrary.SetFolder, StringComparison.Ordinal)) throw new InvalidOperationException("这个整套预设的部件信息丢失了，请重新导入。");
         var before = editor.Spawned().Select(s => s.Key).ToHashSet();
         if (spawn == PresetSpawn.Link)
         {
@@ -249,7 +302,7 @@ public sealed partial class Plugin
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SpawnAdvice> spawnAdvice = new();
 
-    private PresetSpawn SpawnFor(EffectPreset preset) => preset.KnownSpawn ?? AdviceFor(preset.Path).Spawn;
+    private PresetSpawn SpawnFor(EffectPreset preset) => preset.IsSet ? PresetSpawn.Ground : preset.KnownSpawn ?? AdviceFor(preset.Path).Spawn;
 
     // From the game's own file, read once per effect.
     private SpawnAdvice AdviceFor(string path) => spawnAdvice.GetOrAdd(path, key =>
@@ -326,7 +379,7 @@ public sealed partial class Plugin
     {
         verificationLooping = true;
         verifyPlaybackAt = Environment.TickCount64 + VerifySettleMs;
-        playRequest = new(PlayAction.Loop, preset.Path, SpawnFor(preset), ScaleFor(preset));
+        playRequest = new(PlayAction.Loop, preset.Path, SpawnFor(preset), ScaleFor(preset), preset.Parts);
     }
 
     private bool CanPlay => editorSeen && playError == null;

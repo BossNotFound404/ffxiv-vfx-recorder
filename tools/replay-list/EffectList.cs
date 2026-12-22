@@ -7,10 +7,14 @@ internal sealed record ActionInfo(uint Id, string Name, double CastSeconds, int 
     string? Omen, string? CastEffect, string? StartEffect, string? StartTimeline, string? EndTimeline, string? HitTimeline);
 internal sealed record NpcInfo(string Name, uint ModelRow, string? Skeleton);
 
-// One effect of a scene group, with its place and scale from the middle of the group.
-internal sealed record ScenePiece(string Path, double X, double Y, double Z, double ScaleX, double ScaleY, double ScaleZ);
-// What the game puts into a scene as one thing: a tower is a pillar of light and a glow at its foot.
-internal sealed record SceneGroup(string Name, IReadOnlyList<ScenePiece> Pieces);
+// One effect of a scene group, with its place, turn (degrees) and scale from the middle of the group.
+internal sealed record ScenePiece(string Path, double X, double Y, double Z, double ScaleX, double ScaleY, double ScaleZ, double Turn = 0, bool Tilted = false);
+// `Start`: seconds into the stage. `Switched`: the game also changes its look, which nothing here can do.
+internal sealed record StagePart(ScenePiece Piece, double Start, bool Switched);
+// What is on screen together. No names: the group has no stages, all of it is always there.
+internal sealed record SceneStage(IReadOnlyList<string> Names, IReadOnlyList<StagePart> Parts, IReadOnlyList<string> Before);
+// What the game puts into a scene as one thing, such as a tower or a pool on the floor.
+internal sealed record SceneGroup(string Name, IReadOnlyList<ScenePiece> Pieces, IReadOnlyList<SceneStage>? Stages = null);
 
 internal interface IGameTables
 {
@@ -52,7 +56,21 @@ internal sealed class Effect(string path, string kind)
 
 internal sealed record Attempt(int Number, double Start, double? Pull, double End);
 
-internal sealed record Report(uint Build, bool Complete, Attempt[] Attempts, Effect[] Effects, string[] Problems);
+internal sealed record Report(uint Build, bool Complete, Attempt[] Attempts, Effect[] Effects, string[] Problems)
+{
+    public SceneSet[] Sets { get; init; } = [];
+}
+
+// One stage of a scene group. Its preset plays all parts together; a stage of one part needs none.
+internal sealed class SceneSet(string group, SceneStage stage)
+{
+    public string Group { get; } = group;
+    public IReadOnlyList<string> Names { get; } = stage.Names;
+    public IReadOnlyList<StagePart> Parts { get; } = stage.Parts;
+    public IReadOnlyList<string> Before { get; } = stage.Before;
+    public bool InPresets { get; set; }
+    public PresetEntry? Preset { get; set; }
+}
 
 // What the enemies showed in one recording. Players appear nowhere in it: neither names nor ids.
 internal static class EffectList
@@ -80,6 +98,8 @@ internal static class EffectList
         var unknownAnimations = new HashSet<string>();
         var told = new HashSet<(uint Actor, uint Ms, string Path, string Kind)>();
         int strangers = 0;
+        var sets = new List<SceneSet>();
+        var staged = new HashSet<SceneGroup>(ReferenceEqualityComparer.Instance);
         var lit = new Dictionary<(int Attempt, int Part), ushort>();
 
         string Name(string name) => replay.HiddenNames.GetValueOrDefault(name, name);
@@ -114,6 +134,9 @@ internal static class EffectList
         void AddGroup(SceneGroup group, Segment s, Use use)
         {
             int parts = group.Pieces.Select(p => p.Path).Distinct(StringComparer.Ordinal).Count();
+            if (staged.Add(group))
+                foreach (var stage in group.Stages ?? [])
+                    if (!sets.Any(o => o.Group == group.Name && o.Names.SequenceEqual(stage.Names) && o.Parts.SequenceEqual(stage.Parts))) sets.Add(new(group.Name, stage));
             foreach (var piece in group.Pieces)
             {
                 Add(piece.Path, Scene, s, use, null, null);
@@ -189,7 +212,7 @@ internal static class EffectList
         if (missing > 0) problems.Add($"有 {missing} 个特效文件在现在的游戏里已经没有了，列表里标为“文件已不在”。");
         var order = new[] { Area, Marker, Tether, Scene, Casting, Motion, Hit };
         return new(replay.Build, replay.Complete, attempts,
-            effects.Values.OrderBy(e => Array.IndexOf(order, e.Kind)).ThenBy(e => e.Scene.Count == 0 ? "" : e.Scene[0].Group, StringComparer.Ordinal).ThenByDescending(e => e.Uses.Count).ThenBy(e => e.Path, StringComparer.Ordinal).ToArray(), problems.ToArray());
+            effects.Values.OrderBy(e => Array.IndexOf(order, e.Kind)).ThenBy(e => e.Scene.Count == 0 ? "" : e.Scene[0].Group, StringComparer.Ordinal).ThenByDescending(e => e.Uses.Count).ThenBy(e => e.Path, StringComparer.Ordinal).ToArray(), problems.ToArray()) { Sets = sets.OrderBy(s => s.Group, StringComparer.Ordinal).ToArray() };
     }
 
     // From one restart to the next. Zero is the first blow a player lands on an enemy: a chapter only marks

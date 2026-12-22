@@ -35,7 +35,7 @@ internal sealed record RecordingLabel(string Name, string Group, EffectPreset Pr
         File.WriteAllText(temp, JsonSerializer.Serialize(new
         {
             schema = Schema, name = Name, requestToken, recordedAt = RecordedAt.ToString("O", CultureInfo.InvariantCulture),
-            gameBuild = GameBuild, preset = new { path = Preset.Path, name = Preset.Name, group = Preset.Group },
+            gameBuild = GameBuild, preset = new { path = Preset.Path, name = Preset.Name, group = Preset.Group, parts = Preset.Parts },
         }, options), new UTF8Encoding(false));
         File.Move(temp, target, true);
     }

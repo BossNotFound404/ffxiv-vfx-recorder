@@ -281,9 +281,17 @@ public sealed partial class Plugin
 
     private async Task<VerifyTarget> LoadVerifyTargetAsync(string path, CancellationToken token)
     {
-        var resource = await presetData.GetFileAsync<FileResource>(path, token).ConfigureAwait(false)
-            ?? throw new InvalidDataException("本地游戏中找不到该 AVFX，请检查预设路径。");
-        string sha = Convert.ToHexString(SHA256.HashData(resource.Data));
+        async Task<string> HashOf(string file) => Convert.ToHexString(SHA256.HashData((await presetData.GetFileAsync<FileResource>(file, token).ConfigureAwait(false)
+            ?? throw new InvalidDataException("本地游戏中找不到该 AVFX，请检查预设路径。")).Data));
+        string sha;
+        if (presetLibrary?.Presets.FirstOrDefault(p => p.Path == path)?.Parts is { } parts)
+        {
+            // Of a set: every file and where it stands, so that a changed set is verified again.
+            var all = new StringBuilder();
+            foreach (var part in parts) all.Append(await HashOf(part.Path).ConfigureAwait(false)).Append(JsonSerializer.Serialize(part)).Append('\n');
+            sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(all.ToString())));
+        }
+        else sha = await HashOf(path).ConfigureAwait(false);
         string gameDir = Path.GetDirectoryName(Environment.ProcessPath)!;
         string build = Encoding.UTF8.GetString(FanSequenceBridge.ReadFile(Path.Combine(gameDir, "ffxivgame.ver"), 512)).Trim('\uFEFF', '\r', '\n', ' ');
         if (build.Length is 0 or > 80 || build.Any(char.IsControl))

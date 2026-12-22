@@ -22,7 +22,7 @@ public sealed partial class Plugin
         FloorNotice? found = null;
         try
         {
-            if (pickedPreset is { } preset && client.IsLoggedIn && !ChangingArea && AdviceFor(preset.Path).PaintsFloor &&
+            if (pickedPreset is { } preset && client.IsLoggedIn && !ChangingArea && (preset.Parts?.Any(p => AdviceFor(p.Path).PaintsFloor) ?? AdviceFor(preset.Path).PaintsFloor) &&
                 PlayedAt(SpawnFor(preset)) is { } place && FloorAdvice.Warning(true, place.Y, FloorBelow(place)) is { } text)
                 found = new(preset.Path, text);
         }

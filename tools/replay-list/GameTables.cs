@@ -129,29 +129,37 @@ internal sealed partial class GameTables : IGameTables
     private SceneGroup? Group(string path, Matrix4x4 root)
     {
         var pieces = new List<ScenePiece>();
-        if (!Collect(path, root, pieces, 0)) return null;
-        return new(GroupName().Replace(path[(path.LastIndexOf('/') + 1)..], ""), pieces.Distinct().ToArray());
+        var stages = new List<SceneStage>();
+        if (!Collect(path, root, pieces, stages, 0)) return null;
+        // What is always there can come from several files inside this one.
+        var always = stages.Where(s => s.Names.Count == 0).SelectMany(s => s.Parts).Distinct().ToArray();
+        stages.RemoveAll(s => s.Names.Count == 0);
+        if (always.Length > 0) stages.Add(new([], always, []));
+        return new(GroupName().Replace(path[(path.LastIndexOf('/') + 1)..], ""), pieces.Distinct().ToArray(), stages);
     }
 
-    private bool Collect(string path, Matrix4x4 parent, List<ScenePiece> pieces, int depth)
+    private bool Collect(string path, Matrix4x4 parent, List<ScenePiece> pieces, List<SceneStage> stages, int depth)
     {
         SgbFile? file;
         try { file = depth < 8 ? game.GetFile<SgbFile>(path) : null; }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
         if (file == null) return false;
+        var own = new Dictionary<uint, ScenePiece>();
         foreach (var o in file.LayerGroups.SelectMany(g => g.Layers).SelectMany(l => l.InstanceObjects))
         {
             var t = o.Transform;
             var here = Matrix4x4.CreateScale(t.Scale.X, t.Scale.Y, t.Scale.Z) * Matrix4x4.CreateRotationX(t.Rotation.X) * Matrix4x4.CreateRotationY(t.Rotation.Y) *
                 Matrix4x4.CreateRotationZ(t.Rotation.Z) * Matrix4x4.CreateTranslation(t.Translation.X, t.Translation.Y, t.Translation.Z) * parent;
-            if (o.Object is LayerCommon.SharedGroupInstanceObject inner) Collect(inner.AssetPath, here, pieces, depth + 1);
+            if (o.Object is LayerCommon.SharedGroupInstanceObject inner) Collect(inner.AssetPath, here, pieces, stages, depth + 1);
             else if (o.Object is LayerCommon.VFXInstanceObject { AssetPath.Length: > 0 } effect)
             {
                 static double Length(float x, float y, float z) => Math.Round(new Vector3(x, y, z).Length(), 2);
-                pieces.Add(new(effect.AssetPath, Math.Round(here.M41, 2), Math.Round(here.M42, 2), Math.Round(here.M43, 2),
-                    Length(here.M11, here.M12, here.M13), Length(here.M21, here.M22, here.M23), Length(here.M31, here.M32, here.M33)));
+                double high = Length(here.M21, here.M22, here.M23), turn = Math.Round(Math.Atan2(here.M31, here.M33) * 180 / Math.PI, 1);
+                pieces.Add(own[o.InstanceId] = new(effect.AssetPath, Math.Round(here.M41, 2), Math.Round(here.M42, 2), Math.Round(here.M43, 2),
+                    Length(here.M11, here.M12, here.M13), high, Length(here.M31, here.M32, here.M33), turn == 0 ? 0 : turn, here.M22 < high * 0.999));
             }
         }
+        stages.AddRange(SceneStages.Of(SceneStages.Read(file.Data), own));
         return true;
     }
 

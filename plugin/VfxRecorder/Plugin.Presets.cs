@@ -186,7 +186,7 @@ public sealed partial class Plugin
 
     private void DrawPresetDetails(EffectPreset selected, bool busy)
     {
-        WrappedPresetText(selected.Path);
+        WrappedPresetText(selected.Parts is { } parts ? string.Join("\n", parts.Select(p => p.Path).Distinct()) : selected.Path);
         DrawPlayback(selected, busy);
         WrappedPresetText(selected.CaptureKind switch
         {
@@ -194,6 +194,7 @@ public sealed partial class Plugin
             PresetCaptureKind.Fan => "在下面验证后录制。固定机位，让蓝扇从出现到消失都在画面里。",
             _ => "待验证。可以在下面采样，检查播放时出现的绘制差异。",
         });
+        if (selected.IsSet) return;   // no file of its own to read
         ImGui.BeginDisabled(busy);
         DrawPresetTextures(selected);
         ImGui.EndDisabled();

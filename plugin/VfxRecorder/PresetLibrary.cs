@@ -11,6 +11,24 @@ internal enum PresetCaptureKind { Unverified, Fan, Tower }
 // Link (S11a): from the player to the target, for tethers. VFXEditor has no such button.
 internal enum PresetSpawn { Ground, Self, Target, Link }
 
+// One effect of a set: where it stands, how it is turned (degrees) and how large, from the middle of the set.
+internal sealed record PresetPart(string Path, double X = 0, double Y = 0, double Z = 0, double Turn = 0, double ScaleX = 1, double ScaleY = 1, double ScaleZ = 1)
+{
+    private const double Farthest = 1000, Largest = 1000;
+
+    [JsonIgnore]
+    internal bool Valid => new[] { X, Y, Z }.All(v => Math.Abs(v) <= Farthest) && Math.Abs(Turn) <= 360 &&
+        new[] { ScaleX, ScaleY, ScaleZ }.All(v => v is > 0 and <= Largest);   // false for what is not a number
+
+    [JsonIgnore]
+    internal EffectScale Scale => new(ScaleX, ScaleY, ScaleZ);
+
+    // For a set in the middle of `origin`, turned by `heading` radians as a character is.
+    internal (System.Numerics.Vector3 Position, float Turn) Place(System.Numerics.Vector3 origin, float heading) =>
+        (origin + System.Numerics.Vector3.Transform(new((float)X, (float)Y, (float)Z), System.Numerics.Quaternion.CreateFromYawPitchRoll(heading, 0, 0)),
+            heading + (float)(Turn * Math.PI / 180));
+}
+
 internal sealed record EffectPreset(string Path, string Name, string Note, string Group)
 {
     [JsonIgnore]
@@ -30,6 +48,12 @@ internal sealed record EffectPreset(string Path, string Name, string Note, strin
     public double? Width { get; init; }
     // Upwards, when that is not the same.
     public double? Height { get; init; }
+
+    // M2f: the effects of a set, played together. Its Path is a name of its own and no file.
+    public IReadOnlyList<PresetPart>? Parts { get; init; }
+
+    [JsonIgnore]
+    internal bool IsSet => Path.StartsWith(PresetLibrary.SetFolder, StringComparison.Ordinal);
 
     [JsonIgnore]
     internal PresetSpawn? KnownSpawn => ParseSpawn(Spawn);
@@ -55,6 +79,8 @@ internal sealed class PresetLibrary
     internal const string FanPath = "vfx/monster/gimmick3/eff/n4gb_b_g02c0a1.avfx";
     internal const string TowerPath = "vfx/omen/eff/m0119_trap_01t.avfx";
     internal const string DefaultGroup = "未分组";
+    internal const string SetFolder = "vfx/scene_set/";
+    internal const int MaxParts = 64;
     internal const int MaxPathLength = 512, MaxNameLength = 128, MaxNoteLength = 2048, MaxGroupLength = 80;
     private const int MaxFileBytes = 8 * 1024 * 1024, MaxPresets = 5000, MaxGroups = 1000;
     private const string StoreSchema = "vfx-recorder-preset-library", PackSchema = "vfx-recorder-preset-pack";
@@ -133,9 +159,19 @@ internal sealed class PresetLibrary
         string note = (p.Note ?? "").ReplaceLineEndings("\n");
         if (note.Length > MaxNoteLength || note.Any(c => char.IsControl(c) && c is not ('\n' or '\t')))
             throw new InvalidDataException($"备注最多 {MaxNoteLength} 个字符，可换行。");
-        return new(NormalizePath(p.Path), Label(p.Name, MaxNameLength, "预设名称"), note,
+        string path = NormalizePath(p.Path);
+        return new(path, Label(p.Name, MaxNameLength, "预设名称"), note,
             Label(p.Group, MaxGroupLength, "分组名称")) { Spawn = EffectPreset.ParseSpawn(p.Spawn) is { } s ? EffectPreset.SpawnName(s) : null,
-            Size = EffectSize.Valid(p.Size), Width = EffectSize.Valid(p.Width), Height = EffectSize.Valid(p.Height) };
+            Size = EffectSize.Valid(p.Size), Width = EffectSize.Valid(p.Width), Height = EffectSize.Valid(p.Height),
+            Parts = path.StartsWith(SetFolder, StringComparison.Ordinal) ? KnownParts(p.Parts) : null };
+    }
+
+    // All of them or none: a set with one part missing would look finished.
+    private static IReadOnlyList<PresetPart>? KnownParts(IReadOnlyList<PresetPart>? parts)
+    {
+        if (parts is not { Count: > 0 and <= MaxParts } || parts.Any(p => p is not { Valid: true })) return null;
+        try { return parts.Select(p => p with { Path = NormalizePath(p.Path) }).ToArray(); }
+        catch (InvalidDataException) { return null; }
     }
 
     private static string? FindGroup(Document doc, string name) => doc.Groups.Find(g => GroupComparer.Equals(g, name));
@@ -163,7 +199,7 @@ internal sealed class PresetLibrary
             var items = new List<EffectPreset>(state.Presets);
             int index = items.FindIndex(p => p.Path == item.Path);
             if (index < 0) items.Add(item);
-            else items[index] = item with { Spawn = items[index].Spawn, Size = items[index].Size, Width = items[index].Width, Height = items[index].Height };   // the form does not show it (S10)
+            else items[index] = item with { Spawn = items[index].Spawn, Size = items[index].Size, Width = items[index].Width, Height = items[index].Height, Parts = items[index].Parts };   // the form does not show it (S10)
             Commit(state with { Presets = items, SelectedPath = select || state.SelectedPath == "" ? item.Path : state.SelectedPath });
         }
     }
