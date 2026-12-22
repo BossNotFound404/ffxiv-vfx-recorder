@@ -14,6 +14,7 @@ public sealed partial class Plugin
     private int standinRequest;   // 1 place, 2 remove
     private uint standinTerritory;
     private string standinNotice = "";
+    private float? standinFade;   // asked for on the panel
     private ICallGateProvider<object>? standinLeaving;
 
     private bool ChangingArea => condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51];
@@ -31,6 +32,7 @@ public sealed partial class Plugin
     // The studio plugin calls this right before it changes the scene, while everything still exists.
     private void RegisterStandin()
     {
+        standin.Opacity = shortcutSettings.StandinOpacity;
         standinLeaving = pi.GetIpcProvider<object>("VfxRecorder.SceneLeaving");
         standinLeaving.RegisterAction(() => RemoveStandin(""));
     }
@@ -51,13 +53,32 @@ public sealed partial class Plugin
         ImGui.BeginDisabled(busy || !standin.Exists);
         if (ImGui.Button("移除替身")) standinRequest = 2;
         ImGui.EndDisabled();
+        float opacity = shortcutSettings.StandinOpacity;
+        ImGui.BeginDisabled(busy);
+        ImGui.SetNextItemWidth(160);
+        if (ImGui.SliderFloat("替身透明度", ref opacity, Standin.LeastOpacity, 1, "%.2f", ImGuiSliderFlags.AlwaysClamp)) FadeStandin(opacity);
+        if (ImGui.IsItemDeactivatedAfterEdit()) pi.SavePluginConfig(shortcutSettings);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("只改变替身本身，连线的亮度不变。用 OBS 直接录屏时设为 0.01，画面里就只剩连线。");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("隐去")) { FadeStandin(Standin.LeastOpacity); pi.SavePluginConfig(shortcutSettings); }
+        ImGui.SameLine();
+        if (ImGui.SmallButton("不透明")) { FadeStandin(1); pi.SavePluginConfig(shortcutSettings); }
+        ImGui.EndDisabled();
         if (standinNotice.Length > 0) WrappedPresetText(standinNotice);
+    }
+
+    private void FadeStandin(float opacity)
+    {
+        shortcutSettings.StandinOpacity = opacity;
+        standinFade = opacity;
     }
 
     // Framework thread, before playback uses it.
     private void UpdateStandin()
     {
         int request = Interlocked.Exchange(ref standinRequest, 0);
+        if (standinFade is { } fade) { standinFade = null; standin.Opacity = fade; }
         if (request == 0 && !standin.Exists) return;
         try
         {

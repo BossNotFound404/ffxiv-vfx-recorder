@@ -36,6 +36,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ExportPreview { get; set; } = true;
     // S10: play the preset once through VFXEditor when a take has started.
     public bool PlayOnRecord { get; set; } = true;
+    // S11d: how solid a tether's stand-in is, for screen recordings that should not show it.
+    public float StandinOpacity { get; set; } = 1;
 }
 
 public sealed partial class Plugin

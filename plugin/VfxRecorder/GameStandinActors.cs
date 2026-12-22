@@ -39,6 +39,7 @@ internal sealed unsafe class GameStandinActors : IStandinActors
 
     public bool ReadyToDraw(nint address) => ((GameObject*)address)->IsReadyToDraw();
     public void Show(nint address) => ((GameObject*)address)->EnableDraw();
+    public void Fade(nint address, float opacity) => ((Character*)address)->Alpha = opacity;
     public void Delete(uint index)
     {
         var manager = ClientObjectManager.Instance();

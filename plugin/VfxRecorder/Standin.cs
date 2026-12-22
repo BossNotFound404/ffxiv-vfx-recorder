@@ -10,6 +10,7 @@ internal interface IStandinActors
     void Dress(nint address, nint source, Vector3 position, float rotation);
     bool ReadyToDraw(nint address);
     void Show(nint address);
+    void Fade(nint address, float opacity);
     void Delete(uint index);
 }
 
@@ -19,9 +20,23 @@ internal interface IStandinActors
 internal sealed class Standin(IStandinActors actors)
 {
     internal const long LoadLimitMs = 5000;
+    internal const float LeastOpacity = 0.01f;   // as the studio plugin does for the player
     private uint index;
     private nint address;
     private long deadline;
+
+    private float opacity = 1;
+
+    // Kept for the next one too. Only the character fades: a tether on it keeps its own brightness.
+    internal float Opacity
+    {
+        get => opacity;
+        set
+        {
+            opacity = float.IsFinite(value) ? Math.Clamp(value, LeastOpacity, 1) : 1;
+            if (Alive) actors.Fade(address, opacity);
+        }
+    }
 
     internal bool Shown { get; private set; }
     internal bool Exists => address != 0;
@@ -36,7 +51,11 @@ internal sealed class Standin(IStandinActors actors)
         if (!actors.TryCreate(out uint slot, out nint made) || made == 0)
             throw new InvalidOperationException("游戏没有空位再放一个角色，替身没有创建。");
         (index, address, Position, deadline, Shown) = (slot, made, position, now + LoadLimitMs, false);
-        try { actors.Dress(made, source, position, rotation); }
+        try
+        {
+            actors.Dress(made, source, position, rotation);
+            actors.Fade(made, opacity);   // copying the player also copies the player's own opacity
+        }
         catch { Remove(); throw; }
     }
 

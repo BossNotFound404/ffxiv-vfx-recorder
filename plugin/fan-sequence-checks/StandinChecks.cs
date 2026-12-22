@@ -29,6 +29,8 @@ internal static class StandinChecks
         }
         public bool ReadyToDraw(nint address) => Ready;
         public void Show(nint address) => Visible.Add(address);
+        internal readonly Dictionary<nint, float> Opacity = [];
+        public void Fade(nint address, float opacity) => Opacity[address] = opacity;
         public void Delete(uint index)
         {
             if (!Slots.Remove(index, out nint gone) || !Mine.Contains(gone)) Foreign++;
@@ -51,6 +53,18 @@ internal static class StandinChecks
         standin.Remove();
         standin.Remove();
         Require(game.Left == 0 && !standin.Exists && game.Foreign == 0, "移除应删除替身，重复移除不应再删。");
+
+        standin.Opacity = 0.3f;
+        standin.Place(1, default, 0, 40);
+        Require(game.Opacity[standin.Address] == 0.3f, "新替身应沿用设好的透明度。");
+        standin.Opacity = 0;
+        Require(game.Opacity[standin.Address] == Standin.LeastOpacity, "透明度最低为 0.01。");
+        standin.Opacity = float.NaN;
+        Require(game.Opacity[standin.Address] == 1, "无效的透明度应按不透明处理。");
+        int faded = game.Opacity.Count;
+        standin.Remove();
+        standin.Opacity = 0.5f;
+        Require(game.Opacity.Count == faded, "没有替身时不应改动别的角色。");
 
         game.Ready = false;
         standin.Place(1, default, 0, 100);
