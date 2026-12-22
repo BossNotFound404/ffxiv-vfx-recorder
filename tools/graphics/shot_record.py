@@ -195,8 +195,9 @@ def build(index, capture, report):
         ground["heightMetres"] = float(np.linalg.norm(_apply(from_pixel, middle[3]) - _apply(from_pixel, middle[2])))
 
     # What the effect itself says goes before what was asked for. An area marker is one metre at 1.
+    # Before M2d the state of an effect on a character was read as if it stood in the scene: not to be used.
     # A line is one metre long and one to each side at 1; its size is no single number.
-    size, tall, across, seen_object = raw["effect"].get("size"), None, raw["effect"].get("width"), sample.get("effect")
+    size, tall, across, seen_object = raw["effect"].get("size"), None, raw["effect"].get("width"), sample.get("effect") if spawn == "ground" else None
     length = size if across is not None else None
     if seen_object and None not in seen_object["scale"]:
         x, tall, z = seen_object["scale"]
@@ -217,7 +218,7 @@ def build(index, capture, report):
         "effect": {**{k: raw["effect"].get(k) for k in ("path", "sha256", "spawn", "ids")}, "origin": origin,
                    "playedSize": size, "playedHeight": tall, "radiusMetres": size if marker else None,
                    "lengthMetres": length, "widthMetres": across,
-                   "headingDegrees": None if heading is None else math.degrees(heading), "originFrom": source, "object": sample.get("effect")},
+                   "headingDegrees": None if heading is None else math.degrees(heading), "originFrom": source, "object": seen_object},
         "link": _link(sample) if spawn == "link" and sample.get("end") else None,
         "camera": {"fixed": fixed, "movedPixels": moved, "position": center, "fromOrigin": center - np.array(origin),
                    "heightAboveGround": float(center[1] - origin[1]), "forward": forward, "pitchDownDegrees": pitch,

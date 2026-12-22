@@ -137,6 +137,12 @@ class ExportTests(unittest.TestCase):
         self.assertIsNone(shot["effect"]["playedSize"])
         self.assertNotIn("范围半径", shot["summary"])
 
+    def test_the_state_of_an_effect_on_a_character_is_not_used(self):
+        _, shot = self.export([self.sample(0, self.top, effect=(1e30, 0, 5), scale=(7e8, 1e-30, 3))], spawn="self")
+        effect = shot["effect"]
+        self.assertEqual((effect["object"], effect["playedSize"], effect["radiusMetres"], effect["originFrom"]), (None, None, None, "player"))
+        self.assertNotIn("范围", shot["summary"])
+
     def test_a_line_has_a_length_and_a_width(self):
         _, shot = self.export([self.sample(0, self.top, effect=(100, 0, 50), scale=(2.5, 1, 80))], size=40, width=10)
         effect = shot["effect"]

@@ -36,7 +36,8 @@ public sealed partial class Plugin
 
     private EffectDimensions DimensionsFor(EffectPreset preset) => EffectSize.For(MarkerOf(preset.Path), preset.Size, preset.Width, preset.Height);
 
-    private EffectScale ScaleFor(EffectPreset preset) => DimensionsFor(preset).Scale;
+    // Only what is placed in the scene can be enlarged.
+    private EffectScale ScaleFor(EffectPreset preset) => SpawnFor(preset) == PresetSpawn.Ground ? DimensionsFor(preset).Scale : EffectScale.One;
 
     private void DrawSize(EffectPreset preset, bool busy)
     {

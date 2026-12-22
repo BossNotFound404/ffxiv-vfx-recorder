@@ -61,8 +61,11 @@ public sealed partial class Plugin
                 "没有记录时按推荐播放，播放成功后自动记进预设；在 VFXEditor 里播放过的，照那里的方式记下。随时可以改选。");
         if (spawn == PresetSpawn.Link) WrappedPresetText("连线从自己连到终点，从验证到录制不要换终点。连线通常不会自己消失，看完点「停止」。");
         if (spawn == PresetSpawn.Link) DrawStandin(busy);
-        if (spawn != PresetSpawn.Link) DrawSize(preset, busy);
-        EffectScale size = spawn == PresetSpawn.Link ? EffectScale.One : ScaleFor(preset);
+        if (spawn == PresetSpawn.Ground) DrawSize(preset, busy);
+        else if (spawn != PresetSpawn.Link)
+            WrappedPresetText(MarkerOf(preset.Path) == null ? "挂在角色身上的特效按原始大小播放。"
+                : "挂在角色身上时不能调整大小，这个范围提示会按很小的原始大小播放。要按实战大小播放，请选「脚下」。");
+        EffectScale size = ScaleFor(preset);
         bool usable = playError == null && editorSeen;
         ImGui.BeginDisabled(!usable || PlaybackBlocked);
         if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn, size);
@@ -167,7 +170,7 @@ public sealed partial class Plugin
             {
                 resizeRequest = null;
                 if (loopPath == resize.Path) loopSize = resize.Size;
-                foreach (var s in shown.Where(s => s.Path == resize.Path && ownSpawns.Contains(s.Key) && s.Spawn != null)) editor.Resize(s.Key, resize.Size);
+                foreach (var s in shown.Where(s => s.Path == resize.Path && ownSpawns.Contains(s.Key) && s.Spawn == PresetSpawn.Ground)) editor.Resize(s.Key, resize.Size);
             }
             if (loopPath is { } path && !shown.Any(s => s.Path == path))
             {
@@ -223,13 +226,13 @@ public sealed partial class Plugin
         foreach (var s in added)
         {
             ownSpawns.Add(s.Key);
-            if (spawn != PresetSpawn.Link && size != EffectScale.One) editor.Resize(s.Key, size);
+            if (spawn == PresetSpawn.Ground && size != EffectScale.One) editor.Resize(s.Key, size);
         }
         playNotice = "";
         // It worked this way: the preset keeps it, also when it is shared.
         if (pickedPreset is { KnownSpawn: null } preset && preset.Path == path)
             SetPresetSpawn(preset, spawn, $"已把播放位置「{EffectPreset.SpawnLabel(spawn)}」记进预设。");
-        if (editor.CanResize && spawn != PresetSpawn.Link && pickedPreset is { } sized && sized.Path == path && MarkerOf(path) is { } marker &&
+        if (editor.CanResize && spawn == PresetSpawn.Ground && pickedPreset is { } sized && sized.Path == path && MarkerOf(path) is { } marker &&
             (sized.Size == null || marker.HasWidth && sized.Width == null))
         {
             var played = DimensionsFor(sized);

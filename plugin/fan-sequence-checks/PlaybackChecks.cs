@@ -190,7 +190,23 @@ internal static class PlaybackChecks
             try { editor.PlayLink("vfx/a.avfx", from, to); throw new Exception("缺少目标时不应播放。"); }
             catch (InvalidOperationException e) when (e.Message.Contains("选中")) { }
         Require(!editor.IsActive, "被拒绝的播放不应留下记录。");
+        OnCharacter(editor, vfxs, assembly.GetType("VfxEditor.Structs.Vfx.ActorVfx")!, Activator.CreateInstance(item, PresetLibrary.FanPath, Enum.Parse(kind, "Self"), false)!);
         Console.WriteLine($"Installed VFXEditor {editor.Version}: playback list is readable.");
+    }
+
+    // M2c crashed the game here: what hangs on a character has no scale, and its memory is something else.
+    private static unsafe void OnCharacter(VfxEditorPlayback editor, System.Collections.IDictionary vfxs, Type type, object entry)
+    {
+        byte* memory = stackalloc byte[0x400];
+        new Span<byte>(memory, 0x400).Fill(0xA5);
+        var effect = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+        var handle = type.GetField("Vfx")!;
+        handle.SetValue(effect, System.Reflection.Pointer.Box(memory, handle.FieldType));
+        vfxs.Add(effect, entry);
+        editor.Resize(effect, new(5, 8, 50));
+        nint address = editor.EffectAddress(effect);
+        vfxs.Clear();
+        Require(!editor.IsPlaced(effect) && address == 0 && !new Span<byte>(memory, 0x400).ContainsAnyExcept((byte)0xA5), "挂在角色身上的特效不能调整大小，也不能当作场景里的特效读取。");
     }
 
     private static void Require(bool condition, string message)

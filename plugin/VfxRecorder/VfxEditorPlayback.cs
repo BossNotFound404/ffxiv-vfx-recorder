@@ -24,6 +24,9 @@ internal sealed class VfxEditorPlayback
     private readonly FieldInfo? effectHandle;
     private readonly MethodInfo? removeEffect;
     private readonly MethodInfo? scaleEffect, updateEffect;
+    // What is placed in the scene. Only this has a position and a scale: what hangs on a character is another
+    // kind of game object behind the same field, and writing a scale into that one crashes the game (M2c).
+    private readonly Type? placedEffect;
 
     internal string Version { get; }
 
@@ -52,8 +55,9 @@ internal sealed class VfxEditorPlayback
         // and the three ordinary ways untouched.
         var effect = spawn.Assembly.GetType("VfxEditor.Structs.Vfx.ActorVfx");
         var key = spawned.GetType().GetGenericArguments()[0];
-        if (tupleItem == null)
+        if (tupleItem == null && spawn.Assembly.GetType("VfxEditor.Structs.Vfx.StaticVfx") is { } placed && key.IsAssignableFrom(placed))
         {
+            placedEffect = placed;
             scaleEffect = key.GetMethod("UpdateScale", [typeof(System.Numerics.Vector3)]);
             // Applies position, scale and rotation to the game object; not public in 1.9.4.6.
             updateEffect = key.GetMethod("Update", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
@@ -118,18 +122,20 @@ internal sealed class VfxEditorPlayback
     internal void Play(string path, PresetSpawn spawn) =>
         (spawn switch { PresetSpawn.Self => self, PresetSpawn.Target => target, _ => ground })(path, false);
 
-    internal bool CanResize => scaleEffect != null && updateEffect != null;
+    internal bool CanResize => placedEffect != null && scaleEffect != null && updateEffect != null;
+
+    internal bool IsPlaced(object key) => placedEffect != null && key.GetType() == placedEffect;
 
     // As many times what the effect was made.
     internal void Resize(object key, EffectScale scale)
     {
-        if (!CanResize || !spawned.Contains(key)) return;
+        if (!CanResize || !IsPlaced(key) || !spawned.Contains(key)) return;
         scaleEffect!.Invoke(key, [new System.Numerics.Vector3((float)scale.X, (float)scale.Y, (float)scale.Z)]);
         updateEffect!.Invoke(key, null);
     }
 
-    // The game object behind a preview, 0 when this form of the list does not tell.
-    internal unsafe nint EffectAddress(object key) => key.GetType().GetField("Vfx") is { FieldType.IsPointer: true } field
+    // The game object of an effect placed in the scene; 0 for any other, and when this form of the list does not tell.
+    internal unsafe nint EffectAddress(object key) => IsPlaced(key) && key.GetType().GetField("Vfx") is { FieldType.IsPointer: true } field
         ? (nint)Pointer.Unbox((Pointer)field.GetValue(key)!) : 0;
 
     // Removes every preview VFXEditor shows, also those started in the editor.
