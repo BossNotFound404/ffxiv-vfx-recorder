@@ -111,6 +111,10 @@ internal sealed class VfxEditorPlayback
     internal void Play(string path, PresetSpawn spawn) =>
         (spawn switch { PresetSpawn.Self => self, PresetSpawn.Target => target, _ => ground })(path, false);
 
+    // The game object behind a preview, 0 when this form of the list does not tell.
+    internal unsafe nint EffectAddress(object key) => key.GetType().GetField("Vfx") is { FieldType.IsPointer: true } field
+        ? (nint)Pointer.Unbox((Pointer)field.GetValue(key)!) : 0;
+
     // Removes every preview VFXEditor shows, also those started in the editor.
     internal void Clear() => clear();
 

@@ -176,6 +176,15 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
                 if entry := result.pop("preview", None):
                     (staged / entry["file"]).unlink(missing_ok=True)
                 result["previewSkipped"] = f"未生成预览图。{error}"
+        if generic:
+            # M1: how it was shot, in metres. Costs nothing but itself when it cannot be made.
+            import shot_record
+            try:
+                if shot := shot_record.build(index, capture, result):
+                    shot_record.write(staged, shot)
+                    result["shot"] = {"file": shot_record.FILE, "summary": shot["summary"]}
+            except (ArithmeticError, AttributeError, KeyError, IndexError, OSError, TypeError, ValueError) as error:
+                result["shotSkipped"] = f"未生成拍摄记录。{type(error).__name__} {error}"
         (staged / "sequence.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         move_with_retry(staged, output)
     if raw_action:
@@ -429,9 +438,11 @@ def _shown(child, report):
     seconds = round(len(timeline) / fps, 2) if isinstance(timeline, list) and isinstance(fps, (int, float)) and fps > 0 else None
     label = report.get("label") if isinstance(report.get("label"), dict) else {}
     preset = label.get("preset") if isinstance(label.get("preset"), dict) else {}
+    shot = report.get("shot")
     return {"preview": str(picture) if picture and picture.is_file() else None, "seconds": seconds,
             "recordedAt": label.get("recordedAt") if isinstance(label.get("recordedAt"), str) else None,
-            "presetName": preset.get("name") if isinstance(preset.get("name"), str) else None}
+            "presetName": preset.get("name") if isinstance(preset.get("name"), str) else None,
+            "shot": shot["summary"] if isinstance(shot, dict) and isinstance(shot.get("summary"), str) else None}
 
 
 def _scan_container(folder):

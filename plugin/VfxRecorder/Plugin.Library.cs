@@ -74,7 +74,7 @@ public sealed partial class Plugin
             {
                 var updated = verified.GetAwaiter().GetResult();
                 reexportEntries = reexportEntries.Select(e => e.Folder == updated.Folder
-                    ? updated with { Group = e.Group, Preview = e.Preview, Seconds = e.Seconds, PresetName = e.PresetName, Modified = e.Modified }
+                    ? updated with { Group = e.Group, Preview = e.Preview, Seconds = e.Seconds, PresetName = e.PresetName, Shot = e.Shot, Modified = e.Modified }
                     : e).ToArray();
                 reexportNotice = $"{updated.Name}：核验完成。" + (updated.DamagedText ?? "所列格式完整。");
             }
@@ -152,6 +152,7 @@ public sealed partial class Plugin
         WrappedPresetText(entry.ManifestText is { } manifest
             ? $"{manifest} · {entry.FramesText} · 等待恢复"
             : $"{length}{entry.FramesText} · {entry.HaveText} · {entry.RawText}{when}");
+        if (entry.Shot is { } shot) WrappedPresetText(shot);
         if (entry.DamagedText is { } damaged) WrappedPresetText(damaged);
         if (entry.PendingText is { } text) WrappedPresetText(text + "（备份目录中的 journal.json 记录了每一步。）");
         ImGui.BeginDisabled(busy || verifyTask != null);

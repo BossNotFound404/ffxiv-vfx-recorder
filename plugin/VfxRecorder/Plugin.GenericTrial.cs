@@ -12,7 +12,7 @@ namespace VfxRecorder;
 public sealed partial class Plugin
 {
     private sealed record GenericOutput(Guid RunId, string Index, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
-        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote);
+        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote, string? Shot = null);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
         internal readonly Guid RunId = runId;
@@ -26,6 +26,9 @@ public sealed partial class Plugin
         internal volatile string? ProgressFile;
         internal GenericSequence.Progress? Progress;
         internal long ProgressReadTicks;
+        internal volatile ShotLog? Shot;   // M1
+        internal string EffectPath = "";
+        internal bool NeedsTarget;
     }
 
     private volatile GenericTrial? genericTrial;
@@ -189,6 +192,7 @@ public sealed partial class Plugin
             WrappedPresetText("素材：" + Path.GetFileName(output.Folder));
             if (output.Preview is { } picture) DrawPreviewPicture(picture);
             if (output.PreviewNote is { Length: > 0 } previewNote) WrappedPresetText(previewNote);
+            if (output.Shot is { Length: > 0 } shot) WrappedPresetText("拍摄记录：" + shot);
             WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。" +
                 "其他剪辑软件：把 03-video 里的 multiply 设为「正片叠底」、add 设为「相加」叠在画面上（见导入说明.txt）。");
             if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
@@ -547,6 +551,9 @@ public sealed partial class Plugin
             var options = GenericExportOptions();
             // S10: decided now; played on the framework thread once the add-on has the request.
             PlayRequest? play = shortcutSettings.PlayOnRecord && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset)) : null;
+            next.EffectPath = preset.Path;
+            next.NeedsTarget = SpawnFor(preset) is PresetSpawn.Target or PresetSpawn.Link;
+            next.Shot = BeginShot(preset, target.AssetSha256, target.GameBuild);
             next.Work = Task.Run(async () =>
             {
                 var label = RecordingLabel.Create(next.Session.Directory, preset, target.GameBuild, DateTimeOffset.Now);
@@ -554,11 +561,13 @@ public sealed partial class Plugin
                     () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = play; }, label).ConfigureAwait(false);
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;
+                try { next.Shot?.Write(take.Index, take.Request.Token); }
+                catch (Exception error) { log.Warning(error, "Could not save how the take was shot"); }
                 var result = await GenericSequence.ExportAsync(assembly, take, options, next.Stop.Token).ConfigureAwait(false);
                 // What this export actually left, not what the setting says now (S8, astra I05).
                 bool rawKept = File.Exists(take.Index) && !File.Exists(take.Index + ".raw-deleted.json");
                 return new GenericOutput(next.RunId, take.Index, result.Folder, take.Frames, take.AffineMismatchFrames,
-                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote);
+                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote, result.Shot);
             });
             genericNotice = "";
             genericTrial = next;

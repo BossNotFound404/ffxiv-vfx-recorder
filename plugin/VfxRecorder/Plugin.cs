@@ -129,6 +129,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private void Draw()
     {
         PollShortcut();
+        NoteViewport();
         savedDialogs.Draw();
         if (!open) return;
         ImGui.SetNextWindowSize(new System.Numerics.Vector2(560, 520), ImGuiCond.FirstUseEver);
@@ -416,6 +417,7 @@ public sealed partial class Plugin : IDalamudPlugin
         UpdateEditorGround();
         UpdateStandin();
         UpdatePlayback();
+        SampleShot();
         if (job is not { Work.IsCompleted: true } done) return;
         job = null;
         result = done;

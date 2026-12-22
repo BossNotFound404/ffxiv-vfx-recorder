@@ -181,7 +181,7 @@ internal static class GenericSequence
         internal string[] Chosen => Formats is { Length: > 0 } f ? AllFormats.Where(x => Array.IndexOf(f, x) >= 0).ToArray() : ["h264"];
     }
     internal sealed record ExportResult(string Folder, long ImageBytes, double Seconds, string RawNote, string[] Formats, string? VideoNote,
-        string? Preview = null, string? PreviewNote = null);
+        string? Preview = null, string? PreviewNote = null, string? Shot = null);
     internal sealed record Progress(string Phase, int Done, int Total);
 
     internal static string ProgressPath(Take take) => take.Index + ".progress.json";
@@ -261,7 +261,8 @@ internal static class GenericSequence
         long images = m.TryGetProperty("performance", out var perf) && perf.TryGetProperty("imageBytes", out var b) &&
             b.TryGetInt64(out long value) ? value : 0;
         return new(output, images, seconds, RawNote(m), Formats(m), ReadString(m, "videoSkipped"),
-            PreviewFile(m, output), ReadString(m, "previewSkipped"));
+            PreviewFile(m, output), ReadString(m, "previewSkipped"),
+            m.TryGetProperty("shot", out var shot) ? ReadString(shot, "summary") : ReadString(m, "shotSkipped"));
     }
 
     internal const string PreviewName = "预览.png";
@@ -324,6 +325,7 @@ internal static class GenericSequence
         internal string? Preview { get; init; }
         internal double? Seconds { get; init; }
         internal string? PresetName { get; init; }
+        internal string? Shot { get; init; }   // M1: how it was shot, in metres
         internal long Modified { get; init; }
         internal bool ManifestReadable => Manifest == "ok";
         internal bool CanExport => Raw is "raw" or "packed" && Interrupted == null && ManifestReadable;
@@ -379,6 +381,7 @@ internal static class GenericSequence
             Preview = ReadString(e, "preview"),
             Seconds = e.TryGetProperty("seconds", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetDouble() : null,
             PresetName = ReadString(e, "presetName"),
+            Shot = ReadString(e, "shot"),
             Modified = e.TryGetProperty("modified", out var m) && m.ValueKind == JsonValueKind.Number ? m.GetInt64() : 0,
         }).ToArray();
     }
