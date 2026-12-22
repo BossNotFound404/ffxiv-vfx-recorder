@@ -9,11 +9,16 @@ public sealed partial class Plugin
 {
     private enum PlayAction { None, Once, Loop, Stop }
 
-    private sealed record PlayRequest(PlayAction Action, string Path, PresetSpawn Spawn);
+    private sealed record PlayRequest(PlayAction Action, string Path, PresetSpawn Spawn, EffectScale? Scale = null)
+    {
+        internal EffectScale Size => Scale ?? EffectScale.One;
+    }
 
     private volatile PlayRequest? playRequest;
     private string? loopPath;
     private PresetSpawn loopSpawn;
+    private EffectScale loopSize = EffectScale.One;
+    private bool canResize;
     private long loopRespawnAt;
     private readonly HashSet<object> ownSpawns = [];
     private string playNotice = "";
@@ -56,11 +61,13 @@ public sealed partial class Plugin
                 "没有记录时按推荐播放，播放成功后自动记进预设；在 VFXEditor 里播放过的，照那里的方式记下。随时可以改选。");
         if (spawn == PresetSpawn.Link) WrappedPresetText("连线从自己连到终点，从验证到录制不要换终点。连线通常不会自己消失，看完点「停止」。");
         if (spawn == PresetSpawn.Link) DrawStandin(busy);
+        if (spawn != PresetSpawn.Link) DrawSize(preset, busy);
+        EffectScale size = spawn == PresetSpawn.Link ? EffectScale.One : ScaleFor(preset);
         bool usable = playError == null && editorSeen;
         ImGui.BeginDisabled(!usable || PlaybackBlocked);
-        if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn);
+        if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn, size);
         ImGui.SameLine();
-        if (ImGui.Button("循环播放")) playRequest = new(PlayAction.Loop, preset.Path, spawn);
+        if (ImGui.Button("循环播放")) playRequest = new(PlayAction.Loop, preset.Path, spawn, size);
         ImGui.EndDisabled();
         ImGui.SameLine();
         ImGui.BeginDisabled(!usable);
@@ -93,7 +100,7 @@ public sealed partial class Plugin
         try
         {
             var editor = VfxEditorPlayback.Find(a => pi.GetPlugin(a) is { InternalName: "VFXEditor", IsLoaded: true });
-            (playError, editorSeen, editorVersion) = (null, true, editor.Version);
+            (playError, editorSeen, editorVersion, canResize) = (null, true, editor.Version, editor.CanResize);
             return editor;
         }
         catch (InvalidOperationException error)
@@ -109,7 +116,7 @@ public sealed partial class Plugin
     private void UpdatePlayback()
     {
         var request = Interlocked.Exchange(ref playRequest, null);
-        bool due = request != null || Looping || verifyPlaybackAt != 0 || autoPlay != null || linkEnds != null || verifyAfterStop != null ||
+        bool due = request != null || resizeRequest != null || Looping || verifyPlaybackAt != 0 || autoPlay != null || linkEnds != null || verifyAfterStop != null ||
             Environment.TickCount64 - playCheckedTicks > 500;
         if (!due) return;
         playCheckedTicks = Environment.TickCount64;
@@ -142,25 +149,31 @@ public sealed partial class Plugin
             {
                 verificationLooping |= verificationRun != null;   // ends with the verification it was played for
                 loopPath = request.Action == PlayAction.Loop ? request.Path : null;
-                loopSpawn = request.Spawn;
-                PlayOnce(editor, request.Path, request.Spawn);
+                (loopSpawn, loopSize) = (request.Spawn, request.Size);
+                PlayOnce(editor, request.Path, request.Spawn, request.Size);
             }
             if (autoPlay is { } automatic)
             {
                 autoPlay = null;
                 if (!Looping && linkEnds == null)
                 {
-                    PlayOnce(editor, automatic.Path, automatic.Spawn);
+                    PlayOnce(editor, automatic.Path, automatic.Spawn, automatic.Size);
                     recordedLink = automatic.Spawn == PresetSpawn.Link;
                 }
             }
             var shown = editor.Spawned();
             ownSpawns.RemoveWhere(key => !shown.Any(s => Equals(s.Key, key)));
+            if (resizeRequest is { } resize)
+            {
+                resizeRequest = null;
+                if (loopPath == resize.Path) loopSize = resize.Size;
+                foreach (var s in shown.Where(s => s.Path == resize.Path && ownSpawns.Contains(s.Key) && s.Spawn != null)) editor.Resize(s.Key, resize.Size);
+            }
             if (loopPath is { } path && !shown.Any(s => s.Path == path))
             {
                 // Played to its end: repeat after a short pause, as VFXEditor's own loop does.
                 if (loopRespawnAt == 0) loopRespawnAt = Environment.TickCount64 + LoopDelayMs;
-                else if (Environment.TickCount64 >= loopRespawnAt) PlayOnce(editor, path, loopSpawn);
+                else if (Environment.TickCount64 >= loopRespawnAt) PlayOnce(editor, path, loopSpawn, loopSize);
             }
             if (verifyPlaybackAt != 0 && Environment.TickCount64 >= verifyPlaybackAt && verificationRun is { Phase: VerifyPhase.AwaitPlayback } run)
             {
@@ -179,7 +192,7 @@ public sealed partial class Plugin
         }
     }
 
-    private void PlayOnce(VfxEditorPlayback editor, string path, PresetSpawn spawn)
+    private void PlayOnce(VfxEditorPlayback editor, string path, PresetSpawn spawn, EffectScale size)
     {
         loopRespawnAt = 0;
         var before = editor.Spawned().Select(s => s.Key).ToHashSet();
@@ -207,11 +220,16 @@ public sealed partial class Plugin
             throw new InvalidOperationException(spawn == PresetSpawn.Target
                 ? "VFXEditor 没有播放出来。「目标」需要先选中一个目标。"
                 : "VFXEditor 没有播放出来。请确认角色已经载入，路径在游戏里存在（VFXEditor 会弹出提示）。");
-        foreach (var s in added) ownSpawns.Add(s.Key);
+        foreach (var s in added)
+        {
+            ownSpawns.Add(s.Key);
+            if (spawn != PresetSpawn.Link && size != EffectScale.One) editor.Resize(s.Key, size);
+        }
         playNotice = "";
         // It worked this way: the preset keeps it, also when it is shared.
         if (pickedPreset is { KnownSpawn: null } preset && preset.Path == path)
             SetPresetSpawn(preset, spawn, $"已把播放位置「{EffectPreset.SpawnLabel(spawn)}」记进预设。");
+        if (editor.CanResize && spawn != PresetSpawn.Link && pickedPreset is { Size: null } sized && sized.Path == path && IsAreaMarker(path)) SetSize(sized, size.Ground, sized.Height);
     }
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SpawnAdvice> spawnAdvice = new();
@@ -293,7 +311,7 @@ public sealed partial class Plugin
     {
         verificationLooping = true;
         verifyPlaybackAt = Environment.TickCount64 + VerifySettleMs;
-        playRequest = new(PlayAction.Loop, preset.Path, SpawnFor(preset));
+        playRequest = new(PlayAction.Loop, preset.Path, SpawnFor(preset), ScaleFor(preset));
     }
 
     private bool CanPlay => editorSeen && playError == null;

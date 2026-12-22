@@ -23,6 +23,7 @@ internal sealed class VfxEditorPlayback
     private readonly ConstructorInfo? newEffect, newItem;
     private readonly FieldInfo? effectHandle;
     private readonly MethodInfo? removeEffect;
+    private readonly MethodInfo? scaleEffect, updateEffect;
 
     internal string Version { get; }
 
@@ -51,6 +52,12 @@ internal sealed class VfxEditorPlayback
         // and the three ordinary ways untouched.
         var effect = spawn.Assembly.GetType("VfxEditor.Structs.Vfx.ActorVfx");
         var key = spawned.GetType().GetGenericArguments()[0];
+        if (tupleItem == null)
+        {
+            scaleEffect = key.GetMethod("UpdateScale", [typeof(System.Numerics.Vector3)]);
+            // Applies position, scale and rotation to the game object; not public in 1.9.4.6.
+            updateEffect = key.GetMethod("Update", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+        }
         if (tupleItem == null && effect != null && key.IsAssignableFrom(effect))
         {
             newEffect = effect.GetConstructor([typeof(nint), typeof(nint), typeof(string)]);
@@ -110,6 +117,16 @@ internal sealed class VfxEditorPlayback
     // Never with its own loop: VFXEditor repeats only when its "Loop" option is on. The recorder repeats instead.
     internal void Play(string path, PresetSpawn spawn) =>
         (spawn switch { PresetSpawn.Self => self, PresetSpawn.Target => target, _ => ground })(path, false);
+
+    internal bool CanResize => scaleEffect != null && updateEffect != null;
+
+    // As many times what the effect was made.
+    internal void Resize(object key, EffectScale scale)
+    {
+        if (!CanResize || !spawned.Contains(key)) return;
+        scaleEffect!.Invoke(key, [new System.Numerics.Vector3((float)scale.Ground, (float)scale.Height, (float)scale.Ground)]);
+        updateEffect!.Invoke(key, null);
+    }
 
     // The game object behind a preview, 0 when this form of the list does not tell.
     internal unsafe nint EffectAddress(object key) => key.GetType().GetField("Vfx") is { FieldType.IsPointer: true } field

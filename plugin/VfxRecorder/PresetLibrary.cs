@@ -24,6 +24,11 @@ internal sealed record EffectPreset(string Path, string Name, string Note, strin
     // S10: "ground", "self", "target" or "link"; absent in presets from before S10 and when not yet known.
     public string? Spawn { get; init; }
 
+    // M2: played this large; metres of radius for an area marker, a factor for anything else.
+    public double? Size { get; init; }
+    // Upwards, when that is not the same.
+    public double? Height { get; init; }
+
     [JsonIgnore]
     internal PresetSpawn? KnownSpawn => ParseSpawn(Spawn);
 
@@ -127,7 +132,8 @@ internal sealed class PresetLibrary
         if (note.Length > MaxNoteLength || note.Any(c => char.IsControl(c) && c is not ('\n' or '\t')))
             throw new InvalidDataException($"备注最多 {MaxNoteLength} 个字符，可换行。");
         return new(NormalizePath(p.Path), Label(p.Name, MaxNameLength, "预设名称"), note,
-            Label(p.Group, MaxGroupLength, "分组名称")) { Spawn = EffectPreset.ParseSpawn(p.Spawn) is { } s ? EffectPreset.SpawnName(s) : null };
+            Label(p.Group, MaxGroupLength, "分组名称")) { Spawn = EffectPreset.ParseSpawn(p.Spawn) is { } s ? EffectPreset.SpawnName(s) : null,
+            Size = EffectSize.Valid(p.Size), Height = EffectSize.Valid(p.Height) };
     }
 
     private static string? FindGroup(Document doc, string name) => doc.Groups.Find(g => GroupComparer.Equals(g, name));
@@ -155,7 +161,7 @@ internal sealed class PresetLibrary
             var items = new List<EffectPreset>(state.Presets);
             int index = items.FindIndex(p => p.Path == item.Path);
             if (index < 0) items.Add(item);
-            else items[index] = item with { Spawn = items[index].Spawn };   // the form does not show it (S10)
+            else items[index] = item with { Spawn = items[index].Spawn, Size = items[index].Size, Height = items[index].Height };   // the form does not show it (S10)
             Commit(state with { Presets = items, SelectedPath = select || state.SelectedPath == "" ? item.Path : state.SelectedPath });
         }
     }
@@ -171,6 +177,22 @@ internal sealed class PresetLibrary
             if (index < 0) throw new InvalidDataException("找不到该预设。");
             if (items[index].KnownSpawn == spawn) return;
             items[index] = items[index] with { Spawn = EffectPreset.SpawnName(spawn) };
+            Commit(state with { Presets = items });
+        }
+    }
+
+    internal void SetSize(string path, double size, double? height)
+    {
+        string key = NormalizePath(path);
+        double valid = EffectSize.Valid(size) ?? throw new InvalidDataException("特效大小无效。");
+        lock (sync)
+        {
+            var items = new List<EffectPreset>(state.Presets);
+            int index = items.FindIndex(p => p.Path == key);
+            if (index < 0) throw new InvalidDataException("找不到该预设。");
+            double? tall = EffectSize.Valid(height);
+            if (items[index].Size == valid && items[index].Height == tall) return;
+            items[index] = items[index] with { Size = valid, Height = tall };
             Commit(state with { Presets = items });
         }
     }

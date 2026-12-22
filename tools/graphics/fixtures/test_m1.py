@@ -87,7 +87,7 @@ class ExportTests(unittest.TestCase):
         return {"qpc": qpc, "camera": {"position": real.position.tolist(), "lookAt": [0, 0, 0], "viewProjection": flat, "view": flat, "projection": flat,
                                        "fov": FOV, "aspect": 16 / 9, "near": 0.1, "distance": 20, "dirH": 0, "dirV": -1.5},
                 "player": actor("player", player), "end": end and actor("standin", end),
-                "effect": effect and {"position": list(effect), "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}}
+                "effect": effect and {"position": list(effect), "rotation": [0, 0, 0, 1], "scale": [more.get("scale", 1)] * 3}}
 
     def export(self, samples, spawn="ground", anchors=None, token="fixture-07", real=None):
         self.generic()
@@ -119,13 +119,22 @@ class ExportTests(unittest.TestCase):
         self.assertAlmostEqual(camera["heightAboveGround"], 20, places=5)
         self.assertAlmostEqual(camera["pitchDownDegrees"], 90, places=4)
         self.assertEqual((shot["effect"]["origin"], shot["effect"]["originFrom"], shot["effect"]["ids"][0]["row"]), ([101, 0, 50], "effect", 120))
-        self.assertEqual(report["shot"]["summary"], f"俯视（90.0°） · 镜头离地 20.0 米 · 画面覆盖 {high * 16 / 9:.1f} × {high:.1f} 米")
+        self.assertEqual(report["shot"]["summary"], f"俯视（90.0°） · 镜头离地 20.0 米 · 画面覆盖 {high * 16 / 9:.1f} × {high:.1f} 米 · 范围半径 1 米")
         row = tool.scan_exports(self.root)["exports"][0]
         self.assertEqual(row["shot"], report["shot"]["summary"])
         # East is right and north is up in this shot.
         corners = np.array(ground["cornersMetres"])
         self.assertTrue(corners[0][0] < corners[1][0] and corners[0][1] < corners[3][1])
         self.assertEqual(shot["time"]["firstVisibleFrame"], 1)
+
+    def test_the_size_it_was_played_at(self):
+        _, shot = self.export([self.sample(0, self.top, effect=(100, 0, 50), scale=5)])
+        self.assertEqual((shot["effect"]["playedSize"], shot["effect"]["radiusMetres"]), (5, 5))
+        self.assertIn("范围半径 5 米", shot["summary"])
+        self.tearDownExport()
+        _, shot = self.export([self.sample(0, self.top)])
+        self.assertIsNone(shot["effect"]["playedSize"])
+        self.assertNotIn("范围半径", shot["summary"])
 
     def test_the_size_of_the_picture_does_not_change_the_metres(self):
         _, small = self.export([self.sample(0, self.top)])
