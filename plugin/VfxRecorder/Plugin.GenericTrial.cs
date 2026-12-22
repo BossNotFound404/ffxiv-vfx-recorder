@@ -429,6 +429,9 @@ public sealed partial class Plugin
     private static string GenericFailure(Exception e)
     {
         string message = ShortBurstFailure(e);
+        // The GPU fell behind the redraws: the extension stops instead of saving a take with holes (M2g).
+        if (message.Contains("operation_staging_queue_exhausted", StringComparison.Ordinal))
+            return "显卡来不及处理，录制中途停下了，这次没有录成。请少勾几组绘制，或把画面拉远、让特效在画面里小一点，再录一次。";
         return message.Contains("operation_insufficient_memory_reserve", StringComparison.Ordinal)
             ? "可用内存不足，采集扩展没有开始录制。请关闭 After Effects 等占用大量内存的程序后再录。"
             : message;
