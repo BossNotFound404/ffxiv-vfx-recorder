@@ -19,6 +19,10 @@ internal sealed class VfxEditorPlayback
     // keep handle -> (BaseVfx, VfxSpawnItem).
     private readonly FieldInfo? tupleItem;
     private readonly FieldInfo itemPath, itemType;
+    // For a tether: the effect type its Target button creates, with the two characters apart.
+    private readonly ConstructorInfo? newEffect, newItem;
+    private readonly FieldInfo? effectHandle;
+    private readonly MethodInfo? removeEffect;
 
     internal string Version { get; }
 
@@ -43,6 +47,44 @@ internal sealed class VfxEditorPlayback
         itemPath = item.GetField("Path") is { } p && p.FieldType == typeof(string) ? p : throw new InvalidOperationException(Changed);
         itemType = item.GetField("Type") is { FieldType.IsEnum: true } k ? k : throw new InvalidOperationException(Changed);
         Version = version;
+        // Only the form checked against 1.9.4.6 (effect -> item). Anything else leaves tethers off
+        // and the three ordinary ways untouched.
+        var effect = spawn.Assembly.GetType("VfxEditor.Structs.Vfx.ActorVfx");
+        var key = spawned.GetType().GetGenericArguments()[0];
+        if (tupleItem == null && effect != null && key.IsAssignableFrom(effect))
+        {
+            newEffect = effect.GetConstructor([typeof(nint), typeof(nint), typeof(string)]);
+            newItem = item.GetConstructor([typeof(string), itemType.FieldType, typeof(bool)]);
+            effectHandle = effect.GetField("Vfx") is { FieldType.IsPointer: true } handle ? handle : null;
+            removeEffect = effect.GetMethod("Remove", Type.EmptyTypes);
+        }
+    }
+
+    internal bool CanLink => newEffect != null && newItem != null && effectHandle != null && removeEffect != null;
+
+    // From one character to another, listed as VFXEditor lists its own, so that its
+    // de-spawn and the game's removal both take it off the list. False: nothing was created.
+    internal unsafe bool PlayLink(string path, nint from, nint to)
+    {
+        if (!CanLink) throw new InvalidOperationException("这个版本的 VFXEditor 不支持「自己 → 目标」。其他播放位置不受影响。");
+        if (from == 0 || to == 0 || from == to) throw new InvalidOperationException("「自己 → 目标」需要先选中自己以外的一个目标。");
+        // Tethers do not end by themselves: another one on top would only be brighter.
+        ClearLinks(path);
+        var effect = newEffect!.Invoke([from, to, path]);
+        if (Pointer.Unbox((Pointer)effectHandle!.GetValue(effect)!) == null) return false;
+        spawned.Add(effect, newItem!.Invoke([path, Enum.ToObject(itemType.FieldType, 0), false]));   // SpawnType.None: none of its own
+        return true;
+    }
+
+    // Tethers only: VFXEditor's own previews always have a type.
+    internal void ClearLinks(string? path = null)
+    {
+        if (!CanLink) return;
+        foreach (var old in Spawned().Where(s => s.Spawn == null && (path == null || s.Path == path)).Select(s => s.Key).ToList())
+        {
+            spawned.Remove(old);
+            removeEffect!.Invoke(old, null);
+        }
     }
 
     // `loaded`: whether Dalamud has this assembly as the loaded VFXEditor plugin.

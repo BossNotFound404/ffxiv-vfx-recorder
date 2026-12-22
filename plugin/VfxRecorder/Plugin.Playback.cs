@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Conditions;
 
 namespace VfxRecorder;
 
@@ -34,7 +35,7 @@ public sealed partial class Plugin
         ImGui.TextUnformatted("播放位置");
         var advice = AdviceFor(preset.Path);
         var spawn = SpawnFor(preset);
-        foreach (var option in new[] { PresetSpawn.Ground, PresetSpawn.Self, PresetSpawn.Target })
+        foreach (var option in new[] { PresetSpawn.Ground, PresetSpawn.Self, PresetSpawn.Target, PresetSpawn.Link })
         {
             ImGui.SameLine();
             if (ImGui.RadioButton(EffectPreset.SpawnLabel(option) + (option == advice.Spawn ? "（推荐）" : "") + "###spawn" + option,
@@ -44,9 +45,9 @@ public sealed partial class Plugin
         ImGui.SameLine();
         ImGui.TextDisabled(preset.KnownSpawn == null ? "未记录" : "已记在预设里");
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(advice.Reason + "\n\n脚下：放在角色站的位置。自身：挂在自己角色身上。目标：挂在当前选中的目标身上。\n" +
+            ImGui.SetTooltip(advice.Reason + "\n\n脚下：放在角色站的位置。自身：挂在自己角色身上。目标：挂在当前选中的目标身上。自己 → 目标：连线专用，从自己连到选中的目标。\n" +
                 "没有记录时按推荐播放，播放成功后自动记进预设；在 VFXEditor 里播放过的，照那里的方式记下。随时可以改选。");
-        if (advice.TwoEnds) ImGui.TextDisabled(advice.Reason);
+        if (spawn == PresetSpawn.Link) WrappedPresetText("连线从自己连到选中的目标，播放和录制前都要先选中目标。它通常不会自己消失，看完点「停止」。");
         bool usable = playError == null && editorSeen;
         ImGui.BeginDisabled(!usable || IsBusy());
         if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn);
@@ -90,6 +91,7 @@ public sealed partial class Plugin
         {
             (playError, editorSeen) = (error.Message, true);
             loopPath = null;
+            linkEnds = null;   // VFXEditor removes its previews when it unloads
             return null;
         }
     }
@@ -98,7 +100,7 @@ public sealed partial class Plugin
     private void UpdatePlayback()
     {
         var request = Interlocked.Exchange(ref playRequest, null);
-        bool due = request != null || Looping || verifyPlaybackAt != 0 || autoPlay != null ||
+        bool due = request != null || Looping || verifyPlaybackAt != 0 || autoPlay != null || linkEnds != null ||
             Environment.TickCount64 - playCheckedTicks > 500;
         if (!due) return;
         playCheckedTicks = Environment.TickCount64;
@@ -106,6 +108,7 @@ public sealed partial class Plugin
         if (editor == null) return;
         try
         {
+            GuardLink(editor);
             if (request is { Action: PlayAction.Stop })
             {
                 loopPath = null;
@@ -154,7 +157,15 @@ public sealed partial class Plugin
     {
         loopRespawnAt = 0;
         var before = editor.Spawned().Select(s => s.Key).ToHashSet();
-        editor.Play(path, spawn);
+        if (spawn == PresetSpawn.Link)
+        {
+            // The game gets this path directly: a missing file must not reach it.
+            if (!presetData.FileExists(path)) throw new InvalidOperationException("游戏里没有这个特效文件。");
+            var (from, to) = (verificationObjects.LocalPlayer, targets.Target);
+            editor.PlayLink(path, from?.Address ?? 0, to?.Address ?? 0);
+            linkEnds = ((from!.GameObjectId, from.Address), (to!.GameObjectId, to.Address));
+        }
+        else editor.Play(path, spawn);
         var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
         if (added.Count == 0)
             throw new InvalidOperationException(spawn == PresetSpawn.Target
@@ -182,10 +193,45 @@ public sealed partial class Plugin
         }
     });
 
+    // The two characters of a tether on screen. The effect refers to both, so it goes before either
+    // is gone: checked every frame, and not kept over a change of area.
+    private ((ulong Id, nint Address) From, (ulong Id, nint Address) To)? linkEnds;
+
+    // Nobody watches the two characters once this plugin is gone.
+    private void ClearLinkOnUnload()
+    {
+        if (linkEnds == null || framework.IsFrameworkUnloading) return;
+        linkEnds = null;
+        void Clear() => Editor()?.ClearLinks();
+        try
+        {
+            if (framework.IsInFrameworkUpdateThread) Clear();
+            else framework.RunOnFrameworkThread(Clear).Wait(TimeSpan.FromSeconds(1));
+        }
+        catch (Exception error) { log.Warning(error, "Could not remove the tether"); }
+    }
+
+    private void GuardLink(VfxEditorPlayback editor)
+    {
+        if (linkEnds is not { } ends) return;
+        bool Here((ulong Id, nint Address) end) => verificationObjects.SearchById(end.Id)?.Address == end.Address;
+        if (client.IsLoggedIn && !condition[ConditionFlag.BetweenAreas] && !condition[ConditionFlag.BetweenAreas51] &&
+            Here(ends.From) && Here(ends.To))
+        {
+            if (!editor.Spawned().Any(s => s.Spawn == null)) linkEnds = null;   // stopped or ended
+            return;
+        }
+        linkEnds = null;
+        loopPath = null;
+        editor.ClearLinks();
+        playNotice = "目标不在了，已清掉连线。";
+    }
+
     // A preview the user started in VFXEditor tells how this effect is played.
     private void LearnSpawn(List<(object Key, string Path, PresetSpawn? Spawn)> shown)
     {
-        if (pickedPreset is not { } preset) return;
+        // VFXEditor cannot play a tether between two characters: how it was tried there says nothing.
+        if (pickedPreset is not { } preset || AdviceFor(preset.Path).TwoEnds) return;
         var theirs = shown.FirstOrDefault(s => s.Path == preset.Path && s.Spawn != null && !ownSpawns.Contains(s.Key));
         if (theirs.Spawn is { } spawn && spawn != preset.KnownSpawn)
             SetPresetSpawn(preset, spawn, $"已按 VFXEditor 里的播放方式，把这个预设记为「{EffectPreset.SpawnLabel(spawn)}」。");

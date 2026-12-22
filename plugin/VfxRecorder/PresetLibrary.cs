@@ -8,7 +8,8 @@ namespace VfxRecorder;
 internal enum PresetCaptureKind { Unverified, Fan, Tower }
 
 // S10: where VFXEditor plays a preset: at the player's feet, on the player, or on the target.
-internal enum PresetSpawn { Ground, Self, Target }
+// Link (S11a): from the player to the target, for tethers. VFXEditor has no such button.
+internal enum PresetSpawn { Ground, Self, Target, Link }
 
 internal sealed record EffectPreset(string Path, string Name, string Note, string Group)
 {
@@ -20,7 +21,7 @@ internal sealed record EffectPreset(string Path, string Name, string Note, strin
         _ => PresetCaptureKind.Unverified,
     };
 
-    // S10: "ground", "self" or "target"; absent in presets from before S10 and when not yet known.
+    // S10: "ground", "self", "target" or "link"; absent in presets from before S10 and when not yet known.
     public string? Spawn { get; init; }
 
     [JsonIgnore]
@@ -28,17 +29,17 @@ internal sealed record EffectPreset(string Path, string Name, string Note, strin
 
     internal static PresetSpawn? ParseSpawn(string? value) => value switch
     {
-        "ground" => PresetSpawn.Ground, "self" => PresetSpawn.Self, "target" => PresetSpawn.Target, _ => null,
+        "ground" => PresetSpawn.Ground, "self" => PresetSpawn.Self, "target" => PresetSpawn.Target, "link" => PresetSpawn.Link, _ => null,
     };
 
     internal static string SpawnName(PresetSpawn spawn) => spawn switch
     {
-        PresetSpawn.Self => "self", PresetSpawn.Target => "target", _ => "ground",
+        PresetSpawn.Self => "self", PresetSpawn.Target => "target", PresetSpawn.Link => "link", _ => "ground",
     };
 
     internal static string SpawnLabel(PresetSpawn spawn) => spawn switch
     {
-        PresetSpawn.Self => "自身", PresetSpawn.Target => "目标", _ => "脚下",
+        PresetSpawn.Self => "自身", PresetSpawn.Target => "目标", PresetSpawn.Link => "自己 → 目标", _ => "脚下",
     };
 }
 

@@ -66,8 +66,8 @@ internal static class PlaybackChecks
             "没有挂点的特效应推荐脚下。");
         Require(SpawnAdvice.FromEffect(Chunk("AVFX", Chunk("Bind", kind(0), start))) is { Spawn: PresetSpawn.Self, TwoEnds: false },
             "有挂点的特效应推荐自身。");
-        Require(SpawnAdvice.FromEffect(Chunk("AVFX", Chunk("Bind", kind(1), start, Chunk("PrpG", new byte[4])))) is { Spawn: PresetSpawn.Self, TwoEnds: true },
-            "连线应提示有两端。");
+        Require(SpawnAdvice.FromEffect(Chunk("AVFX", Chunk("Bind", kind(1), start, Chunk("PrpG", new byte[4])))) is { Spawn: PresetSpawn.Link, TwoEnds: true },
+            "连线应推荐「自己 → 目标」。");
         Require(SpawnAdvice.FromPath("vfx/omen/eff/a.avfx").Spawn == PresetSpawn.Ground &&
                 SpawnAdvice.FromPath(PresetLibrary.FanPath).Spawn == PresetSpawn.Self, "读不到文件时的推荐错误。");
         try { SpawnAdvice.FromEffect(new byte[12]); throw new InvalidOperationException("损坏的文件不应给出推荐。"); }
@@ -77,6 +77,8 @@ internal static class PlaybackChecks
         library.SavePreset(path, "头顶标记", "", PresetLibrary.DefaultGroup, select: true);
         var preset = library.Presets.Single(p => p.Path == path);
         Require(preset.KnownSpawn == null, "新预设还没有记录播放位置。");
+        library.SetSpawn(path, PresetSpawn.Link);
+        Require(library.Presets.Single(p => p.Path == path) is { Spawn: "link", KnownSpawn: PresetSpawn.Link }, "「自己 → 目标」应能记进预设。");
         library.SetSpawn(path, PresetSpawn.Target);
         library.SavePreset(path, "改了名字", "备注", PresetLibrary.DefaultGroup);
         Require(library.Presets.Single(p => p.Path == path) is { KnownSpawn: PresetSpawn.Target, Name: "改了名字" },
@@ -104,6 +106,7 @@ internal static class PlaybackChecks
         Require(shown.Select(s => (s.Path, s.Spawn)).SequenceEqual([("vfx/a.avfx", PresetSpawn.Ground),
                 ("vfx/b.avfx", PresetSpawn.Self), ("vfx/c.avfx", (PresetSpawn?)PresetSpawn.Target)]) && editor.IsActive,
             "应能读出 VFXEditor 里每个预览的路径和播放方式。");
+        Require(!editor.CanLink, "没有核对过的列表结构不应支持「自己 → 目标」。");
         VfxEditor.Spawn.VfxSpawn.HasTarget = false;
         int before = editor.Spawned().Count;
         editor.Play("vfx/d.avfx", PresetSpawn.Target);
@@ -153,6 +156,11 @@ internal static class PlaybackChecks
         Require(editor.IsActive && editor.Spawned() is [{ Path: PresetLibrary.FanPath, Spawn: PresetSpawn.Self }],
             "读不出已安装的 VFXEditor 的预览列表。");
         vfxs.Clear();
+        Require(editor.CanLink, "已安装的 VFXEditor 应支持「自己 → 目标」。");
+        foreach (var (from, to) in new (nint, nint)[] { (0, 1), (1, 0), (1, 1) })
+            try { editor.PlayLink("vfx/a.avfx", from, to); throw new Exception("缺少目标时不应播放。"); }
+            catch (InvalidOperationException e) when (e.Message.Contains("选中")) { }
+        Require(!editor.IsActive, "被拒绝的播放不应留下记录。");
         Console.WriteLine($"Installed VFXEditor {editor.Version}: playback list is readable.");
     }
 

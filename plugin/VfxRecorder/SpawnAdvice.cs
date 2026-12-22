@@ -48,7 +48,7 @@ internal sealed record SpawnAdvice(PresetSpawn Spawn, string Reason, bool TwoEnd
         }
         if (binders == 0) return new(PresetSpawn.Ground, "特效文件里没有角色挂点，是放在场地上的。");
         return twoEnds
-            ? new(PresetSpawn.Self, "这是连接两个角色的连线。VFXEditor 会把两端放在同一个角色上，可能看不到完整的线。", true)
+            ? new(PresetSpawn.Link, "这是连接两个角色的连线：从自己连到选中的目标。先选中一个 NPC 或木人。", true)
             : new(PresetSpawn.Self, "特效文件里有角色挂点，要挂在角色身上。想挂到 Boss 或木人上，先选中它再用「目标」。");
     }
 

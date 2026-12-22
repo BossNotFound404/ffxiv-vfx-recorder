@@ -18,6 +18,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly IFramework framework;
     private readonly IPluginLog log;
     private readonly IDataManager presetData;
+    private readonly ITargetManager targets;
     private readonly ICallGateProvider<bool> busyProvider;
     private readonly ICallGateProvider<bool> sceneProvider;
     private readonly ICallGateSubscriber<bool> studioTransition;
@@ -58,7 +59,7 @@ public sealed partial class Plugin : IDalamudPlugin
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IClientState client, ICondition condition,
         IFramework framework, IPluginLog log, IKeyState keys, ITextureProvider textures, IDataManager presetData,
-        IGameGui gameGui, IObjectTable objects)
+        IGameGui gameGui, IObjectTable objects, ITargetManager targets)
     {
         this.pi = pi;
         this.commands = commands;
@@ -69,6 +70,7 @@ public sealed partial class Plugin : IDalamudPlugin
         this.presetData = presetData;
         verificationGameGui = gameGui;
         verificationObjects = objects;
+        this.targets = targets;
         InitializePresets();
         this.keys = keys;
         this.reviewTextures = textures;
@@ -502,6 +504,7 @@ public sealed partial class Plugin : IDalamudPlugin
         savedDialogs.Reset();
         pi.UiBuilder.OpenMainUi -= Show;
         framework.Update -= Update;
+        ClearLinkOnUnload();
         commands.RemoveHandler("/vfxrec");
         sceneProvider.UnregisterFunc();
         busyProvider.UnregisterFunc();
