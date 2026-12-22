@@ -89,6 +89,14 @@ internal static class PlaybackChecks
         Require(EffectSize.For(round, null, null, null).Scale == new EffectScale(3, 1, 3), "范围提示的高度默认应为 1 倍。");
         Require(EffectSize.For(null, 2, null, null).Scale == new EffectScale(2, 2, 2) && EffectSize.For(null, null, null, null).Scale == EffectScale.One, "其他特效应整体放大。");
         Require(EffectSize.Valid(0) == null && EffectSize.Valid(double.NaN) == null && EffectSize.Valid(201) == null && EffectSize.Valid(5.004) == 5, "特效大小的范围检查错误。");
+        byte[] scale(string tag, float value) => Chunk(tag, BitConverter.GetBytes(value));
+        var arrows = EffectScale.FromEffect(Chunk("AVFX", scale("RvSx", 0.2f), scale("RvSy", 0.125f), scale("RvSz", 0.02f), Chunk("Tex", new byte[5])));
+        var water = EffectSize.Read([(50, 12, 10)], false);
+        water = water with { MadeHeight = EffectSize.MadeHeight(water, arrows) };
+        Require(EffectSize.For(water, null, null, null).Scale == new EffectScale(5, 8, 50), "水箭头应为 5 / 8 / 50。");
+        Require(EffectSize.For(water, 50, 10, 2).Height == 2, "填过的高度应照用。");
+        Require(EffectSize.MadeHeight(round, new(0.2, 0.25, 0.2)) == 4 && EffectSize.MadeHeight(round, new(0.02, 10, 0.02)) == null &&
+            EffectSize.MadeHeight(round, new(0.2, 10, 0.2)) == null && EffectSize.MadeHeight(line, EffectScale.One) == null && EffectSize.MadeHeight(round, new(0.2, 0, 0.2)) == null, "不是按实际大小制作的文件不应给出高度。");
         library.SetSize(path, 8, 4, 2.5);
         library.SavePreset(path, "头顶标记", "", PresetLibrary.DefaultGroup);
         Require(new PresetLibrary(Path.Combine(directory, "播放位置")).Presets.Single(p => p.Path == path) is { Size: 8, Width: 4, Height: 2.5 }, "大小应记进预设，编辑时不丢。");

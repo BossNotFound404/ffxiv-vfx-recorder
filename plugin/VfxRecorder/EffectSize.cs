@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace VfxRecorder;
 
 // M2: how large an effect is played. An area marker is made at a size of one and enlarged by the game to the
@@ -6,6 +8,25 @@ namespace VfxRecorder;
 internal readonly record struct EffectScale(double X, double Y, double Z)
 {
     internal static readonly EffectScale One = new(1, 1, 1);
+
+    // The scale the effect's own file starts from (Revised Scale in VFXEditor).
+    internal static EffectScale FromEffect(ReadOnlySpan<byte> avfx)
+    {
+        int offset = 0;
+        var root = AvfxChunks.Read(avfx, ref offset, out uint tag);
+        if (tag != 0x41564658) throw new InvalidDataException("文件不是 AVFX。");
+        var scale = One;
+        for (offset = 0; offset < root.Length;)
+        {
+            var field = AvfxChunks.Read(root, ref offset, out tag);
+            if (field.Length != sizeof(float)) continue;
+            double value = BinaryPrimitives.ReadSingleLittleEndian(field);
+            if (tag == 0x52765378) scale = scale with { X = value };        // RvSx
+            else if (tag == 0x52765379) scale = scale with { Y = value };   // RvSy
+            else if (tag == 0x5276537A) scale = scale with { Z = value };   // RvSz
+        }
+        return scale;
+    }
 }
 
 // Size is the radius of a round marker, the length of a line, or a factor. Only lines have a width.
@@ -20,7 +41,8 @@ internal readonly record struct Reach(int Range, int Width, int Actions);
 
 // FreeHeight: the game does not hold this marker's height (Omen.RestrictYScale is off). By how much it
 // then grows is not known.
-internal sealed record MarkerInfo(MarkerShape Shape, Reach[] Usual, bool FreeHeight)
+// MadeHeight: what brings the marker back to the proportions it was made in, where the file tells.
+internal sealed record MarkerInfo(MarkerShape Shape, Reach[] Usual, bool FreeHeight, double? MadeHeight = null)
 {
     internal bool HasWidth => Shape != MarkerShape.Round;
 }
@@ -52,13 +74,24 @@ internal static class EffectSize
             .OrderByDescending(r => r.Actions).ThenBy(r => r.Range).ThenBy(r => r.Width).ToArray(), freeHeight);
     }
 
+    // Some markers are made as large as the action and made small in the file, for the game to undo. When the
+    // file undoes one of the actions along the ground, it says how much it expects upwards as well.
+    internal static double? MadeHeight(MarkerInfo marker, EffectScale file)
+    {
+        static bool Undoes(double factor, double by) => Math.Abs(factor * by - 1) < 0.05;
+        if (file.Y > 1) return null;   // made taller on purpose, as the plain circle: nothing to undo
+        return marker.Usual.Any(u => new EffectDimensions(u.Range, marker.HasWidth ? u.Width : null, 1).Scale is var s && Undoes(file.X, s.X) && Undoes(file.Z, s.Z))
+            ? Valid(1 / file.Y) : null;
+    }
+
     // marker is null for what is not an area marker.
     internal static EffectDimensions For(MarkerInfo? marker, double? size, double? width, double? height)
     {
         if (marker == null) return new(size ?? 1, null, height ?? size ?? 1);
+        double tall = height ?? marker.MadeHeight ?? 1;
         Reach? usual = marker.Usual is [var first, ..] ? first : null;
-        if (!marker.HasWidth) return new(size ?? usual?.Range ?? 1, null, height ?? 1);
+        if (!marker.HasWidth) return new(size ?? usual?.Range ?? 1, null, tall);
         // A length without a width was kept before lines had one: it is not a choice.
-        return width is { } w && size is { } s ? new(s, w, height ?? 1) : new(usual?.Range ?? 1, usual?.Width ?? 2, height ?? 1);
+        return width is { } w && size is { } s ? new(s, w, tall) : new(usual?.Range ?? 1, usual?.Width ?? 2, tall);
     }
 }

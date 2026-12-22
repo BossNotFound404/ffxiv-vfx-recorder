@@ -27,6 +27,7 @@ public sealed partial class Plugin
                     .ToDictionary(g => g.Key, g => g.Select(a => ((int)a.EffectRange, (int)a.CastType, (int)a.XAxisModifier)).ToArray());
                 var omens = presetData.GetExcelSheet<Omen>();
                 found = EffectSize.Read(rows.SelectMany(r => omenUses.GetValueOrDefault(r) ?? []), rows.Any(r => omens.GetRowOrDefault(r) is { RestrictYScale: false }));
+                if (presetData.GetFile(path) is { } file) found = found with { MadeHeight = EffectSize.MadeHeight(found, EffectScale.FromEffect(file.Data)) };
             }
         }
         catch (Exception error) { log.Warning(error, "Could not read the ranges of the area markers"); }
@@ -72,16 +73,16 @@ public sealed partial class Plugin
         if (DrawNumber("高度倍率", now.Height, 0.5f, ref heightDraft) is { } high) SetSize(preset, now.Size, now.Width, high);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(marker == null ? "特效竖直方向放大多少，默认和放大倍率一样。"
-                : "特效竖直方向放大多少。范围提示默认 1 倍，不跟着范围变。");
+                : "特效竖直方向放大多少。范围提示不跟着范围变：特效文件里能看出来的，默认还原成制作时的比例，看不出来的默认 1 倍。");
         ImGui.SameLine();
         ImGui.BeginDisabled(preset.Height == null);
         if (ImGui.SmallButton("恢复默认###height")) SetSize(preset, now.Size, now.Width, null);
         ImGui.EndDisabled();
         ImGui.EndDisabled();
-        if (marker?.FreeHeight == true)
+        if (marker is { MadeHeight: not null } or { FreeHeight: true })
         {
             ImGui.SameLine();
-            ImGui.TextDisabled("实战高度可能不同，请看着调");
+            ImGui.TextDisabled(preset.Height != null ? "已记在预设里" : marker.MadeHeight != null ? "从特效文件得出" : "实战高度可能不同，请看着调");
         }
         if (editorSeen && playError == null && !canResize) ImGui.TextDisabled("这个版本的 VFXEditor 不能调整大小，按原始大小播放。");
     }
