@@ -8,6 +8,7 @@
     <Reference Include="Dalamud;Lumina"><HintPath>$(DalamudLibPath)\%(Identity).dll</HintPath></Reference>
     <Compile Include="../VfxRecorder/AuthoredTextureManifest.cs" />
     <Compile Include="../VfxRecorder/PresetAssetInspection.cs" />
+    <Compile Include="../VfxRecorder/SpawnAdvice.cs" />
     <Compile Include="../VfxRecorder/PresetLibrary.cs" />
   </ItemGroup>
 </Project>

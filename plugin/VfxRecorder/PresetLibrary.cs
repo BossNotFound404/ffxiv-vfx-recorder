@@ -26,15 +26,6 @@ internal sealed record EffectPreset(string Path, string Name, string Note, strin
     [JsonIgnore]
     internal PresetSpawn? KnownSpawn => ParseSpawn(Spawn);
 
-    // Known, else guessed from where the game keeps the effect.
-    [JsonIgnore]
-    internal PresetSpawn PlaySpawn => KnownSpawn ?? GuessSpawn(Path);
-
-    internal static PresetSpawn GuessSpawn(string path) =>
-        path.StartsWith("vfx/lockon/", StringComparison.Ordinal) ? PresetSpawn.Self :      // markers above a character
-        path.StartsWith("vfx/channeling/", StringComparison.Ordinal) ? PresetSpawn.Target : // tethers
-        PresetSpawn.Ground;                                                                // area markers and the rest
-
     internal static PresetSpawn? ParseSpawn(string? value) => value switch
     {
         "ground" => PresetSpawn.Ground, "self" => PresetSpawn.Self, "target" => PresetSpawn.Target, _ => null,

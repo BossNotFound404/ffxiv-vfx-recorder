@@ -32,20 +32,21 @@ public sealed partial class Plugin
         if (ImGui.SmallButton("打开 VFXEditor"))
             playNotice = commands.ProcessCommand("/vfxedit") ? "" : "未找到 /vfxedit。请用 /xlplugins 安装或启用 VFXEditor。";
         ImGui.TextUnformatted("播放位置");
-        var spawn = preset.PlaySpawn;
+        var advice = AdviceFor(preset.Path);
+        var spawn = SpawnFor(preset);
         foreach (var option in new[] { PresetSpawn.Ground, PresetSpawn.Self, PresetSpawn.Target })
         {
             ImGui.SameLine();
-            if (ImGui.RadioButton(EffectPreset.SpawnLabel(option) + "###spawn" + option, spawn == option) && option != spawn)
+            if (ImGui.RadioButton(EffectPreset.SpawnLabel(option) + (option == advice.Spawn ? "（推荐）" : "") + "###spawn" + option,
+                    spawn == option) && option != preset.KnownSpawn)
                 SetPresetSpawn(preset, option, $"已记为「{EffectPreset.SpawnLabel(option)}」。");
         }
-        if (preset.KnownSpawn == null)
-        {
-            ImGui.SameLine();
-            ImGui.TextDisabled("（按路径推测）");
-        }
-        if (ImGui.IsItemHovered() || ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("脚下：放在角色站的位置，地面范围提示多用这种。\n自身：挂在自己角色身上。\n目标：挂在当前选中的目标身上，需要先选中目标。\n在 VFXEditor 里播放过这个特效时，录制器会照它用的方式自动记下。");
+        ImGui.SameLine();
+        ImGui.TextDisabled(preset.KnownSpawn == null ? "未记录" : "已记在预设里");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(advice.Reason + "\n\n脚下：放在角色站的位置。自身：挂在自己角色身上。目标：挂在当前选中的目标身上。\n" +
+                "没有记录时按推荐播放，播放成功后自动记进预设；在 VFXEditor 里播放过的，照那里的方式记下。随时可以改选。");
+        if (advice.TwoEnds) ImGui.TextDisabled(advice.Reason);
         bool usable = playError == null && editorSeen;
         ImGui.BeginDisabled(!usable || IsBusy());
         if (ImGui.Button("播放一次")) playRequest = new(PlayAction.Once, preset.Path, spawn);
@@ -161,7 +162,25 @@ public sealed partial class Plugin
                 : "VFXEditor 没有播放出来。请确认角色已经载入，路径在游戏里存在（VFXEditor 会弹出提示）。");
         foreach (var s in added) ownSpawns.Add(s.Key);
         playNotice = "";
+        // It worked this way: the preset keeps it, also when it is shared.
+        if (pickedPreset is { KnownSpawn: null } preset && preset.Path == path)
+            SetPresetSpawn(preset, spawn, $"已把播放位置「{EffectPreset.SpawnLabel(spawn)}」记进预设。");
     }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SpawnAdvice> spawnAdvice = new();
+
+    private PresetSpawn SpawnFor(EffectPreset preset) => preset.KnownSpawn ?? AdviceFor(preset.Path).Spawn;
+
+    // From the game's own file, read once per effect.
+    private SpawnAdvice AdviceFor(string path) => spawnAdvice.GetOrAdd(path, key =>
+    {
+        try { return presetData.GetFile(key) is { } file ? SpawnAdvice.FromEffect(file.Data) : SpawnAdvice.FromPath(key); }
+        catch (Exception error)
+        {
+            log.Debug(error, "Could not read the binders of {Path}", key);
+            return SpawnAdvice.FromPath(key);
+        }
+    });
 
     // A preview the user started in VFXEditor tells how this effect is played.
     private void LearnSpawn(List<(object Key, string Path, PresetSpawn? Spawn)> shown)
@@ -188,7 +207,7 @@ public sealed partial class Plugin
     {
         verificationLooping = true;
         verifyPlaybackAt = Environment.TickCount64 + VerifySettleMs;
-        playRequest = new(PlayAction.Loop, preset.Path, preset.PlaySpawn);
+        playRequest = new(PlayAction.Loop, preset.Path, SpawnFor(preset));
     }
 
     private bool CanPlay => editorSeen && playError == null;

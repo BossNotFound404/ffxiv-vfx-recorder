@@ -15,6 +15,7 @@
     <Compile Include="../VfxRecorder/FrozenInputsDiagnostic.cs" Link="FrozenInputsDiagnostic.cs" />
     <Compile Include="../VfxRecorder/PresetLibrary.cs" Link="PresetLibrary.cs" />
     <Compile Include="../VfxRecorder/VfxEditorPlayback.cs" Link="VfxEditorPlayback.cs" />
+    <Compile Include="../VfxRecorder/SpawnAdvice.cs" Link="SpawnAdvice.cs" />
     <Compile Include="../VfxRecorder/PresetFrameSampler.cs" Link="PresetFrameSampler.cs" />
     <Compile Include="../VfxRecorder/PresetPixelWitness.cs" Link="PresetPixelWitness.cs" />
     <Compile Include="../VfxRecorder/SamePresentGroup.cs" Link="SamePresentGroup.cs" />

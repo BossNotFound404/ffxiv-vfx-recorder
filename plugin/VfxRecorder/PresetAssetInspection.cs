@@ -73,17 +73,6 @@ internal static class PresetAssetInspection
         return mode;
     }
 
-    internal static ReadOnlySpan<byte> ReadChunk(ReadOnlySpan<byte> parent, ref int offset, out uint tag)
-    {
-        if (parent.Length - offset < 8)
-            throw new InvalidDataException("AVFX 数据块头部不完整。");
-        var header = parent[offset..];
-        tag = BinaryPrimitives.ReadUInt32LittleEndian(header);
-        uint size = BinaryPrimitives.ReadUInt32LittleEndian(header[4..]);
-        long alignedSize = (size + 3L) & ~3L;
-        if (alignedSize > header.Length - 8)
-            throw new InvalidDataException("AVFX 数据块或其对齐填充超出父块边界。");
-        offset += 8 + (int)alignedSize;
-        return header.Slice(8, (int)size);
-    }
+    internal static ReadOnlySpan<byte> ReadChunk(ReadOnlySpan<byte> parent, ref int offset, out uint tag) =>
+        AvfxChunks.Read(parent, ref offset, out tag);
 }

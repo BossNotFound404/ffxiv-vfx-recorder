@@ -54,16 +54,29 @@ internal static class PlaybackChecks
 {
     internal static void Run(string directory)
     {
-        // How a preset is played: guessed from the path until it is known, kept by the edit form and in shared files.
-        Require(EffectPreset.GuessSpawn("vfx/omen/eff/general_1bxf.avfx") == PresetSpawn.Ground &&
-                EffectPreset.GuessSpawn("vfx/lockon/eff/tank_lockon01i.avfx") == PresetSpawn.Self &&
-                EffectPreset.GuessSpawn("vfx/channeling/eff/chn_m0117_0c.avfx") == PresetSpawn.Target &&
-                EffectPreset.GuessSpawn(PresetLibrary.FanPath) == PresetSpawn.Ground, "按路径推测播放位置错误。");
+        // Where an effect belongs: read from its binders, by path only when it cannot be read.
+        static byte[] Chunk(string tag, params byte[][] parts)
+        {
+            byte[] body = parts.SelectMany(p => p).ToArray(), name = tag.PadLeft(4, '\0').Reverse().Select(c => (byte)c).ToArray();
+            return [.. name, .. BitConverter.GetBytes(body.Length), .. body, .. new byte[(4 - body.Length % 4) % 4]];
+        }
+        byte[] kind(int value) => Chunk("BnVr", BitConverter.GetBytes(value));
+        var start = Chunk("PrpS", Chunk("BPT", new byte[4]));
+        Require(SpawnAdvice.FromEffect(Chunk("AVFX", Chunk("Ver", new byte[4]), Chunk("Tex", new byte[5]))).Spawn == PresetSpawn.Ground,
+            "没有挂点的特效应推荐脚下。");
+        Require(SpawnAdvice.FromEffect(Chunk("AVFX", Chunk("Bind", kind(0), start))) is { Spawn: PresetSpawn.Self, TwoEnds: false },
+            "有挂点的特效应推荐自身。");
+        Require(SpawnAdvice.FromEffect(Chunk("AVFX", Chunk("Bind", kind(1), start, Chunk("PrpG", new byte[4])))) is { Spawn: PresetSpawn.Self, TwoEnds: true },
+            "连线应提示有两端。");
+        Require(SpawnAdvice.FromPath("vfx/omen/eff/a.avfx").Spawn == PresetSpawn.Ground &&
+                SpawnAdvice.FromPath(PresetLibrary.FanPath).Spawn == PresetSpawn.Self, "读不到文件时的推荐错误。");
+        try { SpawnAdvice.FromEffect(new byte[12]); throw new InvalidOperationException("损坏的文件不应给出推荐。"); }
+        catch (InvalidDataException) { }
         const string path = "vfx/lockon/eff/test.avfx";
         var library = new PresetLibrary(Path.Combine(directory, "播放位置"));
         library.SavePreset(path, "头顶标记", "", PresetLibrary.DefaultGroup, select: true);
         var preset = library.Presets.Single(p => p.Path == path);
-        Require(preset.KnownSpawn == null && preset.PlaySpawn == PresetSpawn.Self, "新预设应按路径推测。");
+        Require(preset.KnownSpawn == null, "新预设还没有记录播放位置。");
         library.SetSpawn(path, PresetSpawn.Target);
         library.SavePreset(path, "改了名字", "备注", PresetLibrary.DefaultGroup);
         Require(library.Presets.Single(p => p.Path == path) is { KnownSpawn: PresetSpawn.Target, Name: "改了名字" },

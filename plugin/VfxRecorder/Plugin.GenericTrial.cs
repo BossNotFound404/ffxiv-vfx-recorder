@@ -546,7 +546,7 @@ public sealed partial class Plugin
             var assembly = pi.AssemblyLocation;
             var options = GenericExportOptions();
             // S10: decided now; played on the framework thread once the add-on has the request.
-            PlayRequest? play = shortcutSettings.PlayOnRecord && CanPlay ? new(PlayAction.Once, preset.Path, preset.PlaySpawn) : null;
+            PlayRequest? play = shortcutSettings.PlayOnRecord && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset)) : null;
             next.Work = Task.Run(async () =>
             {
                 var label = RecordingLabel.Create(next.Session.Directory, preset, target.GameBuild, DateTimeOffset.Now);
