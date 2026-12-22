@@ -15,6 +15,10 @@ internal sealed class VfxEditorPlayback
     private readonly Action clear;
     private readonly Func<bool> active;
     private readonly IDictionary spawned;
+    // How to read one entry of Vfxs: 1.9.4.6 keeps BaseVfx -> VfxSpawnItem, later versions
+    // keep handle -> (BaseVfx, VfxSpawnItem).
+    private readonly FieldInfo? tupleItem;
+    private readonly FieldInfo itemPath, itemType;
 
     internal string Version { get; }
 
@@ -31,6 +35,13 @@ internal sealed class VfxEditorPlayback
         active = spawn.GetProperty("IsActive", flags)?.GetGetMethod() is { ReturnType: var a } g && a == typeof(bool)
             ? g.CreateDelegate<Func<bool>>() : throw new InvalidOperationException(Changed);
         spawned = spawn.GetField("Vfxs", flags)?.GetValue(null) as IDictionary ?? throw new InvalidOperationException(Changed);
+        // Settled here: an entry that cannot be read later would look like an effect that never played.
+        var value = spawned.GetType() is { IsGenericType: true } d && d.GetGenericArguments() is { Length: 2 } arguments
+            ? arguments[1] : throw new InvalidOperationException(Changed);
+        if (value.GetField("Path") == null) tupleItem = value.GetField("Item2");
+        var item = tupleItem?.FieldType ?? value;
+        itemPath = item.GetField("Path") is { } p && p.FieldType == typeof(string) ? p : throw new InvalidOperationException(Changed);
+        itemType = item.GetField("Type") is { FieldType.IsEnum: true } k ? k : throw new InvalidOperationException(Changed);
         Version = version;
     }
 
@@ -47,8 +58,10 @@ internal sealed class VfxEditorPlayback
     {
         var type = assembly.GetType("VfxEditor.Spawn.VfxSpawn");
         if (type is not { IsPublic: true, IsAbstract: true, IsSealed: true }) throw new InvalidOperationException(Changed);
-        return new VfxEditorPlayback(type, assembly.GetName().Version?.ToString() ?? "");
+        return Bind(type, assembly.GetName().Version?.ToString() ?? "");
     }
+
+    internal static VfxEditorPlayback Bind(Type spawn, string version) => new(spawn, version);
 
     internal bool IsActive => active();
 
@@ -65,10 +78,9 @@ internal sealed class VfxEditorPlayback
         var list = new List<(object, string, PresetSpawn?)>();
         foreach (DictionaryEntry entry in spawned)
         {
-            // Values are (BaseVfx Vfx, VfxSpawnItem Item); the item has Path and Type (Ground, Self, Target).
-            var item = entry.Value?.GetType().GetField("Item2")?.GetValue(entry.Value);
-            if (item?.GetType().GetField("Path")?.GetValue(item) is not string path) continue;
-            var spawn = item.GetType().GetField("Type")?.GetValue(item)?.ToString() switch
+            var item = tupleItem == null ? entry.Value : tupleItem.GetValue(entry.Value);
+            if (item == null || itemPath.GetValue(item) is not string path) continue;
+            var spawn = itemType.GetValue(item)?.ToString() switch
             {
                 "Ground" => PresetSpawn.Ground, "Self" => PresetSpawn.Self, "Target" => PresetSpawn.Target, _ => (PresetSpawn?)null,
             };
