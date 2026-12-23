@@ -123,6 +123,8 @@ public sealed partial class Plugin
         private string? stopped;
         private Task<GenericSequence.Plan>? planning;
 
+        private const string FreeCameraKeys = "请点一下游戏画面，按一下空格（上升键）再松开，看到镜头不再移动后点「继续」。机位不用重新记。";
+
         public long Now => Environment.TickCount64;
 
         public bool Idle => !plugin.WorkBusy() && plugin.verifyAfterStop == null && plugin.verificationLookup == null && plugin.playRequest == null &&
@@ -138,6 +140,8 @@ public sealed partial class Plugin
             if (plugin.batchScene is not { } scene || plugin.verificationObjects.LocalPlayer is not { } player ||
                 !plugin.VerifySceneStillMatches(scene.View, aimed || !plugin.batchAims))
                 return plugin.batchAims ? "录制中镜头动了，或场地变了，已暂停，正在录的这个会重新录。" : "机位或场地和开始时不一样了，已暂停，正在录的这个会重新录。";
+            if (aimed && aim is { } held && plugin.batchCamera?.View.Free == true && !plugin.FreeCameraAt(held.Command.Position))
+                return "自由镜头被移动了，已暂停，正在录的这个会重新录。" + FreeCameraKeys;
             return Vector3.Distance(player.Position, scene.Position) > 0.05f || Math.Abs(MathF.IEEERemainder(player.Rotation - scene.Rotation, MathF.Tau)) > 0.03f
                 ? "角色移动或转向了，已暂停，正在录的这个会重新录。" : null;
         }
@@ -235,13 +239,15 @@ public sealed partial class Plugin
             switch (result)
             {
                 case CameraAim.Result.Write:
-                    plugin.PutView(view, corrected: aim.Command);
+                    plugin.PutView(view, corrected: aim.Command, placeOnly: aim.PlaceOnly);
                     plugin.log.Information("Batch camera for {Name}: wrote {Pose}", item.Name, aim.Command.ToString());
                     return BatchPoll.Waiting;
                 case CameraAim.Result.Done:
                     plugin.batchScene = plugin.batchScene! with { View = plugin.ReadVerifyScene() };
                     aimed = true;
                     return BatchPoll.Finished;
+                case CameraAim.Result.Moving:
+                    return BatchPoll.Interrupted((aim.Rise > 0 ? "自由镜头一直在自己往上移动，像是上升键按住了或卡住了。" : "自由镜头一直在自己移动，像是有移动键按住了或卡住了。") + FreeCameraKeys);
                 case CameraAim.Result.Failed:
                     return BatchPoll.Failed("镜头没有摆到记下的机位" + (error is { } off ? FormattableString.Invariant($"，差 {off:0.#} 像素") : "，角色不在画面里") + "。请重新试播，记一次机位。");
                 default: return BatchPoll.Waiting;

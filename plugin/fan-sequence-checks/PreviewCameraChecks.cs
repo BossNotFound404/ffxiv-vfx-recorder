@@ -56,17 +56,23 @@ internal static class PreviewCameraChecks
         }
 
         // The game as its log showed it: a written heading is pulled back by up to pi/40 towards the one before, and
-        // the angle of view glides. The last two are for what has not been seen.
+        // the angle of view glides. Nothing moves the camera, or a key does for a while (R3f).
         foreach (float from in new[] { 1.2f, 1.60f, 1.52f, 1.5013f, 1.4227f, -2.9f })
         foreach (float zoom in new[] { 0.78f, 0.1173f, 0.1641f })
-        foreach (var strange in new[] { Vector3.Zero, new Vector3(0, 23, 0) })
+        foreach (long held in new[] { 0L, 60, 2500 })
         {
             var eye = player + new Vector3(-0.701f, 271.607f, -15.303f);
             const float Wanted = 1.50135f;
             var view = View(eye, Wanted, -1.559f, 0.1641f, player, 0);
             var aim = new CameraAim(view.Pose(player, 0), true, 0);
             float heading = from, fov = zoom;
-            void Write() => heading = aim.Command.DirH - Math.Clamp(CameraView.Wrap(aim.Command.DirH - heading), -MathF.PI / 40, MathF.PI / 40);
+            var at = view.Position(player, 0);
+            void Write()
+            {
+                at = aim.Command.Position;
+                if (aim.PlaceOnly) return;
+                heading = aim.Command.DirH - Math.Clamp(CameraView.Wrap(aim.Command.DirH - heading), -MathF.PI / 40, MathF.PI / 40);
+            }
             Write();
             var result = CameraAim.Result.Wait;
             float? off = null;
@@ -74,19 +80,36 @@ internal static class PreviewCameraChecks
             for (; now < 15_000 && result is (CameraAim.Result.Wait or CameraAim.Result.Write); now += 8)
             {
                 fov += (aim.Command.FoV - fov) * (1 - MathF.Exp(-0.008f * 4.27f));
-                var drawn = aim.Command with { DirH = heading, FoV = fov, Position = aim.Command.Position + strange };
+                var drawn = aim.Command with { DirH = heading, FoV = fov, Position = at + new Vector3(0, 0.06f, 0) };
+                if (now < held) at.Y += 20 * 0.008f;
                 off = view.Error(player, 0, 2560, 1440, p => Project(p, drawn.Position, drawn.DirH, drawn.DirV, drawn.FoV, 2560, 1440));
                 result = aim.Look(off, drawn, now);
                 if (result == CameraAim.Result.Write) Write();
             }
-            Require(result == CameraAim.Result.Done && off < 1 && Math.Abs(fov / 0.1641f - 1) <= CameraAim.ZoomTolerance && now < 4000 && aim.Command.FoV == view.FoV,
-                $"应能摆准（原来 {from}、{zoom}、{strange}）：{result}，差 {off}，焦距 {fov}，{now} 毫秒，写了 {aim.Written} 次。");
+            Require(result == CameraAim.Result.Done && off < 1 && Math.Abs(fov / 0.1641f - 1) <= CameraAim.ZoomTolerance && now < 4000 + held && Math.Abs(at.Y - aim.Command.Position.Y) < 1e-3f && aim.Command.FoV == view.FoV,
+                $"应能摆准（原来 {from}、{zoom}、按住 {held} 毫秒）：{result}，差 {off}，焦距 {fov}，{now} 毫秒，写了 {aim.Written} 次。");
         }
         // Nothing helps, it keeps moving, or it cannot be read: never taken for good.
         var stuck = new CameraAim(new(default, 0, -1.5f, 0.4f), true, 0);
         var last = CameraAim.Result.Wait;
         for (long now = 0; now < 12_000 && last != CameraAim.Result.Failed; now += 16) last = stuck.Look(43.7f, new CameraPose(default, 1, -1.5f, 0.4f), now);
         Require(last == CameraAim.Result.Failed && stuck.Written == CameraAim.Tries, "修不好应失败。");
+        // A key that stays down: never taken for a fault of the effect, and not written against.
+        foreach (float speed in new[] { 20f, -20, 0.1f })
+        {
+            var wanted = new CameraPose(new(0, 154, 0), 0, -1.5f, 0.4f);
+            var pushed = new CameraAim(wanted, true, 0);
+            var at = wanted.Position;
+            last = CameraAim.Result.Wait;
+            for (long now = 0; now < 12_000 && last is CameraAim.Result.Wait or CameraAim.Result.Write; now += 8)
+            {
+                last = pushed.Look(0.2f, wanted with { Position = at }, now);
+                if (last == CameraAim.Result.Write) at = pushed.Command.Position;
+                at.Y += speed * 0.008f;
+            }
+            // So slow that it stays in place while it is looked at: the recording itself watches the place.
+            Require(speed == 0.1f ? last == CameraAim.Result.Done : last == CameraAim.Result.Moving && pushed.Written == 1 && pushed.Rise > 0 == speed > 0, $"镜头自己在动时应说明，不算特效失败：{speed}，{last}。");
+        }
         foreach (var drawn in new CameraPose?[] { null, new(default, 0, -1.5f, 0.41f) })
         {
             var never = new CameraAim(new(default, 0, -1.5f, 0.4f), true, 0);

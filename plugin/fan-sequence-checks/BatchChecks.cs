@@ -69,6 +69,21 @@ internal static class BatchChecks
         Run(queue, game);
         Require(queue.Finished && queue.Paused == null, "中间有成功的，不算连续失败。");
 
+        // What a step finds in the way is not a failure either, however often.
+        bool pushedAway = true;
+        game = new Game();
+        game.Answer = (step, _) => step == BatchStep.Aim && pushedAway ? BatchPoll.Interrupted("镜头在动") : BatchPoll.Finished;
+        queue = new BatchQueue(game, items = Items(3));
+        for (int i = 0; i < 4; i++)
+        {
+            Run(queue, game);
+            Require(queue.Paused == "镜头在动" && items.All(x => x.Status == BatchStatus.Waiting) && !game.Log.Contains("Verify:e1"), "镜头自己在动时应暂停等待。");
+            queue.Resume();
+        }
+        pushedAway = false;
+        Run(queue, game);
+        Require(queue.Finished && items.All(i => i.Status == BatchStatus.Done), "镜头停住后应从同一个继续录完。");
+
         // The camera moves while recording: stopped, and the same effect again after that.
         game = new Game();
         queue = new BatchQueue(game, items = Items(3));

@@ -14,10 +14,12 @@ internal sealed class BatchItem(string path, string name, string group)
 }
 
 // Done: this step is finished. Error: this effect cannot be recorded, go on with the next one.
-internal readonly record struct BatchPoll(bool Done, string? Error = null)
+// Scene: something outside is in the way; the batch waits and does this effect again.
+internal readonly record struct BatchPoll(bool Done, string? Error = null, string? Scene = null)
 {
     internal static readonly BatchPoll Waiting = new(false), Finished = new(true);
     internal static BatchPoll Failed(string error) => new(false, error);
+    internal static BatchPoll Interrupted(string scene) => new(false, Scene: scene);
 }
 
 internal interface IBatchHost
@@ -80,16 +82,11 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
         if (Step != BatchStep.Export)
         {
             if (Stopping) { Leave(BatchStatus.Waiting, "已停止，还没有录。"); return; }
-            if (host.SceneProblem() is { } moved)
-            {
-                // Not the effect's fault: it is done again once the scene is back.
-                Leave(BatchStatus.Waiting, "");
-                Paused = moved;
-                return;
-            }
+            if (host.SceneProblem() is { } moved) { Interrupt(moved); return; }
         }
         var poll = host.Poll(Step, Current);
-        if (poll.Error is { } error) Fail(error);
+        if (poll.Scene is { } scene) Interrupt(scene);
+        else if (poll.Error is { } error) Fail(error);
         else if (poll.Done) Advance();
         else if (host.Now - since > Limit(Step)) Fail(Step switch
         {
@@ -125,6 +122,13 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
         Current!.Status = BatchStatus.Done;
         (Current, Step) = (null, BatchStep.None);
         (settling, since) = (true, host.Now);
+    }
+
+    // Not the effect's fault: it is done again once the scene is back.
+    private void Interrupt(string reason)
+    {
+        Leave(BatchStatus.Waiting, "");
+        Paused = reason;
     }
 
     private void Fail(string error)

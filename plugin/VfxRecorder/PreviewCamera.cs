@@ -93,24 +93,33 @@ internal readonly record struct CameraPose(Vector3 Position, float DirH, float D
 // - the heading is pulled back by pi/40 towards where it was, once per write, so the same heading written
 //   again changes nothing. It is written again with the difference added until it lands.
 // - the angle of view glides to its value, by a quarter of a second for each e-fold. It only takes waiting.
+// - the place of the free camera is taken as written. When it is elsewhere, a key moves it (R3f): it is put
+//   back once it rests, and what never rests is no fault of the effect.
 internal sealed class CameraAim
 {
     internal const long LookMs = 100, HoldMs = 300, LimitMs = 10_000;
     internal const int Tries = 8;
     internal const float AngleTolerance = 3e-4f, ZoomTolerance = 5e-4f;
     // The place of the free camera and of the drawn one differ by a hand's breadth.
-    private const float PlaceTolerance = 0.2f;
+    internal const float PlaceTolerance = 0.2f;
+    private const float StillTolerance = 0.005f;   // from one frame to the next
     private readonly CameraPose wanted;
     private readonly bool free;
     private readonly long started;
     private long at, good = -1;
+    private Vector3? place;
+    private long movedAt = long.MinValue / 2;
 
     internal CameraAim(CameraPose wanted, bool free, long now) => (this.wanted, Command, this.free, started, at) = (wanted, wanted, free, now, now);
 
     internal CameraPose Command { get; private set; }
     internal int Written { get; private set; } = 1;
+    // The last write is for the place alone: the same heading written again would turn the camera.
+    internal bool PlaceOnly { get; private set; }
+    // Which way it went by itself, in metres. Only told with Moving.
+    internal float Rise { get; private set; }
 
-    internal enum Result { Wait, Write, Done, Failed }
+    internal enum Result { Wait, Write, Done, Failed, Moving }
 
     internal Result Look(float? error, CameraPose? drawn, long now)
     {
@@ -118,22 +127,25 @@ internal sealed class CameraAim
         float heading = CameraView.Wrap(wanted.DirH - seen.DirH);
         // The third-person camera finds its own place, and tilts.
         float pitch = free ? wanted.DirV - seen.DirV : 0;
-        var place = free ? wanted.Position - seen.Position : Vector3.Zero;
-        if (place.Length() <= PlaceTolerance) place = Vector3.Zero;
-        bool turned = Math.Abs(heading) <= AngleTolerance && Math.Abs(pitch) <= AngleTolerance && place == Vector3.Zero;
+        bool placed = !free || Vector3.Distance(wanted.Position, seen.Position) <= PlaceTolerance;
+        if (free && place is { } last && Vector3.Distance(last, seen.Position) > StillTolerance) (movedAt, Rise) = (now, seen.Position.Y - last.Y);
+        place = seen.Position;
+        bool moving = now - movedAt < LookMs;
+        bool turned = Math.Abs(heading) <= AngleTolerance && Math.Abs(pitch) <= AngleTolerance;
         bool zoomed = Math.Abs(seen.FoV / wanted.FoV - 1) <= ZoomTolerance;
-        if (turned && zoomed && error <= CameraView.PixelTolerance)
+        if (turned && placed && !moving && zoomed && error <= CameraView.PixelTolerance)
         {
             if (good < 0) good = now;
             return now - good >= HoldMs ? Result.Done : Result.Wait;
         }
         good = -1;
-        if (now - started > LimitMs) return Result.Failed;
-        if (turned || now - at < LookMs) return Result.Wait;
-        if (Written >= Tries) return Result.Failed;
-        Command = Command with
+        if (now - started > LimitMs) return moving || !placed ? Result.Moving : Result.Failed;
+        if (turned && placed || moving || now - at < LookMs) return Result.Wait;
+        if (Written >= Tries) return placed ? Result.Failed : Result.Moving;
+        PlaceOnly = turned;
+        if (!turned) Command = Command with
         {
-            Position = Command.Position + place, DirH = CameraView.Wrap(Command.DirH + heading), DirV = Math.Clamp(Command.DirV + pitch, -1.57f, 1.57f),
+            DirH = CameraView.Wrap(Command.DirH + heading), DirV = Math.Clamp(Command.DirV + pitch, -1.57f, 1.57f),
         };
         (at, Written) = (now, Written + 1);
         return Result.Write;

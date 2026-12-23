@@ -80,12 +80,13 @@ public sealed partial class Plugin
     private static unsafe FoVLimits? ReadFoVLimits() => WorldCamera() is var camera && camera != null ? new(camera->MinFoV, camera->MaxFoV) : null;
 
     // Framework thread. The picture shows it a few frames later: see ViewError.
-    private unsafe void PutView(CameraView view, FoVLimits? limits = null, CameraPose? corrected = null)
+    private unsafe void PutView(CameraView view, FoVLimits? limits = null, CameraPose? corrected = null, bool placeOnly = false)
     {
         var camera = WorldCamera();
         if (camera == null || verificationObjects.LocalPlayer is not { } player) throw new InvalidOperationException("现在的镜头不能控制，请切回普通第三人称或自由镜头。");
         if (view.Free != FreeCamera())
             throw new InvalidOperationException(view.Free ? "这个机位是在自由镜头里记的，请打开 Cammy 自由镜头。" : "这个机位是在普通镜头里记的，请关掉 Cammy 自由镜头。");
+        if (placeOnly && view.Free) { cammyPosition!.SetValue(null, corrected!.Value.Position); return; }
         // The limits hold the angle, as Cammy and the studio do; at the end the first ones come back.
         var pose = corrected ?? view.Pose(player.Position, player.Rotation);
         (camera->MinFoV, camera->MaxFoV) = limits is { } l ? (l.Minimum, l.Maximum) : (pose.FoV, pose.FoV);
@@ -97,6 +98,9 @@ public sealed partial class Plugin
         if (view.Free) cammyPosition!.SetValue(null, pose.Position);
         else camera->Distance = Math.Clamp(view.Distance, camera->MinDistance, camera->MaxDistance);
     }
+
+    // A key can move the free camera a little without the picture around the character showing it.
+    private bool FreeCameraAt(Vector3 place) => FreeCamera() && Vector3.Distance((Vector3)cammyPosition!.GetValue(null)!, place) <= 0.05f;
 
     private static CameraPose? DrawnPose() => ReadCamera() is { } seen ? CameraPose.Drawn(seen.Position, seen.View, seen.FoV) : null;
 
