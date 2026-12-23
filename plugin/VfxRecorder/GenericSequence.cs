@@ -58,6 +58,19 @@ internal static class GenericSequence
     // process. Particle emitters change their element count every frame, so
     // candidates are generic keys present in changed playing samples and absent
     // from every empty sample, not draw states.
+    // Nothing the effect draws is in any playing sample. Some effects of the arenas come up only now and
+    // then; why is not known. A batch plays them again (R3g).
+    internal sealed class NotShownException(string reason) : InvalidOperationException(reason);
+
+    // The float pictures the capture extension records (replay_generic): effects are drawn into those.
+    // The game's own windows go straight into the finished 8-bit picture and are no effect (R3g).
+    private static bool Recordable(JsonElement row)
+    {
+        if (Targets(row) != 1) return true;   // lights are listed and explained; older reports do not tell
+        var target = row.GetProperty("identity").GetProperty("renderTargets")[0];
+        return !target.TryGetProperty("viewFormat", out var format) || !format.TryGetInt32(out int value) || value is 2 or 10 or 26;
+    }
+
     internal static Plan Collect(string comparisonPath, FanProbeSession session)
     {
         byte[] bytes = ReadFile(comparisonPath, 32 * 1024 * 1024);
@@ -83,7 +96,7 @@ internal static class GenericSequence
             foreach (var row in Rows(session, shot))
             {
                 string? key = ReadString(row, "genericDrawKey");
-                if (!IsKey(key) || emptyKeys.Contains(key!)) continue;
+                if (!IsKey(key) || emptyKeys.Contains(key!) || !Recordable(row)) continue;
                 if (!seen.TryGetValue(key!, out var entry)) entry = (0, row.Clone(), new SortedSet<int>());
                 entry.Counts.Add(ReadInt(row, "elementCount"));
                 if (inShot.Add(key!)) entry.Shots++;
@@ -103,9 +116,9 @@ internal static class GenericSequence
             return new KeyInfo(pair.Key, label, pair.Value.Shots, blended, mask, blended && mask == 15 && !light, light);
         }).OrderByDescending(k => k.Default).ThenByDescending(k => k.Blended).ThenByDescending(k => k.Shots)
           .ThenBy(k => k.Key, StringComparer.Ordinal).ToArray();
-        Require(keys.Length > 0, emptyKeys.Count == 0
-            ? "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0 以上的原生扩展，并重新验证。"
-            : "播放时画面里没有多出任何东西，特效没有显示出来。可能是镜头离得太远、特效不在画面里，或它在这里放不出来。请先手动播放，确认看得见再验证。");
+        Require(keys.Length > 0 || emptyKeys.Count > 0, "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0 以上的原生扩展，并重新验证。");
+        if (keys.Length == 0)
+            throw new NotShownException("播放时画面里没有多出任何东西，特效没有显示出来。可能是镜头离得太远、特效不在画面里，或它在这里放不出来。请先手动播放，确认看得见再验证。");
         return new(comparisonPath, Hash(bytes), keys);
     }
 
@@ -171,6 +184,7 @@ internal static class GenericSequence
         Require(ReadString(report, "schema") == "generic-native-operation-sequence-v1" &&
             MatchesSession(report, request.Session, request.Shot) && ReadString(report, "requestToken") == request.Token,
             "通用录制记录与本次请求不符。");
+        Require(status != "operation_writer_byte_capacity_exhausted", MemoryFull(ReadInt(report, "observedFrames"), frames));
         Require(status == "complete", $"原生通用录制未完成（{status}）。");
         var recorded = report.GetProperty("genericKeys").EnumerateArray().Select(k => k.GetString()).ToArray();
         Require(recorded.SequenceEqual(keys) && ReadInt(report, "requestedFrames") == frames &&
@@ -181,6 +195,11 @@ internal static class GenericSequence
         return new(request, request.Report, Hash(bytes), rows.GetArrayLength(), keys, mismatch, ReadString(report, "stopReason"))
             { DrawnFrames = rows.EnumerateArray().Count(f => ReadInt(f, "genericDraws") > 0) };
     }
+
+    // The extension holds a take in memory, up to a fixed size. A little less than what fitted fits again.
+    internal static string MemoryFull(int recorded, int frames) =>
+        FormattableString.Invariant($"特效占的画面太大，录到第 {recorded} 帧（要录 {frames} 帧）时采集扩展的内存用满了，这次没有存下来。") +
+        (recorded >= 80 ? FormattableString.Invariant($"请把最长秒数调到 {Math.Floor(recorded * 0.95 / 6) / 10:0.0} 秒以内，或把镜头拉远一些再录。") : "请把镜头拉远一些再录。");
 
     // 0.6 export options. Half precision and cropping shrink the EXR layers;
     // AfterExport decides what happens to the raw frames once export succeeded.

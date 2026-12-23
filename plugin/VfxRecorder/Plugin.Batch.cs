@@ -12,6 +12,7 @@ public sealed partial class Plugin
     private const long BatchDiskReserve = 20L << 30;   // a large set leaves several GB before it is packed
     private const long BatchClearMs = 800, BatchPlayWaitMs = 2500;
     private const int BatchPlayTries = 3;
+    private const int BatchShowTries = 3;   // including the first play
 
     private sealed record BatchScene(VerifyScene View, Vector3 Position, float Rotation);
 
@@ -114,7 +115,7 @@ public sealed partial class Plugin
     private sealed class BatchHost(Plugin plugin) : IBatchHost
     {
         private Guid? verifiedBefore;
-        private int plays;
+        private int plays, replays;
         private long at;
         private bool started, cut, aimed;
         private CameraAim? aim;
@@ -167,6 +168,7 @@ public sealed partial class Plugin
                     var library = plugin.presetLibrary ?? throw new InvalidOperationException("预设库没有打开。");
                     var preset = library.Presets.FirstOrDefault(p => p.Path == item.Path) ?? throw new InvalidOperationException("预设库里已经没有这个预设。");
                     (stopped, cut, started, aimed) = (null, false, false, false);
+                    replays = 0;
                     library.Select(preset.Path);
                     plugin.SyncPresetSelection(library, preset.Group);
                     Interlocked.Exchange(ref plugin.verificationRefresh, 1);
@@ -200,7 +202,7 @@ public sealed partial class Plugin
             BatchStep.Clear => ScreenClear && Now - at >= BatchClearMs ? BatchPoll.Finished : BatchPoll.Waiting,
             BatchStep.Aim => PollAim(item),
             BatchStep.Verify => PollVerify(item),
-            BatchStep.Plan => PollPlan(),
+            BatchStep.Plan => PollPlan(item),
             BatchStep.Record => PollRecord(),
             _ => PollExport(item),
         };
@@ -272,12 +274,27 @@ public sealed partial class Plugin
                 ? BatchPoll.Finished : BatchPoll.Failed("验证没有完成。");
         }
 
-        private BatchPoll PollPlan()
+        // Some effects come up only now and then: what helps by hand is to stop and play again.
+        private bool Replay(BatchItem item, string where)
+        {
+            plugin.log.Information("Batch effect not shown: {Path}, {Where}, play {Play} of {Tries}", item.Path, where, replays + 1, BatchShowTries);
+            if (replays + 1 >= BatchShowTries) return false;
+            replays++;
+            (stopped, cut, started, aimed) = (null, false, false, false);
+            return true;
+        }
+
+        private BatchPoll PollPlan(BatchItem item)
         {
             if (planning is not { IsCompleted: true } done) return BatchPoll.Waiting;
             planning = null;
             GenericSequence.Plan plan;
             try { plan = done.GetAwaiter().GetResult(); }
+            catch (GenericSequence.NotShownException) when (Replay(item, "verification")) { return BatchPoll.Replay; }
+            catch (GenericSequence.NotShownException error)
+            {
+                return BatchPoll.Failed($"自动播放了 {BatchShowTries} 次，每次都没有显示出来。" + error.Message[(error.Message.IndexOf('。') + 1)..]);
+            }
             catch (Exception error) { return BatchPoll.Failed(ShortBurstFailure(error)); }
             // Nobody is there to choose: what does not fit is not recorded with parts missing.
             if (plan.DefaultOverflowNotice is { } overflow) return BatchPoll.Failed(overflow);
@@ -323,9 +340,11 @@ public sealed partial class Plugin
             if (plugin.genericOutput is not { } output || output.RunId != plugin.verificationTarget?.Last?.RunId)
                 return BatchPoll.Failed(plugin.genericNotice.Length > 0 ? plugin.genericNotice : "导出没有完成。");
             item.Folder = output.Folder;
+            if (output.DrawnFrames == 0 && Replay(item, "recording")) return BatchPoll.Replay;
             if (output.DrawnFrames == 0) return BatchPoll.Failed("录到的画面里没有这个特效，素材是空的。");
             var notes = new List<string>();
             if (output.Mismatch.Length > 0) notes.Add($"灰底自检有 {output.Mismatch.Length} 帧不符，请仔细看");
+            if (replays > 0) notes.Add($"前 {replays} 次播放没有显示，自动重放后录成");
             if (cut) notes.Add("录到最长秒数时还在播放；如果它本来会结束，结尾可能没录到");
             if (plugin.genericPlan?.Plan.LightNotice != null) notes.Add("它照在地面上的光没有录进来");
             if (GenericSequence.FramingNote(output.Folder, output.Preview) is { } framing) notes.Add(framing);

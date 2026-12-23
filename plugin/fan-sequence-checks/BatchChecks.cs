@@ -84,6 +84,22 @@ internal static class BatchChecks
         Run(queue, game);
         Require(queue.Finished && items.All(i => i.Status == BatchStatus.Done), "镜头停住后应从同一个继续录完。");
 
+        // R3g: an effect that did not come up is played again from an empty screen; then it counts as any other.
+        foreach (var at in new[] { BatchStep.Plan, BatchStep.Export })
+        {
+            game = new Game();
+            game.Answer = (step, item) => step == at && item.Path == "e2" && game.Log.Count(l => l == at + ":e2") < 3 ? BatchPoll.Replay : BatchPoll.Finished;
+            queue = new BatchQueue(game, items = Items(3));
+            Run(queue, game);
+            Require(queue.Finished && items.All(i => i.Status == BatchStatus.Done) && game.Log.Count(l => l == "Clear:e2") == 3 && game.Log.Count(l => l == "Verify:e2") == 3 &&
+                game.Log.Count(l => l == "Select:e2") == 1 && game.Log.Count(l => l == "Clear:e3") == 1, "没有显示出来的应清场后重放：" + at);
+        }
+        game = new Game();
+        queue = new BatchQueue(game, items = Items(2));
+        game.Answer = (step, _) => { if (step != BatchStep.Plan) return BatchPoll.Finished; queue.Stop(); return BatchPoll.Replay; };
+        Run(queue, game);
+        Require(queue.Finished && items.All(i => i.Status == BatchStatus.Waiting), "重放时也应能停止。");
+
         // The camera moves while recording: stopped, and the same effect again after that.
         game = new Game();
         queue = new BatchQueue(game, items = Items(3));

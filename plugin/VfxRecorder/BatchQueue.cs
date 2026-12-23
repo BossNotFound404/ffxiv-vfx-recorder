@@ -15,11 +15,13 @@ internal sealed class BatchItem(string path, string name, string group)
 
 // Done: this step is finished. Error: this effect cannot be recorded, go on with the next one.
 // Scene: something outside is in the way; the batch waits and does this effect again.
-internal readonly record struct BatchPoll(bool Done, string? Error = null, string? Scene = null)
+// Again: play this effect once more, from an empty screen (R3g). The host decides how often.
+internal readonly record struct BatchPoll(bool Done, string? Error = null, string? Scene = null, bool Again = false)
 {
     internal static readonly BatchPoll Waiting = new(false), Finished = new(true);
     internal static BatchPoll Failed(string error) => new(false, error);
     internal static BatchPoll Interrupted(string scene) => new(false, Scene: scene);
+    internal static readonly BatchPoll Replay = new(false, Again: true);
 }
 
 internal interface IBatchHost
@@ -87,6 +89,7 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
         var poll = host.Poll(Step, Current);
         if (poll.Scene is { } scene) Interrupt(scene);
         else if (poll.Error is { } error) Fail(error);
+        else if (poll.Again) Enter(BatchStep.Clear);
         else if (poll.Done) Advance();
         else if (host.Now - since > Limit(Step)) Fail(Step switch
         {

@@ -69,7 +69,31 @@ internal static class GenericSequenceChecks
         Require(plan.Defaults().SequenceEqual([crack]) && plan.Keys.Single(k => k.Key == lamp) is { Light: true, Default: false } && plan.LightNotice!.Contains("1 组"),
             "特效的灯光不能录，应排除并说明。");
         File.WriteAllText(comparison, new JsonObject { ["session"] = session.Stem, ["empty"] = new JsonArray(Sample(2, false)), ["playing"] = new JsonArray(Sample(3, false)) }.ToJsonString());
-        Expect(() => GenericSequence.Collect(comparison, session), "没有显示出来");
+        void NotShown(string what)
+        {
+            try { GenericSequence.Collect(comparison, session); }
+            catch (GenericSequence.NotShownException error) when (error.Message.Contains("没有显示出来")) { return; }
+            throw new InvalidOperationException(what);
+        }
+        NotShown("没有新绘制时应报没有显示。");
+
+        // R3g: a window of the game that opens meanwhile goes into the finished 8-bit picture (87) and is no effect.
+        JsonObject Into(JsonObject row, int format)
+        {
+            row["identity"] = new JsonObject { ["renderTargets"] = new JsonArray(new JsonObject { ["slot"] = 0, ["viewFormat"] = format }) };
+            return row;
+        }
+        void Playing(int shot) => File.WriteAllText(comparison, new JsonObject { ["session"] = session.Stem, ["empty"] = new JsonArray(Sample(2, false)), ["playing"] = new JsonArray(Sample(shot, true)) }.ToJsonString());
+        Report(10, Into(Row(150, 6, true, 15, lamp), 87));
+        Playing(10);
+        NotShown("只有界面时应报没有显示。");
+        foreach (int format in new[] { 2, 10, 26 })
+        {
+            Report(11, Into(Row(150, 6, true, 15, lamp), 87), Into(Row(132, 240, true, 15, crack), format));
+            Playing(11);
+            Require(GenericSequence.Collect(comparison, session).Keys.Select(k => k.Key).SequenceEqual([crack]), "界面不应成为候选，特效应保留：" + format);
+        }
+        Require(GenericSequence.MemoryFull(223, 240) is var full && full.Contains("223") && full.Contains("3.5 秒") && !GenericSequence.MemoryFull(40, 240).Contains("秒数"), "内存用满的说明错误：" + full);
 
         string framed = Path.Combine(folder, "framed.png");
         File.WriteAllText(Path.Combine(folder, "sequence.json"), """{"width":2560,"height":1440}""");
