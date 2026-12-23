@@ -12,7 +12,7 @@ public sealed partial class Plugin
     private const long BatchDiskReserve = 20L << 30;   // a large set leaves several GB before it is packed
     private const long BatchClearMs = 800, BatchPlayWaitMs = 2500;
     private const int BatchPlayTries = 3;
-    private const int BatchShowTries = 5;   // including the first play; the samples and the take each need a play that shows
+    private const int BatchShowTries = 5;   // including the first play; for the samples, and again for the take
 
     private sealed record BatchScene(VerifyScene View, Vector3 Position, float Rotation);
 
@@ -115,7 +115,7 @@ public sealed partial class Plugin
     private sealed class BatchHost(Plugin plugin) : IBatchHost
     {
         private Guid? verifiedBefore;
-        private int plays, replays;
+        private int plays, replays, retakes;
         private long at;
         private bool started, cut, aimed;
         private CameraAim? aim;
@@ -168,7 +168,7 @@ public sealed partial class Plugin
                     var library = plugin.presetLibrary ?? throw new InvalidOperationException("预设库没有打开。");
                     var preset = library.Presets.FirstOrDefault(p => p.Path == item.Path) ?? throw new InvalidOperationException("预设库里已经没有这个预设。");
                     (stopped, cut, started, aimed) = (null, false, false, false);
-                    replays = 0;
+                    replays = retakes = 0;
                     library.Select(preset.Path);
                     plugin.SyncPresetSelection(library, preset.Group);
                     Interlocked.Exchange(ref plugin.verificationRefresh, 1);
@@ -191,6 +191,7 @@ public sealed partial class Plugin
                     planning = Task.Run(() => GenericSequence.Collect(target.Report(target.Last!.RunId), target.Session));
                     break;
                 case BatchStep.Record:
+                    (stopped, cut, started) = (null, false, false);
                     StopPlayback();
                     break;
             }
@@ -275,12 +276,11 @@ public sealed partial class Plugin
         }
 
         // Some effects come up only now and then: what helps by hand is to stop and play again.
-        private bool Replay(BatchItem item, string where)
+        private bool Again(BatchItem item, string where, ref int count)
         {
-            plugin.log.Information("Batch effect not shown: {Path}, {Where}, play {Play} of {Tries}", item.Path, where, replays + 1, BatchShowTries);
-            if (replays + 1 >= BatchShowTries) return false;
-            replays++;
-            (stopped, cut, started, aimed) = (null, false, false, false);
+            plugin.log.Information("Batch effect not shown: {Path}, {Where}, play {Play} of {Tries}", item.Path, where, count + 1, BatchShowTries);
+            if (count + 1 >= BatchShowTries) return false;
+            count++;
             return true;
         }
 
@@ -290,7 +290,11 @@ public sealed partial class Plugin
             planning = null;
             GenericSequence.Plan plan;
             try { plan = done.GetAwaiter().GetResult(); }
-            catch (GenericSequence.NotShownException) when (Replay(item, "verification")) { return BatchPoll.Replay; }
+            catch (GenericSequence.NotShownException) when (Again(item, "verification", ref replays))
+            {
+                aimed = false;   // the camera is placed anew
+                return BatchPoll.Replay;
+            }
             catch (GenericSequence.NotShownException error)
             {
                 return BatchPoll.Failed($"自动播放了 {BatchShowTries} 次，每次都没有显示出来。" + error.Message[(error.Message.IndexOf('。') + 1)..]);
@@ -320,7 +324,8 @@ public sealed partial class Plugin
             if (Volatile.Read(ref plugin.genericStart) != 0) return BatchPoll.Waiting;
             if (plugin.genericTrial is not { } trial)
                 return stopped == null && plugin.genericNotShown
-                    ? Replay(item, "recording") ? BatchPoll.Replay : BatchPoll.Failed($"自动播放了 {BatchShowTries} 次，没有一次录到它。请稍后再录。")
+                    // The samples showed what to record, and that does not change between plays: only the take again.
+                    ? Again(item, "recording", ref retakes) ? BatchPoll.Redo : BatchPoll.Failed($"验证时有，但连录 {BatchShowTries} 次都没有录到它。请稍后再录。")
                     : BatchPoll.Failed(stopped ?? (plugin.genericNotice.Length > 0 ? plugin.genericNotice : "录制没有开始。"));
             if (trial.Exporting)
             {
@@ -345,7 +350,7 @@ public sealed partial class Plugin
             item.Folder = output.Folder;
             var notes = new List<string>();
             if (output.Mismatch.Length > 0) notes.Add($"灰底自检有 {output.Mismatch.Length} 帧不符，请仔细看");
-            if (replays > 0) notes.Add($"前 {replays} 次播放没有显示，自动重放后录成");
+            if (replays + retakes > 0) notes.Add($"有 {replays + retakes} 次播放没有显示，自动重放后录成");
             if (cut) notes.Add("录到最长秒数时还在播放；如果它本来会结束，结尾可能没录到");
             if (plugin.genericPlan?.Plan.LightNotice != null) notes.Add("它照在地面上的光没有录进来");
             if (GenericSequence.FramingNote(output.Folder, output.Preview) is { } framing) notes.Add(framing);

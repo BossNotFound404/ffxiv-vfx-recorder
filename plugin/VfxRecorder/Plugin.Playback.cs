@@ -260,6 +260,7 @@ public sealed partial class Plugin
                 ownSpawns.Add(s.Key);
                 setSpawns.Add(s.Key);
                 editor.Arrange(s.Key, position, turn, part.Scale);
+                OpenFade(editor, s.Key, part.Path);
             }
         }
         playNotice = "";
@@ -299,6 +300,7 @@ public sealed partial class Plugin
         {
             ownSpawns.Add(s.Key);
             if (spawn == PresetSpawn.Ground && size != EffectScale.One) editor.Resize(s.Key, size);
+            OpenFade(editor, s.Key, path);
         }
         playNotice = "";
         // It worked this way: the preset keeps it, also when it is shared.
@@ -310,6 +312,14 @@ public sealed partial class Plugin
             var played = DimensionsFor(sized);
             SetSize(sized, played.Size, played.Width, sized.Height);
         }
+    }
+
+    // In the same update that made the effect, before the game draws it.
+    private void OpenFade(VfxEditorPlayback editor, object key, string path)
+    {
+        var result = EffectFade.Open(editor.EffectAddress(key), out string before);
+        if (result == EffectFade.Result.Opened) log.Information("Distance fade of {Path} taken off: {Before}", path, before);
+        else if (result == EffectFade.Result.Unknown) log.Warning("Distance fade of {Path} left alone, not as expected: {Before}", path, before);
     }
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SpawnAdvice> spawnAdvice = new();

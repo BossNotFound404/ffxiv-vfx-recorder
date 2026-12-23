@@ -17,6 +17,7 @@
     <Compile Include="../VfxRecorder/PresetLibrary.cs" Link="PresetLibrary.cs" />
     <Compile Include="../VfxRecorder/VfxEditorPlayback.cs" Link="VfxEditorPlayback.cs" />
     <Compile Include="../VfxRecorder/SpawnAdvice.cs" Link="SpawnAdvice.cs" />
+    <Compile Include="../VfxRecorder/EffectFade.cs" Link="EffectFade.cs" />
     <Compile Include="../VfxRecorder/Standin.cs" Link="Standin.cs" />
     <Compile Include="../VfxRecorder/ShotLog.cs" Link="ShotLog.cs" />
     <Compile Include="../VfxRecorder/BatchQueue.cs" Link="BatchQueue.cs" />

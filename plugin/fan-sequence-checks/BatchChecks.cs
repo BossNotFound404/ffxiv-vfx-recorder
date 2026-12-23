@@ -84,6 +84,13 @@ internal static class BatchChecks
         Run(queue, game);
         Require(queue.Finished && items.All(i => i.Status == BatchStatus.Done), "镜头停住后应从同一个继续录完。");
 
+        // R3i: verified once, only the take is done again.
+        game = new Game();
+        game.Answer = (step, item) => step == BatchStep.Record && item.Path == "e2" && game.Log.Count(l => l == "Record:e2") < 3 ? BatchPoll.Redo : BatchPoll.Finished;
+        queue = new BatchQueue(game, items = Items(3));
+        Run(queue, game);
+        Require(queue.Finished && items.All(i => i.Status == BatchStatus.Done) && game.Log.Count(l => l == "Record:e2") == 3 && game.Log.Count(l => l == "Verify:e2") == 1 &&
+            game.Log.Count(l => l == "Clear:e2") == 1 && game.Log.Count(l => l == "Export:e2") == 1, "录空时应只重录，不重新验证。");
         // R3g: an effect that did not come up is played again from an empty screen; then it counts as any other.
         foreach (var at in new[] { BatchStep.Plan, BatchStep.Record })
         {

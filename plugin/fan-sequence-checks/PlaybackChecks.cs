@@ -179,7 +179,48 @@ internal static class PlaybackChecks
         }
         catch (InvalidOperationException e) when (e.Message.Contains("不兼容")) { }
         Installed();
+        Fade();
         Console.WriteLine("Playback checks passed.");
+    }
+
+    // R3i: an effect object as the game leaves it after a play, with whatever was in the four unset fields.
+    private static unsafe void Fade()
+    {
+        byte* memory = stackalloc byte[0x400], copy = stackalloc byte[0x400];
+        void Make(uint flags, float far, float end, float usedStart, float usedEnd, float standard = 80)
+        {
+            new Span<byte>(memory, 0x400).Fill(0xA5);
+            *(uint*)(memory + EffectFade.Flags) = flags;
+            for (int i = 0; i < 4; i++) ((float*)(memory + EffectFade.Color))[i] = 1;
+            var current = (float*)(memory + EffectFade.Current);
+            (current[0], current[1], current[2], current[3]) = (0, 0, usedStart, usedEnd);
+            var own = (float*)(memory + EffectFade.Own);
+            (own[0], own[1], own[2], own[3]) = (3, float.NaN, far, end);
+            *(float*)(memory + EffectFade.DefaultEnd) = standard;
+            new Span<byte>(memory, 0x400).CopyTo(new Span<byte>(copy, 0x400));
+        }
+        // How the game fades: fully gone from the end on.
+        bool Shown(float distance)
+        {
+            var current = (float*)(memory + EffectFade.Current);
+            return !(current[3] > current[2] && distance >= current[3]);
+        }
+        Make(0x928, 0, 0, 72, 80);
+        Require(Shown(61) && !Shown(157), "未处理时 80 米以外应看不见。");
+        foreach (var (far, end, start, stop) in new[] { (0f, 0f, 72f, 80f), (-1f, 0f, 72f, 80f), (5f, 90f, 5f, 90f), (float.NaN, 1e-30f, float.NaN, 1e-30f), (7f, 8f, 0f, 0f) })
+        {
+            Make(0x928, far, end, start, stop);
+            Require(EffectFade.Open((nint)memory, out string before) == EffectFade.Result.Opened && before.Length > 0 && Shown(61) && Shown(157), "应取消远处淡出。");
+            for (int i = 0; i < 0x400; i++)
+                Require(memory[i] == copy[i] || i is >= EffectFade.Current and < EffectFade.Current + 16 or >= EffectFade.Own and < EffectFade.Own + 16, "只应改淡出的距离。");
+        }
+        foreach (var make in new Action[] { () => Make(0x920, 0, 0, 72, 80), () => Make(0x928, 0, 0, 72, 80, 60), () => Make(0x928, 0, 0, 10, 20), () => Make(0x928, 5, 90, 72, 80),
+            () => { Make(0x928, 0, 0, 72, 80); *(float*)(memory + EffectFade.Color) = 2; *(float*)(copy + EffectFade.Color) = 2; } })
+        {
+            make();
+            Require(EffectFade.Open((nint)memory, out _) != EffectFade.Result.Opened && new Span<byte>(memory, 0x400).SequenceEqual(new Span<byte>(copy, 0x400)), "对不上时不应写入。");
+        }
+        Require(EffectFade.Open(0, out _) == EffectFade.Result.NotFaded, "没有对象时不应处理。");
     }
 
     // The stand-ins above are only as good as what they copy. With VFXEDITOR_DLL and DALAMUD_DIR set,
