@@ -209,7 +209,7 @@ public sealed partial class Plugin
             catch (Exception ex) { verificationTarget = null; verificationNotice = VerifyFailure(ex); }
         }
         bool refresh = Interlocked.Exchange(ref verificationRefresh, 0) != 0;
-        if (verificationLookup == null && (path != verificationLookupPath || refresh) && (open || path == null))
+        if (verificationLookup == null && (path != verificationLookupPath || refresh) && (open || BatchActive || path == null))
         {
             verificationLookupPath = path;
             verificationTarget = null;
@@ -225,7 +225,7 @@ public sealed partial class Plugin
         if (requested == null || requested != path || verificationTarget is not { } target || target.Path != requested) return;
         try
         {
-            if (!CanBegin()) throw new InvalidOperationException("请登录角色，等当前操作和切场完成，再采空场。");
+            if (WorkBusy() || !SceneReady()) throw new InvalidOperationException("请登录角色，等当前操作和切场完成，再采空场。");
             var run = new VerifyRun(target, ReadVerifyScene(), lifetime.Token) { PixelChecks = shortcutSettings.PixelChecks };
             burstOffer = null;
             verificationNotice = "";

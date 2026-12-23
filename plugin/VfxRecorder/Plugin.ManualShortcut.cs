@@ -139,10 +139,10 @@ public sealed partial class Plugin
         if (shortcutNotice.Length == 0) Interlocked.Exchange(ref genericStart, 1);
     }
 
-    private string? GenericStartProblem()
+    private string? GenericStartProblem(bool fromBatch = false)
     {
-        if (IsBusy()) return "当前还有操作没有结束，请稍后再开始录制。";
-        if (!CanBegin()) return StudioFault ?? "请先登录并等切场完成，再开始录制。";
+        if (fromBatch ? WorkBusy() : IsBusy()) return "当前还有操作没有结束，请稍后再开始录制。";
+        if (!SceneReady()) return StudioFault ?? "请先登录并等切场完成，再开始录制。";
         if (pickedPreset is not { } preset) return "请先选择一个预设。";
         if (verificationTarget is not { Last: { } receipt } target || target.Path != preset.Path ||
             genericPlan is not { } plan || plan.RunId != receipt.RunId)

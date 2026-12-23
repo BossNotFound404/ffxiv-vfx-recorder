@@ -98,10 +98,13 @@ public sealed partial class Plugin : IDalamudPlugin
     private static readonly string DisplayVersion =
         typeof(Plugin).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "";
 
-    private bool IsBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null || StillBusy ||
+    // A batch is busy between its steps too; the steps themselves ask for WorkBusy (R3).
+    private bool IsBusy() => WorkBusy() || BatchActive;
+
+    private bool WorkBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null || StillBusy ||
         FolderWorkBusy;
 
-    private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene;
+    private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene || batch is { NeedsScene: true };
 
     // Absent (not installed, or too old for this question) means free. A studio that is there but
     // cannot answer counts as busy: it may be moving the character right now (S9).
@@ -123,7 +126,9 @@ public sealed partial class Plugin : IDalamudPlugin
         }
     }
 
-    private bool CanBegin() => !IsBusy() && client.IsLoggedIn &&
+    private bool CanBegin() => !IsBusy() && SceneReady();
+
+    private bool SceneReady() => client.IsLoggedIn &&
         !condition[ConditionFlag.BetweenAreas] && !condition[ConditionFlag.BetweenAreas51] && !StudioTransitioning();
 
     private void Draw()
@@ -139,13 +144,14 @@ public sealed partial class Plugin : IDalamudPlugin
         if (tabs && ImGui.BeginTabItem("录制###recordTab"))
         {
             ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.8f, 1f, 1f), "步骤 1 · 选择特效");
-            DrawPresetPicker();
+            if (BatchActive) WrappedPresetText("正在批量录制，进度和停止按钮在「批量录制」标签页。");
+            else DrawPresetPicker();
             if ((verificationRun != null || genericTrial != null) && Environment.TickCount64 - shortcutNoticeTicks > 8000)
                 shortcutNotice = "";
             if (shortcutNotice.Length > 0) WrappedPresetText(shortcutNotice);
             if (StudioFault is { } fault && fault != shortcutNotice) WrappedPresetText(fault);
             // Every preset takes the generic path (S6h); the blue fan and the tower used to skip it.
-            if (pickedPreset is { } candidate) DrawPresetVerification(candidate);
+            if (!BatchActive && pickedPreset is { } candidate) DrawPresetVerification(candidate);
             // 0.6: the blue-fan / tower specific recorders predate generic recording. Hidden since S7
             // unless asked for below; opening an earlier recording still reports its progress here.
             bool active = job != null || result != null || status.Length != 0;
@@ -208,6 +214,11 @@ public sealed partial class Plugin : IDalamudPlugin
         }
         if (tabs)
         {
+            if (ImGui.BeginTabItem("批量录制###batchTab"))
+            {
+                DrawBatch();
+                ImGui.EndTabItem();
+            }
             if (ImGui.BeginTabItem("素材库###libraryTab", selectLibraryTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
             {
                 DrawLibrary();
@@ -417,6 +428,7 @@ public sealed partial class Plugin : IDalamudPlugin
         UpdateEditorGround();
         UpdateStandin();
         UpdatePlayback();
+        UpdateBatch();
         SampleShot();
         if (job is not { Work.IsCompleted: true } done) return;
         job = null;

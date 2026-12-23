@@ -38,6 +38,7 @@ internal static class GenericSequence
         string[] Keys, int[] AffineMismatchFrames, string? StopReason)
     {
         internal RecordingLabel? Label { get; init; }
+        internal int DrawnFrames { get; init; }   // with at least one of the chosen draws
     }
 
     private static void Require(bool ok, string reason) { if (!ok) throw new InvalidDataException(reason); }
@@ -168,7 +169,8 @@ internal static class GenericSequence
             "通用录制记录的标识、帧数或采样方式不符。");
         var rows = report.GetProperty("frames");
         var mismatch = rows.EnumerateArray().Where(f => ReadFlag(f, "affineMismatch")).Select(f => ReadInt(f, "index")).ToArray();
-        return new(request, request.Report, Hash(bytes), rows.GetArrayLength(), keys, mismatch, ReadString(report, "stopReason"));
+        return new(request, request.Report, Hash(bytes), rows.GetArrayLength(), keys, mismatch, ReadString(report, "stopReason"))
+            { DrawnFrames = rows.EnumerateArray().Count(f => ReadInt(f, "genericDraws") > 0) };
     }
 
     // 0.6 export options. Half precision and cropping shrink the EXR layers;

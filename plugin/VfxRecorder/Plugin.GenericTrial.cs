@@ -12,7 +12,7 @@ namespace VfxRecorder;
 public sealed partial class Plugin
 {
     private sealed record GenericOutput(Guid RunId, string Index, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
-        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote, string? Shot = null);
+        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote, string? Shot = null, int DrawnFrames = 0);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
         internal readonly Guid RunId = runId;
@@ -537,10 +537,10 @@ public sealed partial class Plugin
         {
             // The request is checked again where it is carried out: the preset, plan
             // or panel state may have changed since the key press (S8, astra I04).
-            if (GenericStartProblem() is { } problem) throw new InvalidOperationException(problem);
+            if (GenericStartProblem(BatchActive) is { } problem) throw new InvalidOperationException(problem);
             var target = verificationTarget ?? throw new InvalidOperationException("请先完成一次验证。");
             var receipt = target.Last ?? throw new InvalidOperationException("请先完成一次验证。");
-            if (genericPlan is not { } plan || plan.RunId != receipt.RunId || !CanBegin())
+            if (genericPlan is not { } plan || plan.RunId != receipt.RunId)
                 throw new InvalidOperationException("验证结果已变化，请重新打开预设。");
             if (FanSequenceBridge.CurrentSession() != target.Session)
                 throw new InvalidOperationException("当前游戏进程或采集目录已改变，请在本次游戏启动后重新验证。");
@@ -553,7 +553,7 @@ public sealed partial class Plugin
             var assembly = pi.AssemblyLocation;
             var options = GenericExportOptions();
             // S10: decided now; played on the framework thread once the add-on has the request.
-            PlayRequest? play = shortcutSettings.PlayOnRecord && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset), ScaleFor(preset), preset.Parts) : null;
+            PlayRequest? play = (shortcutSettings.PlayOnRecord || BatchActive) && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset), ScaleFor(preset), preset.Parts) : null;
             next.EffectPath = preset.Path;
             next.NeedsTarget = SpawnFor(preset) is PresetSpawn.Target or PresetSpawn.Link;
             next.Shot = BeginShot(preset, target.AssetSha256, target.GameBuild);
@@ -570,7 +570,7 @@ public sealed partial class Plugin
                 // What this export actually left, not what the setting says now (S8, astra I05).
                 bool rawKept = File.Exists(take.Index) && !File.Exists(take.Index + ".raw-deleted.json");
                 return new GenericOutput(next.RunId, take.Index, result.Folder, take.Frames, take.AffineMismatchFrames,
-                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote, result.Shot);
+                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote, result.Shot, take.DrawnFrames);
             });
             genericNotice = "";
             genericTrial = next;

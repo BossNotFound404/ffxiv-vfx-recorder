@@ -31,7 +31,7 @@ public sealed partial class Plugin
     private bool editorSeen;
     // Verification waits for the effect to be on screen before it samples.
     private long verifyPlaybackAt;
-    private const long LoopDelayMs = 300, VerifySettleMs = 1000;
+    private const long LoopDelayMs = 300, VerifySettleMs = 1000, VerifyShowMs = 2000;
 
     private bool Looping => loopPath != null;
 
@@ -191,6 +191,7 @@ public sealed partial class Plugin
                 {
                     PlayOnce(editor, automatic.Path, automatic.Spawn, automatic.Size, automatic.Parts);
                     recordedLink = automatic.Spawn == PresetSpawn.Link;
+                    autoPlayed = true;
                 }
             }
             var shown = editor.Spawned();
@@ -212,9 +213,17 @@ public sealed partial class Plugin
             }
             if (verifyPlaybackAt != 0 && Environment.TickCount64 >= verifyPlaybackAt && verificationRun is { Phase: VerifyPhase.AwaitPlayback } run)
             {
-                verifyPlaybackAt = 0;
-                if (loopPath is { } looped && Showing(looped)) run.StartPlaying.TrySetResult();
-                else playNotice = "特效没有出现在 VFXEditor 的预览里，没有开始采样。请检查播放位置，或自己播放后点「已在播放，采样」。";
+                // A short effect may be between two rounds just now.
+                if (loopPath is { } looped && Showing(looped))
+                {
+                    verifyPlaybackAt = 0;
+                    run.StartPlaying.TrySetResult();
+                }
+                else if (loopPath == null || Environment.TickCount64 >= verifyPlaybackAt + VerifyShowMs)
+                {
+                    verifyPlaybackAt = 0;
+                    playNotice = "特效没有出现在 VFXEditor 的预览里，没有开始采样。请检查播放位置，或自己播放后点「已在播放，采样」。";
+                }
             }
             LearnSpawn(shown);
         }
@@ -365,6 +374,7 @@ public sealed partial class Plugin
 
     // S10: starting a take plays the effect once, when recording has started.
     private volatile PlayRequest? autoPlay;
+    private bool autoPlayed;   // read by a batch, which must not save an empty take
 
     // The loop a verification started ends with it.
     private void StopVerificationPlayback()

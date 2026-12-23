@@ -12,7 +12,7 @@ internal sealed record RecordingLabel(string Name, string Group, EffectPreset Pr
 {
     internal const string Library = "素材库", Schema = "recording-label/1", Suffix = ".label.json";
     // Short enough for After Effects and Windows paths: the name occurs in the folder and in its files.
-    private const int MaxEffect = 24, MaxGroup = 20;
+    internal const int MaxEffect = 24, MaxGroup = 20;
     private const string Forbidden = "<>:\"/\\|?*%", Shown = "＜＞：＂／＼｜？＊％";
     private static readonly string[] Devices = ["CON", "PRN", "AUX", "NUL",
         .. Enumerable.Range(1, 9).SelectMany(i => new[] { $"COM{i}", $"LPT{i}" })];

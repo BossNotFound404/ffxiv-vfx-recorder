@@ -19,6 +19,7 @@
     <Compile Include="../VfxRecorder/SpawnAdvice.cs" Link="SpawnAdvice.cs" />
     <Compile Include="../VfxRecorder/Standin.cs" Link="Standin.cs" />
     <Compile Include="../VfxRecorder/ShotLog.cs" Link="ShotLog.cs" />
+    <Compile Include="../VfxRecorder/BatchQueue.cs" Link="BatchQueue.cs" />
     <Compile Include="../VfxRecorder/EffectSize.cs" Link="EffectSize.cs" />
     <Compile Include="../VfxRecorder/PresetFrameSampler.cs" Link="PresetFrameSampler.cs" />
     <Compile Include="../VfxRecorder/PresetPixelWitness.cs" Link="PresetPixelWitness.cs" />
