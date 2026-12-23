@@ -127,6 +127,7 @@ public sealed partial class Plugin
         WrappedPresetText("默认勾选所有完整混合的绘制，包括只在 1 张样本里出现的短暂部分。在实际场景中测试时，若其中混入了别的特效（例如他人技能），请取消勾选。" +
             "不混合或只写部分颜色通道的多半是特效灯光重新照亮的场景，默认不勾，勾上会把原地面带进图层。勾得越多，录制时显卡负担越重。");
         if (plan.Plan.DefaultOverflowNotice is { } overflow) WrappedPresetText(overflow);
+        if (plan.Plan.LightNotice is { } lights) WrappedPresetText(lights);
         if (ImGui.TreeNode($"查看或修改全部 {candidates.Length} 组候选（已选 {genericChecked.Count}）###genericKeys"))
         {
             // 0.7.1: every candidate is listed; long lists scroll inside the panel.
@@ -143,7 +144,7 @@ public sealed partial class Plugin
                 foreach (var key in group)
                 {
                     bool on = genericChecked.Contains(key.Key);
-                    ImGui.BeginDisabled(!on && genericChecked.Count >= GenericSequence.MaxKeys);
+                    ImGui.BeginDisabled(key.Light || !on && genericChecked.Count >= GenericSequence.MaxKeys);
                     if (ImGui.Checkbox(key.Label + "###" + key.Key, ref on))
                     {
                         if (on) genericChecked.Add(key.Key); else genericChecked.Remove(key.Key);

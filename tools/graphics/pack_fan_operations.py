@@ -147,7 +147,8 @@ def generic_preview_files(report, times, importer):
              "EXR 会自动设为「线性光：关」；若自动设置失败，脚本会提示手动修改。\n\n"
              "其他软件（Premiere、DaVinci 等）使用双视频：把 multiply 放在你的画面之上并设为「正片叠底 / 相乘」，"
              "add 放在最上层并设为「相加 / 线性减淡（添加）」。不要用「滤色」代替「相加」。\n\n"
-             "图层记录的是游戏后处理之前的颜色，按屏幕值直接合成即可，与游戏画面的观感基本一致。"
+             "图层记录的是游戏后处理之前的颜色，按屏幕值直接合成。游戏之后还会提亮画面，所以明亮的特效可能比游戏里偏暗："
+             "After Effects 导入时可选「相加层提亮」，默认关闭；其他软件可把 add 层提亮约 1.4 倍。很淡的特效不用提亮。"
              "视频把超过 1 的高光截断为白色，需要完整精度时请导出 EXR。\n")
     files = {
         "sequence.json": json.dumps(report, indent=2, allow_nan=False).encode("utf-8") + b"\n",

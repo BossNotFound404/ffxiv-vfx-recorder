@@ -22,14 +22,17 @@ internal static class GenericSequence
     // empty samples. 0.6.1: default selection is every blended full-RGB draw,
     // including ones seen in a single sample (brief parts such as a splash);
     // non-blended or partial-mask draws are usually the effect light relighting
-    // the scene and stay unchecked.
-    internal sealed record KeyInfo(string Key, string Label, int Shots, bool Blended, int WriteMask, bool Default);
+    // the scene and stay unchecked. R3b: Light is a lamp of the effect itself. It is added to the game's
+    // light buffers, two targets at once, not to the picture; the capture extension ends a take on it.
+    internal sealed record KeyInfo(string Key, string Label, int Shots, bool Blended, int WriteMask, bool Default, bool Light = false);
     internal sealed record Plan(string ComparisonPath, string ComparisonSha256, KeyInfo[] Keys)
     {
         internal string[] Defaults() => Keys.Where(k => k.Default).Select(k => k.Key).Take(MaxKeys).ToArray();
         // 0.7.1: every candidate is listed (0.7.0 kept the first 32 and showed that as the total).
         internal int DefaultCount => Keys.Count(k => k.Default);
         internal string CountText => $"候选共 {Keys.Length} 组，其中完整混合 {DefaultCount} 组";
+        internal string? LightNotice => Keys.Count(k => k.Light) is > 0 and var lights
+            ? $"这个特效自带照亮周围的灯光（{lights} 组）。灯光录不进素材，录到的是特效本身，没有它照在地面上的光。" : null;
         internal string? DefaultOverflowNotice => DefaultCount <= MaxKeys ? null :
             $"完整混合的候选有 {DefaultCount} 组，超过每次 {MaxKeys} 组的上限，只预选了排在前面的 {MaxKeys} 组；" +
             $"另外 {DefaultCount - MaxKeys} 组在列表中未勾选，这样录出来的素材会缺东西。可先取消不需要的组，再勾选需要的组。";
@@ -93,16 +96,22 @@ internal static class GenericSequence
             bool blended = ReadFlag(row, "blendEnabled");
             int mask = ReadInt(row, "writeMask");
             string counts = string.Join('/', pair.Value.Counts.Take(5)) + (pair.Value.Counts.Count > 5 ? "…" : "");
+            bool light = Targets(row) > 1;
             string label = FormattableString.Invariant(
                 $"{pair.Key[..8]} · {counts} 索引 · {(blended ? "混合" : "不混合")} · 掩码 {mask} · {pair.Value.Shots}/{changedShots.Length} 张播放样本") +
-                (pair.Value.Shots == 1 ? "（仅 1 张：可能是短暂部分，也可能是无关特效）" : "");
-            return new KeyInfo(pair.Key, label, pair.Value.Shots, blended, mask, blended && mask == 15);
+                (pair.Value.Shots == 1 ? "（仅 1 张：可能是短暂部分，也可能是无关特效）" : "") + (light ? "（特效的灯光，不能录）" : "");
+            return new KeyInfo(pair.Key, label, pair.Value.Shots, blended, mask, blended && mask == 15 && !light, light);
         }).OrderByDescending(k => k.Default).ThenByDescending(k => k.Blended).ThenByDescending(k => k.Shots)
           .ThenBy(k => k.Key, StringComparer.Ordinal).ToArray();
-        Require(keys.Length > 0,
-            "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0 以上的原生扩展，并重新验证。");
+        Require(keys.Length > 0, emptyKeys.Count == 0
+            ? "播放样本中没有空场未出现的通用录制标识。请确认已安装 0.5.0 以上的原生扩展，并重新验证。"
+            : "播放时画面里没有多出任何东西，特效没有显示出来。可能是镜头离得太远、特效不在画面里，或它在这里放不出来。请先手动播放，确认看得见再验证。");
         return new(comparisonPath, Hash(bytes), keys);
     }
+
+    // How many pictures a draw writes to; 0 in reports without this record.
+    private static int Targets(JsonElement row) => row.TryGetProperty("identity", out var identity) && identity.ValueKind == JsonValueKind.Object &&
+        identity.TryGetProperty("renderTargets", out var targets) && targets.ValueKind == JsonValueKind.Array ? targets.GetArrayLength() : 0;
 
     private static List<JsonElement> Rows(FanProbeSession session, int shot)
     {
@@ -270,6 +279,25 @@ internal static class GenericSequence
         return new(output, images, seconds, RawNote(m), Formats(m), ReadString(m, "videoSkipped"),
             PreviewFile(m, output), ReadString(m, "previewSkipped"),
             m.TryGetProperty("shot", out var shot) ? ReadString(shot, "summary") : ReadString(m, "shotSkipped"));
+    }
+
+    // The preview is the brightest frame cut to what is drawn in it: as tall or wide as the picture
+    // means that the effect goes on beyond it (R3b; nobody watches a batch).
+    internal static string? FramingNote(string folder, string? preview)
+    {
+        try
+        {
+            if (preview == null) return null;
+            Span<byte> head = stackalloc byte[24];
+            using (var file = File.OpenRead(preview)) file.ReadExactly(head);
+            Require(head[..8].SequenceEqual((ReadOnlySpan<byte>)[137, 80, 78, 71, 13, 10, 26, 10]), "不是 PNG。");
+            int width = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(head[16..]), height = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(head[20..]);
+            using var manifest = JsonDocument.Parse(ReadFile(Path.Combine(folder, "sequence.json"), IndexLimit));
+            int fullWidth = ReadInt(manifest.RootElement, "width"), fullHeight = ReadInt(manifest.RootElement, "height");
+            if (width >= fullWidth || height >= fullHeight) return "特效碰到了画面边缘，超出的部分被切掉了，请把镜头拉远再录";
+            return Math.Max(width, height) < fullHeight / 6 ? $"特效在画面里很小（最亮时约 {width}×{height} 像素），放大会糊，可以把镜头拉近再录" : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) { return null; }
     }
 
     internal const string PreviewName = "预览.png";

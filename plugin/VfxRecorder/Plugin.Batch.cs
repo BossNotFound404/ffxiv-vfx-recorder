@@ -249,6 +249,8 @@ public sealed partial class Plugin
             var notes = new List<string>();
             if (output.Mismatch.Length > 0) notes.Add($"灰底自检有 {output.Mismatch.Length} 帧不符，请仔细看");
             if (cut) notes.Add("录到最长秒数时还在播放；如果它本来会结束，结尾可能没录到");
+            if (plugin.genericPlan?.Plan.LightNotice != null) notes.Add("它照在地面上的光没有录进来");
+            if (GenericSequence.FramingNote(output.Folder, output.Preview) is { } framing) notes.Add(framing);
             if (output.VideoNote is { Length: > 0 } video) notes.Add(video.TrimEnd('。'));
             item.Note = string.Join("；", notes);
             return BatchPoll.Finished;
@@ -282,7 +284,7 @@ public sealed partial class Plugin
         if (batch is { } queue) { DrawBatchRun(queue); return; }
         if (presetLibrary is not { } library) { WrappedPresetText(presetNotice); return; }
         WrappedPresetText("勾选预设，固定好机位后开始。录制器会逐个验证、录制、导出，录的是默认勾选的绘制。中途不要动镜头和角色。");
-        WrappedPresetText("一批共用一个机位：请先手动播放其中最大和最小的，确认都在画面里、看得清。角色高度保持 0。");
+        WrappedPresetText("一批共用一个机位：请先手动播放其中最大和最小的，确认大的没有超出画面、小的看得清。大小差很多的请分两批录。角色高度保持 0。");
         if (!library.Groups.Contains(batchGroup)) batchGroup = library.Groups[0];
         ImGui.SetNextItemWidth(260);
         if (ImGui.BeginCombo("分组###batchGroup", VisiblePresetLabel(batchGroup)))

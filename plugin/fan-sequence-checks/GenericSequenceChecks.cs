@@ -55,6 +55,33 @@ internal static class GenericSequenceChecks
         Require(plan.Keys.Single(k => k.Key == once).Label.Contains("仅 1 张"), "只出现一次的候选应有提示。");
         Require(plan.Keys.Take(3).All(k => k.Default), "默认勾选的标识应排在前面。");
 
+        // R3b: a lamp of the effect is blended with a full mask, but goes to the two light buffers.
+        const string lamp = "5555555555555555";
+        JsonObject Lit(JsonObject row, int targets)
+        {
+            row["identity"] = new JsonObject { ["renderTargets"] = new JsonArray(Enumerable.Range(0, targets).Select(i => (JsonNode)new JsonObject { ["slot"] = i }).ToArray()) };
+            return row;
+        }
+        Require(plan.LightNotice == null, "没有灯光时不应提示。");
+        Report(9, Lit(Row(132, 240, true, 15, crack), 1), Lit(Row(140, 768, true, 15, lamp), 2));
+        File.WriteAllText(comparison, new JsonObject { ["session"] = session.Stem, ["empty"] = new JsonArray(Sample(2, false)), ["playing"] = new JsonArray(Sample(9, true)) }.ToJsonString());
+        plan = GenericSequence.Collect(comparison, session);
+        Require(plan.Defaults().SequenceEqual([crack]) && plan.Keys.Single(k => k.Key == lamp) is { Light: true, Default: false } && plan.LightNotice!.Contains("1 组"),
+            "特效的灯光不能录，应排除并说明。");
+        File.WriteAllText(comparison, new JsonObject { ["session"] = session.Stem, ["empty"] = new JsonArray(Sample(2, false)), ["playing"] = new JsonArray(Sample(3, false)) }.ToJsonString());
+        Expect(() => GenericSequence.Collect(comparison, session), "没有显示出来");
+
+        string framed = Path.Combine(folder, "framed.png");
+        File.WriteAllText(Path.Combine(folder, "sequence.json"), """{"width":2560,"height":1440}""");
+        foreach (var (w, h, note) in new[] { (1374, 1440, "边缘"), (2560, 300, "边缘"), (140, 141, "很小"), (900, 200, null), (1239, 608, null) })
+        {
+            byte[] png = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, (byte)(w >> 8), (byte)w, 0, 0, (byte)(h >> 8), (byte)h];
+            File.WriteAllBytes(framed, png);
+            string? said = GenericSequence.FramingNote(folder, framed);
+            Require(note == null ? said == null : said?.Contains(note) == true, $"{w}×{h} 的提示错误：{said}");
+        }
+        Require(GenericSequence.FramingNote(folder, null) == null && GenericSequence.FramingNote(folder, framed + ".none") == null, "没有预览图时不应报错。");
+
         Comparison("draws-1-1");
         Expect(() => GenericSequence.Collect(comparison, session), "另一次游戏启动");
 
