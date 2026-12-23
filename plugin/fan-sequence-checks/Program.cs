@@ -88,6 +88,7 @@ try
     StandinChecks.Run();
     ShotChecks.Run(folder);
     BatchChecks.Run();
+    PreviewCameraChecks.Run(folder);
     GenericSequenceChecks.Run(folder);
     PresetDrawComparisonChecks.Run(folder);
     await PresetFrameSamplerChecks.RunAsync(folder);

@@ -45,9 +45,9 @@ internal static class BatchChecks
         var items = Items(10);
         var queue = new BatchQueue(game, items);
         Run(queue, game);
-        string[] steps = ["Select", "Clear", "Verify", "Plan", "Record", "Export"];
+        string[] steps = ["Select", "Clear", "Aim", "Verify", "Plan", "Record", "Export"];
         Require(queue.Finished && items.All(i => i.Status == BatchStatus.Done) &&
-            game.Log.SequenceEqual(items.SelectMany(i => steps.Select(s => s + ":" + i.Path))), "十个应按顺序各走一遍六步。");
+            game.Log.SequenceEqual(items.SelectMany(i => steps.Select(s => s + ":" + i.Path))), "十个应按顺序各走一遍七步。");
 
         // One that fails is left out; the others are recorded.
         game = new Game { Answer = (step, item) => step == BatchStep.Verify && item.Path == "e2" ? BatchPoll.Failed("没有播放出来") : BatchPoll.Finished };
@@ -113,12 +113,12 @@ internal static class BatchChecks
         }
 
         // Nothing waits for ever.
-        foreach (var step in new[] { BatchStep.Select, BatchStep.Clear, BatchStep.Verify, BatchStep.Plan, BatchStep.Record })
+        foreach (var step in new[] { BatchStep.Select, BatchStep.Clear, BatchStep.Aim, BatchStep.Verify, BatchStep.Plan, BatchStep.Record })
         {
             game = new Game { Answer = (now, item) => now == step && item.Path == "e1" ? BatchPoll.Waiting : BatchPoll.Finished };
             queue = new BatchQueue(game, items = Items(2));
             Run(queue, game, 5000);
-            Require(queue.Finished && items[0].Status == BatchStatus.Failed && items[0].Note.Contains("时") | items[0].Note.Contains("清掉") && items[1].Status == BatchStatus.Done, "没有回应时应超时跳过：" + step);
+            Require(queue.Finished && items[0].Status == BatchStatus.Failed && items[0].Note.Contains("时") | items[0].Note.Contains("清掉") | items[0].Note.Contains("摆好") && items[1].Status == BatchStatus.Done, "没有回应时应超时跳过：" + step);
         }
         game = new Game { Answer = (step, _) => step == BatchStep.Verify ? BatchPoll.Failed("x") : BatchPoll.Finished };
         queue = new BatchQueue(game, items = Items(2));

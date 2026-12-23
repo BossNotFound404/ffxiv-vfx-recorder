@@ -2,7 +2,7 @@ namespace VfxRecorder;
 
 // Batch: verifies, records and exports a list of presets one after another (R3). Only the order of
 // things and what happens when one goes wrong; everything done in the game is behind IBatchHost.
-internal enum BatchStep { None, Select, Clear, Verify, Plan, Record, Export }
+internal enum BatchStep { None, Select, Clear, Aim, Verify, Plan, Record, Export }
 internal enum BatchStatus { Waiting, Running, Done, Failed }
 
 internal sealed class BatchItem(string path, string name, string group)
@@ -37,7 +37,7 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
     // Steps with waits of their own end by themselves; these are for what never answers.
     private static long Limit(BatchStep step) => step switch
     {
-        BatchStep.Select => 30_000, BatchStep.Clear => 15_000, BatchStep.Plan => 60_000,
+        BatchStep.Select => 30_000, BatchStep.Clear => 15_000, BatchStep.Aim => 15_000, BatchStep.Plan => 60_000,
         BatchStep.Verify => 240_000, BatchStep.Record => 150_000, _ => long.MaxValue,
     };
     private const long SettleLimit = 60_000;
@@ -93,7 +93,7 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
         else if (poll.Done) Advance();
         else if (host.Now - since > Limit(Step)) Fail(Step switch
         {
-            BatchStep.Select => "读取预设超时。", BatchStep.Clear => "上一个特效没有清掉。", BatchStep.Verify => "验证超时。",
+            BatchStep.Select => "读取预设超时。", BatchStep.Clear => "上一个特效没有清掉。", BatchStep.Aim => "镜头没有摆好。", BatchStep.Verify => "验证超时。",
             BatchStep.Plan => "整理验证结果超时。", _ => "录制超时。",
         });
     }

@@ -32,6 +32,7 @@ public sealed partial class Plugin
         try
         {
             var library = new PresetLibrary(pi.ConfigDirectory.FullName);
+            previewCameras = new PreviewCameras(pi.ConfigDirectory.FullName);
             presetLibrary = library;
             var saved = library.Presets.FirstOrDefault(p => p.Path == library.SelectedPath);
             SyncPresetSelection(library, saved?.Group ?? PresetLibrary.DefaultGroup);

@@ -176,6 +176,7 @@ public sealed partial class Plugin
                 editor.Clear();
                 ownSpawns.Clear();
                 playNotice = "";
+                NotePreview(null);
             }
             else if (request != null)
             {
@@ -183,6 +184,7 @@ public sealed partial class Plugin
                 loopPath = request.Action == PlayAction.Loop ? request.Path : null;
                 (loopSpawn, loopSize, loopParts) = (request.Spawn, request.Size, request.Parts);
                 PlayOnce(editor, request.Path, request.Spawn, request.Size, request.Parts);
+                NotePreview(request.Path);
             }
             if (autoPlay is { } automatic)
             {
@@ -192,6 +194,7 @@ public sealed partial class Plugin
                     PlayOnce(editor, automatic.Path, automatic.Spawn, automatic.Size, automatic.Parts);
                     recordedLink = automatic.Spawn == PresetSpawn.Link;
                     autoPlayed = true;
+                    NotePreview(automatic.Path);
                 }
             }
             var shown = editor.Spawned();

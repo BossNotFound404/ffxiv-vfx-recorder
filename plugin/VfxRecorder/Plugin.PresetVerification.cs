@@ -266,12 +266,12 @@ public sealed partial class Plugin
         return new(client.TerritoryType, client.MapId, client.Instance, client.IsGPosing, anchors.ToArray());
     }
 
-    private bool VerifySceneStillMatches(VerifyScene scene)
+    private bool VerifySceneStillMatches(VerifyScene scene, bool camera = true)
     {
         if (!client.IsLoggedIn || condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51] ||
             client.TerritoryType != scene.Territory || client.MapId != scene.Map || client.Instance != scene.Instance ||
             client.IsGPosing != scene.GPose || StudioTransitioning()) return false;
-        foreach (var anchor in scene.Anchors)
+        if (camera) foreach (var anchor in scene.Anchors)
         {
             if (!verificationGameGui.WorldToScreen(anchor.World, out var point, out _) ||
                 !(Vector2.DistanceSquared(point, anchor.Screen) <= 4)) return false;

@@ -428,6 +428,7 @@ public sealed partial class Plugin : IDalamudPlugin
         UpdateEditorGround();
         UpdateStandin();
         UpdatePlayback();
+        UpdatePreviewCamera();
         UpdateBatch();
         SampleShot();
         if (job is not { Work.IsCompleted: true } done) return;

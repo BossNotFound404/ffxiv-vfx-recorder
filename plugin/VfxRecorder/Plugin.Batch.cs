@@ -10,14 +10,17 @@ namespace VfxRecorder;
 public sealed partial class Plugin
 {
     private const long BatchDiskReserve = 20L << 30;   // a large set leaves several GB before it is packed
-    private const long BatchClearMs = 800, BatchPlayWaitMs = 2500;
-    private const int BatchPlayTries = 3;
+    private const long BatchClearMs = 800, BatchPlayWaitMs = 2500, BatchAimMs = 500;
+    private const int BatchPlayTries = 3, BatchAimTries = 3;
 
     private sealed record BatchScene(VerifyScene View, Vector3 Position, float Rotation);
 
     private volatile BatchQueue? batch;
     private volatile Action? batchAction;   // from the panel, done on the framework thread
     private BatchScene? batchScene;
+    // Where the camera was at the start: for effects without a view of their own, and for the end.
+    private (CameraView View, FoVLimits Limits)? batchCamera;
+    private bool batchAims, batchUsesViews = true;
     private string batchNotice = "", batchGroup = PresetLibrary.DefaultGroup;
     private string? batchRestore;           // what was selected before
     private readonly HashSet<string> batchPicked = [];
@@ -46,6 +49,12 @@ public sealed partial class Plugin
         if (!queue.Finished) return;
         foreach (var item in queue.Items) log.Information("Batch recording: {Name} {Status} {Note}", item.Name, item.Status, item.Note);
         batchRecorded = null;
+        if (batchAims && batchCamera is { } first)
+        {
+            try { PutView(first.View, first.Limits); }
+            catch (Exception error) { batchNotice = "镜头没有放回开始时的位置。" + error.GetBaseException().Message; }
+        }
+        batchCamera = null;
         if (batchRestore is { } restore && presetLibrary is { } library && library.Presets.FirstOrDefault(p => p.Path == restore) is { } last)
             PickPreset(library, last.Group, last);
         batchRestore = null;
@@ -57,7 +66,18 @@ public sealed partial class Plugin
         if (!CanPlay) throw new InvalidOperationException(playError ?? "批量录制需要 VFXEditor 来播放特效。");
         var items = presets.Where(p => BatchProblem(p) == null).Select(p => new BatchItem(p.Path, p.Name, p.Group)).ToArray();
         if (items.Length == 0) throw new InvalidOperationException("请至少勾选一个可以录的预设。");
-        batchScene = ReadBatchScene();
+        var scene = ReadBatchScene();
+        var own = batchUsesViews ? items.Select(i => (i.Name, View: previewCameras?.Of(i.Path))).Where(i => i.View != null).ToArray() : [];
+        (batchAims, batchCamera) = (false, null);
+        if (own.Length > 0)
+        {
+            var now = ReadView(out string problem) ?? throw new InvalidOperationException(problem);
+            if (own.Where(i => i.View!.Free != now.Free).Select(i => i.Name).ToArray() is { Length: > 0 } other)
+                throw new InvalidOperationException((now.Free ? "这些特效的机位是在普通镜头里记的，现在开着自由镜头：" : "这些特效的机位是在自由镜头里记的，请先打开 Cammy 自由镜头：") +
+                    string.Join("、", other.Take(5)) + (other.Length > 5 ? $" 等 {other.Length} 个" : "") + "。也可以重新试播，或取消「用各自记下的机位」。");
+            (batchAims, batchCamera) = (true, (now, ReadFoVLimits() ?? throw new InvalidOperationException("读不到镜头的焦距。")));
+        }
+        batchScene = scene;
         batchRestore = pickedPreset?.Path;
         batch = new BatchQueue(new BatchHost(this), items);
     }
@@ -96,7 +116,8 @@ public sealed partial class Plugin
         private Guid? verifiedBefore;
         private int plays;
         private long at;
-        private bool started, cut;
+        private bool started, cut, aimed;
+        private int aims;
         private string? stopped;
         private Task<GenericSequence.Plan>? planning;
 
@@ -110,8 +131,11 @@ public sealed partial class Plugin
         public string? SceneProblem()
         {
             if (!plugin.CanPlay) return plugin.playError ?? "找不到 VFXEditor。";
-            if (plugin.batchScene is not { } scene || plugin.verificationObjects.LocalPlayer is not { } player || !plugin.VerifySceneStillMatches(scene.View))
-                return "机位或场地和开始时不一样了，已暂停，正在录的这个会重新录。";
+            if (plugin.batchAims && plugin.FreeCamera() != plugin.batchCamera?.View.Free) return "自由镜头被打开或关掉了，已暂停，正在录的这个会重新录。请恢复成开始时那样再继续。";
+            // Until the camera has been placed for this effect, only the place counts.
+            if (plugin.batchScene is not { } scene || plugin.verificationObjects.LocalPlayer is not { } player ||
+                !plugin.VerifySceneStillMatches(scene.View, aimed || !plugin.batchAims))
+                return plugin.batchAims ? "录制中镜头动了，或场地变了，已暂停，正在录的这个会重新录。" : "机位或场地和开始时不一样了，已暂停，正在录的这个会重新录。";
             return Vector3.Distance(player.Position, scene.Position) > 0.05f || Math.Abs(MathF.IEEERemainder(player.Rotation - scene.Rotation, MathF.Tau)) > 0.03f
                 ? "角色移动或转向了，已暂停，正在录的这个会重新录。" : null;
         }
@@ -136,13 +160,17 @@ public sealed partial class Plugin
                 case BatchStep.Select:
                     var library = plugin.presetLibrary ?? throw new InvalidOperationException("预设库没有打开。");
                     var preset = library.Presets.FirstOrDefault(p => p.Path == item.Path) ?? throw new InvalidOperationException("预设库里已经没有这个预设。");
-                    (stopped, cut, started) = (null, false, false);
+                    (stopped, cut, started, aimed) = (null, false, false, false);
                     library.Select(preset.Path);
                     plugin.SyncPresetSelection(library, preset.Group);
                     Interlocked.Exchange(ref plugin.verificationRefresh, 1);
                     break;
                 case BatchStep.Clear:
                     StopPlayback();
+                    break;
+                case BatchStep.Aim:
+                    aims = 0;
+                    if (plugin.batchAims) Aim(item);
                     break;
                 case BatchStep.Verify:
                     verifiedBefore = plugin.verificationTarget?.Last?.RunId;
@@ -164,6 +192,7 @@ public sealed partial class Plugin
         {
             BatchStep.Select => PollSelect(item),
             BatchStep.Clear => ScreenClear && Now - at >= BatchClearMs ? BatchPoll.Finished : BatchPoll.Waiting,
+            BatchStep.Aim => PollAim(item),
             BatchStep.Verify => PollVerify(item),
             BatchStep.Plan => PollPlan(),
             BatchStep.Record => PollRecord(),
@@ -175,6 +204,31 @@ public sealed partial class Plugin
             if (Volatile.Read(ref plugin.verificationRefresh) != 0 || plugin.verificationLookup != null || plugin.verificationLookupPath != item.Path) return BatchPoll.Waiting;
             return plugin.verificationTarget?.Path == item.Path ? BatchPoll.Finished
                 : BatchPoll.Failed(plugin.verificationNotice.Length > 0 ? plugin.verificationNotice : "读取不到这个预设。");
+        }
+
+        private CameraView ViewOf(BatchItem item) => plugin.previewCameras?.Of(item.Path) ?? plugin.batchCamera!.Value.View;
+
+        private void Aim(BatchItem item)
+        {
+            plugin.PutView(ViewOf(item));
+            (at, aims) = (Now, aims + 1);
+        }
+
+        private BatchPoll PollAim(BatchItem item)
+        {
+            if (!plugin.batchAims) return BatchPoll.Finished;
+            if (Now - at < BatchAimMs) return BatchPoll.Waiting;
+            float? error = plugin.ViewError(ViewOf(item));
+            if (error <= CameraView.PixelTolerance)
+            {
+                plugin.batchScene = plugin.batchScene! with { View = plugin.ReadVerifyScene() };
+                aimed = true;
+                return BatchPoll.Finished;
+            }
+            if (aims >= BatchAimTries)
+                return BatchPoll.Failed("镜头没有摆到记下的机位" + (error is { } off ? FormattableString.Invariant($"，差 {off:0.#} 像素") : "，角色不在画面里") + "。请重新试播，记一次机位。");
+            Aim(item);
+            return BatchPoll.Waiting;
         }
 
         private BatchPoll PollVerify(BatchItem item)
@@ -241,6 +295,7 @@ public sealed partial class Plugin
 
         private BatchPoll PollExport(BatchItem item)
         {
+            aimed = false;   // free to look around, and the next effect has its own view
             if (plugin.genericTrial != null) return BatchPoll.Waiting;
             if (plugin.genericOutput is not { } output || output.RunId != plugin.verificationTarget?.Last?.RunId)
                 return BatchPoll.Failed(plugin.genericNotice.Length > 0 ? plugin.genericNotice : "导出没有完成。");
@@ -258,6 +313,7 @@ public sealed partial class Plugin
 
         public void Abort(BatchStep step)
         {
+            aimed = false;
             plugin.verifyAfterStop = null;
             Interlocked.Exchange(ref plugin.verificationStartPath, null);
             Interlocked.Exchange(ref plugin.genericStart, 0);
@@ -276,15 +332,15 @@ public sealed partial class Plugin
 
     private static string BatchStepLabel(BatchStep step) => step switch
     {
-        BatchStep.Select or BatchStep.Clear => "准备", BatchStep.Verify => "验证", BatchStep.Plan => "整理验证结果", BatchStep.Record => "录制", BatchStep.Export => "导出", _ => "准备下一个",
+        BatchStep.Select or BatchStep.Clear => "准备", BatchStep.Aim => "摆镜头", BatchStep.Verify => "验证", BatchStep.Plan => "整理验证结果", BatchStep.Record => "录制", BatchStep.Export => "导出", _ => "准备下一个",
     };
 
     private void DrawBatch()
     {
         if (batch is { } queue) { DrawBatchRun(queue); return; }
         if (presetLibrary is not { } library) { WrappedPresetText(presetNotice); return; }
-        WrappedPresetText("勾选预设，固定好机位后开始。录制器会逐个验证、录制、导出，录的是默认勾选的绘制。中途不要动镜头和角色。");
-        WrappedPresetText("一批共用一个机位：请先手动播放其中最大和最小的，确认大的没有超出画面、小的看得清。大小差很多的请分两批录。角色高度保持 0。");
+        WrappedPresetText("先试播，调好镜头，再决定勾不勾。每个特效会记住最后一次播放时的镜头，批量录制时自动摆回去。");
+        WrappedPresetText("开始后不要动镜头和角色。角色高度保持 0。没有记过机位的，用开始时的镜头。");
         if (!library.Groups.Contains(batchGroup)) batchGroup = library.Groups[0];
         ImGui.SetNextItemWidth(260);
         if (ImGui.BeginCombo("分组###batchGroup", VisiblePresetLabel(batchGroup)))
@@ -302,28 +358,35 @@ public sealed partial class Plugin
             foreach (var p in shown) { if (BatchProblem(p) == null && !Recorded(p)) batchPicked.Add(p.Path); else batchPicked.Remove(p.Path); }
         ImGui.SameLine();
         if (ImGui.SmallButton("全不选")) foreach (var p in shown) batchPicked.Remove(p.Path);
-        if (ImGui.BeginChild("##batchList", new Vector2(-1, ImGui.GetTextLineHeightWithSpacing() * 12), true, ImGuiWindowFlags.None))
+        if (ImGui.BeginChild("##batchList", new Vector2(-1, ImGui.GetTextLineHeightWithSpacing() * 13), true, ImGuiWindowFlags.None))
         {
             if (shown.Length == 0) ImGui.TextDisabled("此分组尚无预设");
-            foreach (var preset in shown)
+            else if (ImGui.BeginTable("##batchTable", 5, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
             {
-                string? problem = BatchProblem(preset);
-                bool on = problem == null && batchPicked.Contains(preset.Path);
-                ImGui.BeginDisabled(problem != null);
-                if (ImGui.Checkbox(VisiblePresetLabel(preset.Name) + "###b" + preset.Path, ref on))
-                {
-                    if (on) batchPicked.Add(preset.Path); else batchPicked.Remove(preset.Path);
-                }
-                ImGui.EndDisabled();
-                if (problem == null && !Recorded(preset)) continue;
-                ImGui.SameLine();
-                ImGui.TextDisabled(problem ?? "已有素材");
+                ImGui.TableSetupColumn("录");
+                ImGui.TableSetupColumn("试播");
+                ImGui.TableSetupColumn("特效", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("画面大小");
+                ImGui.TableSetupColumn("说明");
+                ImGui.TableHeadersRow();
+                foreach (var preset in shown) DrawBatchRow(library, preset, Recorded(preset));
+                ImGui.EndTable();
             }
         }
         ImGui.EndChild();
+        if (pickedPreset is { } selected && selected.Group == batchGroup)
+        {
+            ImGui.TextColored(new Vector4(0.55f, 0.8f, 1f, 1f), "试播 · " + VisiblePresetLabel(selected.Name));
+            DrawPlayback(selected, IsBusy());
+            DrawPreviewCamera(selected);
+            ImGui.Separator();
+        }
         var picked = library.Presets.Where(p => batchPicked.Contains(p.Path) && BatchProblem(p) == null).ToArray();
         ImGui.SetNextItemWidth(160);
         ImGui.SliderFloat("每个最长秒数###batchSeconds", ref genericSeconds, 1f, GenericSequence.MaxFrames / 60f, "%.1f");
+        int viewed = picked.Count(p => previewCameras?.Of(p.Path) != null);
+        ImGui.Checkbox($"用各自记下的机位（勾选的 {picked.Length} 个里 {viewed} 个有）###batchViews", ref batchUsesViews);
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("取消后，全部用开始时的镜头。");
         DrawExportOptions();
         DrawLabWarning();
         if (editorSeen && playError != null) WrappedPresetText(playError);
@@ -331,6 +394,41 @@ public sealed partial class Plugin
         if (ImGui.Button($"开始批量录制（{picked.Length} 个）###batchStart")) batchAction = () => StartBatch(picked);
         ImGui.EndDisabled();
         if (batchNotice.Length > 0) WrappedPresetText(batchNotice);
+    }
+
+    private void DrawBatchRow(PresetLibrary library, EffectPreset preset, bool recorded)
+    {
+        string? problem = BatchProblem(preset);
+        ImGui.PushID(preset.Path);
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        bool on = problem == null && batchPicked.Contains(preset.Path);
+        ImGui.BeginDisabled(problem != null);
+        if (ImGui.Checkbox("###pick", ref on))
+        {
+            if (on) batchPicked.Add(preset.Path); else batchPicked.Remove(preset.Path);
+        }
+        ImGui.EndDisabled();
+        ImGui.TableNextColumn();
+        bool playing = previewPath == preset.Path && Looping;
+        ImGui.BeginDisabled(!CanPlay || PlaybackBlocked || IsBusy() || preset.IsSet && (preset.Parts == null || !canArrange));
+        if (ImGui.SmallButton(playing ? "停止###play" : "播放###play"))
+        {
+            PickPreset(library, preset.Group, preset);
+            playRequest = playing ? new(PlayAction.Stop, preset.Path, PresetSpawn.Ground)
+                : new(PlayAction.Loop, preset.Path, SpawnFor(preset), ScaleFor(preset), preset.Parts);
+        }
+        ImGui.EndDisabled();
+        ImGui.TableNextColumn();
+        ImGui.BeginDisabled(IsBusy());
+        if (ImGui.Selectable(VisiblePresetLabel(preset.Name) + "###name", pickedPreset?.Path == preset.Path)) PickPreset(library, preset.Group, preset);
+        ImGui.EndDisabled();
+        ImGui.TableNextColumn();
+        if (previewCameras?.Of(preset.Path) is { } view) ImGui.TextUnformatted(view.Coverage);
+        else ImGui.TextDisabled("—");
+        ImGui.TableNextColumn();
+        ImGui.TextDisabled(problem ?? (recorded ? "已有素材" : ""));
+        ImGui.PopID();
     }
 
     private void DrawBatchRun(BatchQueue queue)
@@ -343,7 +441,7 @@ public sealed partial class Plugin
             WrappedPresetText($"批量录制结束：录好 {done} 个，失败 {failed} 个" + (left > 0 ? $"，还没录 {left} 个。" : "。") + "请看一遍预览图，确认没有混进别的东西。");
             var again = queue.Items.Where(i => i.Status != BatchStatus.Done).Select(i => i.Path).ToHashSet();
             ImGui.BeginDisabled(again.Count == 0 || !CanPlay || !CanBegin() || batchAction != null);
-            if (ImGui.Button($"用现在的机位重录没录成的（{again.Count} 个）###batchAgain"))
+            if (ImGui.Button($"重录没录成的（{again.Count} 个）###batchAgain"))
                 batchAction = () => StartBatch(presetLibrary!.Presets.Where(p => again.Contains(p.Path)).ToArray());
             ImGui.EndDisabled();
             ImGui.SameLine();
@@ -359,10 +457,10 @@ public sealed partial class Plugin
             WrappedPresetText(paused);
             ImGui.PopStyleColor();
             if (ImGui.Button("继续")) batchAction = queue.Resume;
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("镜头和角色要和开始时一样。");
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(batchAims ? "镜头会自动摆好，角色要在开始时的位置。" : "镜头和角色要和开始时一样。");
             ImGui.SameLine();
-            if (ImGui.Button("用现在的机位继续")) batchAction = () => { batchScene = ReadBatchScene(); queue.Resume(); };
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("后面的特效都用现在的机位录，和前面录好的大小、位置会不一致。");
+            if (ImGui.Button(batchAims ? "用现在的站位继续" : "用现在的机位继续")) batchAction = () => { batchScene = ReadBatchScene(); queue.Resume(); };
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(batchAims ? "角色挪了地方时用这个，机位会跟着角色走。" : "后面的特效都用现在的机位录，和前面录好的大小、位置会不一致。");
             ImGui.SameLine();
             if (ImGui.Button("停止批量录制")) batchAction = queue.Stop;
         }
