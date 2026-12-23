@@ -47,16 +47,65 @@ internal static class PreviewCameraChecks
         var far = View(player + new Vector3(0, 297.2466f, 0), 0, -1.559f, 0.204808518f, player, 0);
         Require(Math.Abs(far.MetresHigh - 61.1) < 0.1 && far.Coverage.StartsWith("108.6×61.1") && Math.Abs(far.PixelsPerMetre - 23.6) < 0.1, "画面大小换算错误：" + far.Coverage);
 
+        // A view kept while the picture was still zooming is judged by its numbers.
+        {
+            var eye = player + new Vector3(0, 100, 0);
+            var view = View(eye, 0.3f, -1.559f, 0.2f, player, 0.7f);
+            var zooming = view with { Points = View(eye, 0.3f, -1.559f, 0.3f, player, 0.7f).Points };
+            Require(zooming.Error(player, 0.7f, 2560, 1440, p => Project(p, eye, 0.3f, -1.559f, 0.2f, 2560, 1440)) < 0.5f, "焦距没变完时记的点不应影响核对。");
+        }
+
+        // The game draws something else than what was written: each of these was a possible reason for the first failures.
+        foreach (var (name, drift) in new (string, Func<CameraPose, CameraPose>)[]
+        {
+            ("不偏", p => p), ("多转", p => p with { DirH = p.DirH - 0.0785f }), ("偏高", p => p with { Position = p.Position + new Vector3(0, 23, 0) }),
+            ("俯仰和焦距", p => p with { DirV = p.DirV + 0.0011f, FoV = p.FoV * 1.08f }),
+        })
+        {
+            var eye = player + new Vector3(0.951f, 271.607f, 15.29f);
+            var view = View(eye, -1.5666f, -1.559f, 0.1641f, player, 0);
+            var aim = new CameraAim(view.Pose(player, 0), 0);
+            float first = -1;
+            var result = CameraAim.Result.Wait;
+            for (long now = 0; now < 5000 && result is (CameraAim.Result.Wait or CameraAim.Result.Write); now += 16)
+            {
+                var drawn = drift(aim.Command);
+                float? off = view.Error(player, 0, 2560, 1440, p => Project(p, drawn.Position, drawn.DirH, drawn.DirV, drawn.FoV, 2560, 1440));
+                if (first < 0) first = off!.Value;
+                result = aim.Look(off, drawn, now);
+            }
+            Require(result == CameraAim.Result.Done && (name == "不偏" ? aim.Written == 1 : first > 10 && aim.Written is 2 or 3), $"应能修正（{name}）：{result}，写了 {aim.Written} 次，开始差 {first}。");
+        }
+        // Nothing helps, or it keeps moving: never taken for good.
+        var stuck = new CameraAim(new(default, 0, -1.5f, 0.4f), 0);
+        var last = CameraAim.Result.Wait;
+        for (long now = 0; now < 10_000 && last != CameraAim.Result.Failed; now += 16) last = stuck.Look(43.7f, new CameraPose(default, 1, -1.5f, 0.4f), now);
+        Require(last == CameraAim.Result.Failed && stuck.Written == CameraAim.Tries, "修不好应失败。");
+        var moving = new CameraAim(new(default, 0, -1.5f, 0.4f), 0);
+        for (long now = 0; now < 2400; now += 100) Require(moving.Look(now % 300 == 0 ? 5 : 1, null, now) != CameraAim.Result.Done, "还在动时不应算摆好。");
+        // A frame of an earlier take: the numbers of the game and its view matrix.
+        foreach (var (h, v) in new[] { (1.4659f, -1.559f), (-2.6f, -0.8f), (0.3f, 0.4f) })
+        {
+            var (sh, ch) = MathF.SinCos(h);
+            var (sv, cv) = MathF.SinCos(v);
+            float[] matrix = [ch, sh * sv, sh * cv, 0, 0, cv, -sv, 0, -sh, ch * sv, ch * cv, 0, 0, 0, 0, 1];
+            var drawn = CameraPose.Drawn(default, matrix, 0.4f);
+            Require(Math.Abs(drawn.DirH - h) < 1e-4f && Math.Abs(drawn.DirV - v) < 1e-4f, "镜头方向换算错误。");
+        }
+
         CameraView At(float height, bool free = true) => View(player + new Vector3(0, height, 0), 0, -1.559f, 0.4f, player, 0, free: free);
         var track = new PreviewTracker();
         Require(track.Observe(1, "a", At(60), 0) == null && track.Observe(1, "a", At(60), 400) == null, "镜头没停稳不应保存。");
         Require(track.Observe(1, "a", At(60), 500) is { Path: "a" } s && s.View.SameAs(At(60)), "停稳后应保存。");
         Require(track.Observe(1, "a", At(60), 5000) == null, "没有变化不应重复保存。");
         Require(track.Observe(1, "a", At(70), 5100) == null && track.Observe(1, "a", At(80), 5200) == null && track.Observe(1, "a", At(80), 5700)!.Value.View.SameAs(At(80)), "再次调整后应以最新的为准。");
+        var late = At(85) with { Points = At(95).Points };
+        track.Observe(1, "a", late, 5710);
+        Require(track.Observe(1, "a", At(85), 6300)!.Value.View.Points[1][3] == At(85).Points[1][3], "应记停稳后的画面。");
         // The end of a playback keeps its last view, even a moving one.
-        track.Observe(1, "a", At(90), 5800);
-        Require(track.Observe(1, null, null, 5900)!.Value.View.SameAs(At(90)), "播放结束时应留下最后的镜头。");
-        Require(track.Observe(1, null, null, 6000) == null, "结束后不应再保存。");
+        track.Observe(1, "a", At(90), 6400);
+        Require(track.Observe(1, null, null, 6500)!.Value.View.SameAs(At(90)), "播放结束时应留下最后的镜头。");
+        Require(track.Observe(1, null, null, 6600) == null, "结束后不应再保存。");
         // Another effect: its own view, never the one before.
         track.Observe(2, "a", At(50), 7000);
         Require(track.Observe(3, "b", At(40), 7100) is { Path: "a" } before && before.View.SameAs(At(50)), "换特效时应先留下上一个的。");

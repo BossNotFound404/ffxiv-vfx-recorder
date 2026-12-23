@@ -45,10 +45,26 @@ internal sealed record CameraView(bool Free, float[] Offset, float DirH, float D
         {
             if (project(player + Turn(new(p[0], p[1], p[2]), facing)) is not { } screen) continue;
             seen++;
-            worst = Math.Max(worst, Vector2.Distance(screen, new(p[3] * height + width / 2f, p[4] * height + height / 2f)));
+            var (x, y) = Expected(p);
+            worst = Math.Max(worst, Vector2.Distance(screen, new(x * height + width / 2f, y * height + height / 2f)));
         }
         return seen < 3 || !float.IsFinite(worst) ? null : worst;
     }
+
+    // The free camera is a plain pinhole, so its picture follows from its numbers. The points as they were
+    // seen can date from a picture that was still zooming (R3d). The third-person camera also tilts.
+    private (float X, float Y) Expected(float[] p)
+    {
+        if (!Free) return (p[3], p[4]);
+        var (sinH, cosH) = MathF.SinCos(DirH);
+        var (sinV, cosV) = MathF.SinCos(DirV);
+        var d = new Vector3(p[0] - Offset[0], p[1] - Offset[1], p[2] - Offset[2]);
+        float x = d.X * cosH - d.Z * sinH, along = d.X * sinH + d.Z * cosH;
+        float depth = d.Y * sinV - along * cosV, up = d.Y * cosV + along * sinV, scale = 0.5f / MathF.Tan(FoV / 2);
+        return depth <= 0 ? (float.NaN, float.NaN) : (x / depth * scale, -up / depth * scale);
+    }
+
+    internal CameraPose Pose(Vector3 player, float facing) => new(Position(player, facing), Heading(facing), DirV, FoV);
 
     // At the character.
     internal float MetresHigh => 2 * Reach * MathF.Tan(FoV / 2);
@@ -62,6 +78,56 @@ internal sealed record CameraView(bool Free, float[] Offset, float DirH, float D
     internal bool Valid => Offset is { Length: 3 } && Points is { Length: >= 3 } && Points.All(p => p is { Length: 5 } && p.All(float.IsFinite)) &&
         Offset.All(float.IsFinite) && float.IsFinite(DirH) && float.IsFinite(DirV) && Math.Abs(DirV) <= MathF.PI / 2 &&
         FoV is > 0.01f and < MathF.PI && Distance is >= 0 and < 1000 && Reach is > 0 and < 10_000 && Width > 0 && Height > 0;
+}
+
+internal readonly record struct CameraPose(Vector3 Position, float DirH, float DirV, float FoV)
+{
+    // What the picture was drawn with. Row vectors, as in the game.
+    internal static CameraPose Drawn(Vector3 position, float[] view, float fov) =>
+        new(position, MathF.Atan2(-view[8], view[0]), MathF.Atan2(-view[6], view[5]), fov);
+
+    public override string ToString() => FormattableString.Invariant($"({Position.X:0.###}, {Position.Y:0.###}, {Position.Z:0.###}) H {DirH:0.#####} V {DirV:0.#####} FoV {FoV:0.#####}");
+}
+
+// R3d: what is drawn was seen to differ from what was written, by the same amount every time. So this goes by
+// the picture: it writes, looks, and writes again with the difference taken off, until the picture holds still.
+internal sealed class CameraAim
+{
+    internal const long SettleMs = 500, HoldMs = 300;
+    internal const int Tries = 6;
+    // The place of the free camera and of the drawn one differ by a hand's breadth.
+    private const float PlaceTolerance = 0.2f;
+    private readonly CameraPose wanted;
+    private long at, good;
+
+    internal CameraAim(CameraPose wanted, long now) => (this.wanted, Command, at) = (wanted, wanted, now);
+
+    internal CameraPose Command { get; private set; }
+    internal int Written { get; private set; } = 1;
+
+    internal enum Result { Wait, Write, Done, Failed }
+
+    // drawn is null for the third-person camera, which is only written again.
+    internal Result Look(float? error, CameraPose? drawn, long now)
+    {
+        if (error <= CameraView.PixelTolerance)
+        {
+            if (good == 0) good = now;
+            return now - good >= HoldMs && now - at >= SettleMs ? Result.Done : Result.Wait;
+        }
+        good = 0;
+        if (now - at < SettleMs) return Result.Wait;
+        if (Written >= Tries) return Result.Failed;
+        if (drawn is { } seen)
+        {
+            var place = wanted.Position - seen.Position;
+            Command = new(Command.Position + (place.Length() > PlaceTolerance ? place : Vector3.Zero),
+                CameraView.Wrap(Command.DirH + CameraView.Wrap(wanted.DirH - seen.DirH)),
+                Math.Clamp(Command.DirV + wanted.DirV - seen.DirV, -1.57f, 1.57f), Math.Clamp(Command.FoV + wanted.FoV - seen.FoV, 0.02f, 3f));
+        }
+        (at, Written) = (now, Written + 1);
+        return Result.Write;
+    }
 }
 
 // The last view of the last playback counts. One playback is one press of a play button, with all its rounds.
@@ -87,6 +153,7 @@ internal sealed class PreviewTracker
         // Done with the free camera while the effect goes on: that is not a new choice of view.
         if (latest is { Free: true } && !view.Free) { over = true; return Flush(); }
         if (latest == null || !latest.SameAs(view)) (latest, since, saved) = (view, now, false);
+        else if (!saved) latest = view;   // the picture settles after the numbers do
         return !saved && now - since >= StillMs ? Flush() : null;
     }
 

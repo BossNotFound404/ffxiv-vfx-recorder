@@ -80,21 +80,32 @@ public sealed partial class Plugin
     private static unsafe FoVLimits? ReadFoVLimits() => WorldCamera() is var camera && camera != null ? new(camera->MinFoV, camera->MaxFoV) : null;
 
     // Framework thread. The picture shows it a few frames later: see ViewError.
-    private unsafe void PutView(CameraView view, FoVLimits? limits = null)
+    private unsafe void PutView(CameraView view, FoVLimits? limits = null, CameraPose? corrected = null)
     {
         var camera = WorldCamera();
         if (camera == null || verificationObjects.LocalPlayer is not { } player) throw new InvalidOperationException("现在的镜头不能控制，请切回普通第三人称或自由镜头。");
         if (view.Free != FreeCamera())
             throw new InvalidOperationException(view.Free ? "这个机位是在自由镜头里记的，请打开 Cammy 自由镜头。" : "这个机位是在普通镜头里记的，请关掉 Cammy 自由镜头。");
         // The limits hold the angle, as Cammy and the studio do; at the end the first ones come back.
-        (camera->MinFoV, camera->MaxFoV) = limits is { } l ? (l.Minimum, l.Maximum) : (view.FoV, view.FoV);
-        camera->FoV = view.FoV;
-        if (view.DirV < camera->DirVMin) camera->DirVMin = view.DirV;
-        if (view.DirV > camera->DirVMax) camera->DirVMax = view.DirV;
-        camera->DirV = view.DirV;
-        camera->DirH = view.Heading(player.Rotation);
-        if (view.Free) cammyPosition!.SetValue(null, view.Position(player.Position, player.Rotation));
+        var pose = corrected ?? view.Pose(player.Position, player.Rotation);
+        (camera->MinFoV, camera->MaxFoV) = limits is { } l ? (l.Minimum, l.Maximum) : (pose.FoV, pose.FoV);
+        camera->FoV = pose.FoV;
+        if (pose.DirV < camera->DirVMin) camera->DirVMin = pose.DirV;
+        if (pose.DirV > camera->DirVMax) camera->DirVMax = pose.DirV;
+        camera->DirV = pose.DirV;
+        camera->DirH = pose.DirH;
+        if (view.Free) cammyPosition!.SetValue(null, pose.Position);
         else camera->Distance = Math.Clamp(view.Distance, camera->MinDistance, camera->MaxDistance);
+    }
+
+    private static CameraPose? DrawnPose() => ReadCamera() is { } seen ? CameraPose.Drawn(seen.Position, seen.View, seen.FoV) : null;
+
+    // Everything that could move the picture, for the log.
+    private unsafe string DescribeCamera()
+    {
+        var camera = WorldCamera();
+        if (camera == null || verificationObjects.LocalPlayer is not { } player) return "no camera";
+        return FormattableString.Invariant($"drawn {DrawnPose()} | fields H {camera->DirH:0.#####} V {camera->DirV:0.#####} [{camera->DirVMin:0.####}, {camera->DirVMax:0.####}] FoV {camera->FoV:0.#####} [{camera->MinFoV:0.####}, {camera->MaxFoV:0.####}] distance {camera->Distance:0.###}/{camera->InterpDistance:0.###} input {camera->InputDeltaH:0.#####} {camera->InputDeltaV:0.#####} {camera->InputDeltaHAdjusted:0.#####} {camera->InputDeltaVAdjusted:0.#####} tilt {camera->TiltOffset:0.####} | free {(FreeCamera() ? cammyPosition!.GetValue(null) : null)} | player {player.Position} {player.Rotation:0.#####}");
     }
 
     private float? ViewError(CameraView view) => verificationObjects.LocalPlayer is not { } player || screenSize.X <= 0 ? null

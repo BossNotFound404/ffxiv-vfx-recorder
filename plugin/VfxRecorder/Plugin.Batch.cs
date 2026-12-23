@@ -10,8 +10,8 @@ namespace VfxRecorder;
 public sealed partial class Plugin
 {
     private const long BatchDiskReserve = 20L << 30;   // a large set leaves several GB before it is packed
-    private const long BatchClearMs = 800, BatchPlayWaitMs = 2500, BatchAimMs = 500;
-    private const int BatchPlayTries = 3, BatchAimTries = 3;
+    private const long BatchClearMs = 800, BatchPlayWaitMs = 2500;
+    private const int BatchPlayTries = 3;
 
     private sealed record BatchScene(VerifyScene View, Vector3 Position, float Rotation);
 
@@ -117,7 +117,9 @@ public sealed partial class Plugin
         private int plays;
         private long at;
         private bool started, cut, aimed;
-        private int aims;
+        private CameraAim? aim;
+        private long aimLogged;
+        private int aimSamples;
         private string? stopped;
         private Task<GenericSequence.Plan>? planning;
 
@@ -169,7 +171,7 @@ public sealed partial class Plugin
                     StopPlayback();
                     break;
                 case BatchStep.Aim:
-                    aims = 0;
+                    aim = null;
                     if (plugin.batchAims) Aim(item);
                     break;
                 case BatchStep.Verify:
@@ -210,25 +212,40 @@ public sealed partial class Plugin
 
         private void Aim(BatchItem item)
         {
-            plugin.PutView(ViewOf(item));
-            (at, aims) = (Now, aims + 1);
+            var view = ViewOf(item);
+            var player = plugin.verificationObjects.LocalPlayer ?? throw new InvalidOperationException("读取不到当前角色。");
+            aim = new(view.Pose(player.Position, player.Rotation), Now);
+            aimLogged = 0;
+            plugin.PutView(view);
+            plugin.log.Information("Batch camera for {Name}: wrote {Pose}", item.Name, aim.Command.ToString());
         }
 
         private BatchPoll PollAim(BatchItem item)
         {
-            if (!plugin.batchAims) return BatchPoll.Finished;
-            if (Now - at < BatchAimMs) return BatchPoll.Waiting;
-            float? error = plugin.ViewError(ViewOf(item));
-            if (error <= CameraView.PixelTolerance)
+            if (!plugin.batchAims || aim == null) return BatchPoll.Finished;
+            var view = ViewOf(item);
+            float? error = plugin.ViewError(view);
+            var result = aim.Look(error, view.Free ? DrawnPose() : null, Now);
+            // The first effects also show how the picture moves in between.
+            if (result != CameraAim.Result.Wait || error > CameraView.PixelTolerance && Now - aimLogged >= 100 && aimSamples++ < 60)
             {
-                plugin.batchScene = plugin.batchScene! with { View = plugin.ReadVerifyScene() };
-                aimed = true;
-                return BatchPoll.Finished;
+                aimLogged = Now;
+                plugin.log.Information("Batch camera for {Name}: {Result}, {Error} px off, {State}", item.Name, result, error ?? float.NaN, plugin.DescribeCamera());
             }
-            if (aims >= BatchAimTries)
-                return BatchPoll.Failed("镜头没有摆到记下的机位" + (error is { } off ? FormattableString.Invariant($"，差 {off:0.#} 像素") : "，角色不在画面里") + "。请重新试播，记一次机位。");
-            Aim(item);
-            return BatchPoll.Waiting;
+            switch (result)
+            {
+                case CameraAim.Result.Write:
+                    plugin.PutView(view, corrected: view.Free ? aim.Command : null);
+                    plugin.log.Information("Batch camera for {Name}: wrote {Pose}", item.Name, aim.Command.ToString());
+                    return BatchPoll.Waiting;
+                case CameraAim.Result.Done:
+                    plugin.batchScene = plugin.batchScene! with { View = plugin.ReadVerifyScene() };
+                    aimed = true;
+                    return BatchPoll.Finished;
+                case CameraAim.Result.Failed:
+                    return BatchPoll.Failed("镜头没有摆到记下的机位" + (error is { } off ? FormattableString.Invariant($"，差 {off:0.#} 像素") : "，角色不在画面里") + "。请重新试播，记一次机位。");
+                default: return BatchPoll.Waiting;
+            }
         }
 
         private BatchPoll PollVerify(BatchItem item)
