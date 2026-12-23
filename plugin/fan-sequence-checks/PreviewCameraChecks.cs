@@ -55,34 +55,46 @@ internal static class PreviewCameraChecks
             Require(zooming.Error(player, 0.7f, 2560, 1440, p => Project(p, eye, 0.3f, -1.559f, 0.2f, 2560, 1440)) < 0.5f, "焦距没变完时记的点不应影响核对。");
         }
 
-        // The game draws something else than what was written: each of these was a possible reason for the first failures.
-        foreach (var (name, drift) in new (string, Func<CameraPose, CameraPose>)[]
+        // The game as its log showed it: a written heading is pulled back by up to pi/40 towards the one before, and
+        // the angle of view glides. The last two are for what has not been seen.
+        foreach (float from in new[] { 1.2f, 1.60f, 1.52f, 1.5013f, 1.4227f, -2.9f })
+        foreach (float zoom in new[] { 0.78f, 0.1173f, 0.1641f })
+        foreach (var strange in new[] { Vector3.Zero, new Vector3(0, 23, 0) })
         {
-            ("不偏", p => p), ("多转", p => p with { DirH = p.DirH - 0.0785f }), ("偏高", p => p with { Position = p.Position + new Vector3(0, 23, 0) }),
-            ("俯仰和焦距", p => p with { DirV = p.DirV + 0.0011f, FoV = p.FoV * 1.08f }),
-        })
-        {
-            var eye = player + new Vector3(0.951f, 271.607f, 15.29f);
-            var view = View(eye, -1.5666f, -1.559f, 0.1641f, player, 0);
-            var aim = new CameraAim(view.Pose(player, 0), 0);
-            float first = -1;
+            var eye = player + new Vector3(-0.701f, 271.607f, -15.303f);
+            const float Wanted = 1.50135f;
+            var view = View(eye, Wanted, -1.559f, 0.1641f, player, 0);
+            var aim = new CameraAim(view.Pose(player, 0), true, 0);
+            float heading = from, fov = zoom;
+            void Write() => heading = aim.Command.DirH - Math.Clamp(CameraView.Wrap(aim.Command.DirH - heading), -MathF.PI / 40, MathF.PI / 40);
+            Write();
             var result = CameraAim.Result.Wait;
-            for (long now = 0; now < 5000 && result is (CameraAim.Result.Wait or CameraAim.Result.Write); now += 16)
+            float? off = null;
+            long now = 0;
+            for (; now < 15_000 && result is (CameraAim.Result.Wait or CameraAim.Result.Write); now += 8)
             {
-                var drawn = drift(aim.Command);
-                float? off = view.Error(player, 0, 2560, 1440, p => Project(p, drawn.Position, drawn.DirH, drawn.DirV, drawn.FoV, 2560, 1440));
-                if (first < 0) first = off!.Value;
+                fov += (aim.Command.FoV - fov) * (1 - MathF.Exp(-0.008f * 4.27f));
+                var drawn = aim.Command with { DirH = heading, FoV = fov, Position = aim.Command.Position + strange };
+                off = view.Error(player, 0, 2560, 1440, p => Project(p, drawn.Position, drawn.DirH, drawn.DirV, drawn.FoV, 2560, 1440));
                 result = aim.Look(off, drawn, now);
+                if (result == CameraAim.Result.Write) Write();
             }
-            Require(result == CameraAim.Result.Done && (name == "不偏" ? aim.Written == 1 : first > 10 && aim.Written is 2 or 3), $"应能修正（{name}）：{result}，写了 {aim.Written} 次，开始差 {first}。");
+            Require(result == CameraAim.Result.Done && off < 1 && Math.Abs(fov / 0.1641f - 1) <= CameraAim.ZoomTolerance && now < 4000 && aim.Command.FoV == view.FoV,
+                $"应能摆准（原来 {from}、{zoom}、{strange}）：{result}，差 {off}，焦距 {fov}，{now} 毫秒，写了 {aim.Written} 次。");
         }
-        // Nothing helps, or it keeps moving: never taken for good.
-        var stuck = new CameraAim(new(default, 0, -1.5f, 0.4f), 0);
+        // Nothing helps, it keeps moving, or it cannot be read: never taken for good.
+        var stuck = new CameraAim(new(default, 0, -1.5f, 0.4f), true, 0);
         var last = CameraAim.Result.Wait;
-        for (long now = 0; now < 10_000 && last != CameraAim.Result.Failed; now += 16) last = stuck.Look(43.7f, new CameraPose(default, 1, -1.5f, 0.4f), now);
+        for (long now = 0; now < 12_000 && last != CameraAim.Result.Failed; now += 16) last = stuck.Look(43.7f, new CameraPose(default, 1, -1.5f, 0.4f), now);
         Require(last == CameraAim.Result.Failed && stuck.Written == CameraAim.Tries, "修不好应失败。");
-        var moving = new CameraAim(new(default, 0, -1.5f, 0.4f), 0);
-        for (long now = 0; now < 2400; now += 100) Require(moving.Look(now % 300 == 0 ? 5 : 1, null, now) != CameraAim.Result.Done, "还在动时不应算摆好。");
+        foreach (var drawn in new CameraPose?[] { null, new(default, 0, -1.5f, 0.41f) })
+        {
+            var never = new CameraAim(new(default, 0, -1.5f, 0.4f), true, 0);
+            for (long now = 0; now <= CameraAim.LimitMs; now += 100) Require(never.Look(1, drawn, now) == CameraAim.Result.Wait, "还没到位时应等。");
+            Require(never.Look(1, drawn, CameraAim.LimitMs + 1) == CameraAim.Result.Failed, "一直不到位应失败。");
+        }
+        var moving = new CameraAim(new(default, 0, -1.5f, 0.4f), true, 0);
+        for (long now = 0; now < 2400; now += 100) Require(moving.Look(now % 300 == 0 ? 5 : 1, new(default, 0, -1.5f, 0.4f), now) != CameraAim.Result.Done, "还在动时不应算摆好。");
         // A frame of an earlier take: the numbers of the game and its view matrix.
         foreach (var (h, v) in new[] { (1.4659f, -1.559f), (-2.6f, -0.8f), (0.3f, 0.4f) })
         {

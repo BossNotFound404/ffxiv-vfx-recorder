@@ -214,7 +214,7 @@ public sealed partial class Plugin
         {
             var view = ViewOf(item);
             var player = plugin.verificationObjects.LocalPlayer ?? throw new InvalidOperationException("读取不到当前角色。");
-            aim = new(view.Pose(player.Position, player.Rotation), Now);
+            aim = new(view.Pose(player.Position, player.Rotation), view.Free, Now);
             aimLogged = 0;
             plugin.PutView(view);
             plugin.log.Information("Batch camera for {Name}: wrote {Pose}", item.Name, aim.Command.ToString());
@@ -225,7 +225,7 @@ public sealed partial class Plugin
             if (!plugin.batchAims || aim == null) return BatchPoll.Finished;
             var view = ViewOf(item);
             float? error = plugin.ViewError(view);
-            var result = aim.Look(error, view.Free ? DrawnPose() : null, Now);
+            var result = aim.Look(error, DrawnPose(), Now);
             // The first effects also show how the picture moves in between.
             if (result != CameraAim.Result.Wait || error > CameraView.PixelTolerance && Now - aimLogged >= 100 && aimSamples++ < 60)
             {
@@ -235,7 +235,7 @@ public sealed partial class Plugin
             switch (result)
             {
                 case CameraAim.Result.Write:
-                    plugin.PutView(view, corrected: view.Free ? aim.Command : null);
+                    plugin.PutView(view, corrected: aim.Command);
                     plugin.log.Information("Batch camera for {Name}: wrote {Pose}", item.Name, aim.Command.ToString());
                     return BatchPoll.Waiting;
                 case CameraAim.Result.Done:

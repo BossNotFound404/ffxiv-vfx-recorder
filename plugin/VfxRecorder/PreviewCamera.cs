@@ -89,42 +89,52 @@ internal readonly record struct CameraPose(Vector3 Position, float DirH, float D
     public override string ToString() => FormattableString.Invariant($"({Position.X:0.###}, {Position.Y:0.###}, {Position.Z:0.###}) H {DirH:0.#####} V {DirV:0.#####} FoV {FoV:0.#####}");
 }
 
-// R3d: what is drawn was seen to differ from what was written, by the same amount every time. So this goes by
-// the picture: it writes, looks, and writes again with the difference taken off, until the picture holds still.
+// Goes by the picture, since the game does not simply take what is written (seen in its log, R3e):
+// - the heading is pulled back by pi/40 towards where it was, once per write, so the same heading written
+//   again changes nothing. It is written again with the difference added until it lands.
+// - the angle of view glides to its value, by a quarter of a second for each e-fold. It only takes waiting.
 internal sealed class CameraAim
 {
-    internal const long SettleMs = 500, HoldMs = 300;
-    internal const int Tries = 6;
+    internal const long LookMs = 100, HoldMs = 300, LimitMs = 10_000;
+    internal const int Tries = 8;
+    internal const float AngleTolerance = 3e-4f, ZoomTolerance = 5e-4f;
     // The place of the free camera and of the drawn one differ by a hand's breadth.
     private const float PlaceTolerance = 0.2f;
     private readonly CameraPose wanted;
-    private long at, good;
+    private readonly bool free;
+    private readonly long started;
+    private long at, good = -1;
 
-    internal CameraAim(CameraPose wanted, long now) => (this.wanted, Command, at) = (wanted, wanted, now);
+    internal CameraAim(CameraPose wanted, bool free, long now) => (this.wanted, Command, this.free, started, at) = (wanted, wanted, free, now, now);
 
     internal CameraPose Command { get; private set; }
     internal int Written { get; private set; } = 1;
 
     internal enum Result { Wait, Write, Done, Failed }
 
-    // drawn is null for the third-person camera, which is only written again.
     internal Result Look(float? error, CameraPose? drawn, long now)
     {
-        if (error <= CameraView.PixelTolerance)
+        if (drawn is not { } seen) return now - started > LimitMs ? Result.Failed : Result.Wait;
+        float heading = CameraView.Wrap(wanted.DirH - seen.DirH);
+        // The third-person camera finds its own place, and tilts.
+        float pitch = free ? wanted.DirV - seen.DirV : 0;
+        var place = free ? wanted.Position - seen.Position : Vector3.Zero;
+        if (place.Length() <= PlaceTolerance) place = Vector3.Zero;
+        bool turned = Math.Abs(heading) <= AngleTolerance && Math.Abs(pitch) <= AngleTolerance && place == Vector3.Zero;
+        bool zoomed = Math.Abs(seen.FoV / wanted.FoV - 1) <= ZoomTolerance;
+        if (turned && zoomed && error <= CameraView.PixelTolerance)
         {
-            if (good == 0) good = now;
-            return now - good >= HoldMs && now - at >= SettleMs ? Result.Done : Result.Wait;
+            if (good < 0) good = now;
+            return now - good >= HoldMs ? Result.Done : Result.Wait;
         }
-        good = 0;
-        if (now - at < SettleMs) return Result.Wait;
+        good = -1;
+        if (now - started > LimitMs) return Result.Failed;
+        if (turned || now - at < LookMs) return Result.Wait;
         if (Written >= Tries) return Result.Failed;
-        if (drawn is { } seen)
+        Command = Command with
         {
-            var place = wanted.Position - seen.Position;
-            Command = new(Command.Position + (place.Length() > PlaceTolerance ? place : Vector3.Zero),
-                CameraView.Wrap(Command.DirH + CameraView.Wrap(wanted.DirH - seen.DirH)),
-                Math.Clamp(Command.DirV + wanted.DirV - seen.DirV, -1.57f, 1.57f), Math.Clamp(Command.FoV + wanted.FoV - seen.FoV, 0.02f, 3f));
-        }
+            Position = Command.Position + place, DirH = CameraView.Wrap(Command.DirH + heading), DirV = Math.Clamp(Command.DirV + pitch, -1.57f, 1.57f),
+        };
         (at, Written) = (now, Written + 1);
         return Result.Write;
     }
