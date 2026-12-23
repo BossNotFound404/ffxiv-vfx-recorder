@@ -12,7 +12,7 @@ public sealed partial class Plugin
     private const long BatchDiskReserve = 20L << 30;   // a large set leaves several GB before it is packed
     private const long BatchClearMs = 800, BatchPlayWaitMs = 2500;
     private const int BatchPlayTries = 3;
-    private const int BatchShowTries = 3;   // including the first play
+    private const int BatchShowTries = 5;   // including the first play; the samples and the take each need a play that shows
 
     private sealed record BatchScene(VerifyScene View, Vector3 Position, float Rotation);
 
@@ -203,7 +203,7 @@ public sealed partial class Plugin
             BatchStep.Aim => PollAim(item),
             BatchStep.Verify => PollVerify(item),
             BatchStep.Plan => PollPlan(item),
-            BatchStep.Record => PollRecord(),
+            BatchStep.Record => PollRecord(item),
             _ => PollExport(item),
         };
 
@@ -305,7 +305,7 @@ public sealed partial class Plugin
             return BatchPoll.Finished;
         }
 
-        private BatchPoll PollRecord()
+        private BatchPoll PollRecord(BatchItem item)
         {
             if (!started)
             {
@@ -313,12 +313,15 @@ public sealed partial class Plugin
                 started = true;
                 plugin.autoPlayed = false;
                 plugin.genericNotice = "";
+                plugin.genericNotShown = false;
                 Interlocked.Exchange(ref plugin.genericStart, 1);
                 return BatchPoll.Waiting;
             }
             if (Volatile.Read(ref plugin.genericStart) != 0) return BatchPoll.Waiting;
             if (plugin.genericTrial is not { } trial)
-                return BatchPoll.Failed(stopped ?? (plugin.genericNotice.Length > 0 ? plugin.genericNotice : "录制没有开始。"));
+                return stopped == null && plugin.genericNotShown
+                    ? Replay(item, "recording") ? BatchPoll.Replay : BatchPoll.Failed($"自动播放了 {BatchShowTries} 次，没有一次录到它。请稍后再录。")
+                    : BatchPoll.Failed(stopped ?? (plugin.genericNotice.Length > 0 ? plugin.genericNotice : "录制没有开始。"));
             if (trial.Exporting)
             {
                 cut = plugin.ownSpawns.Count > 0;
@@ -340,8 +343,6 @@ public sealed partial class Plugin
             if (plugin.genericOutput is not { } output || output.RunId != plugin.verificationTarget?.Last?.RunId)
                 return BatchPoll.Failed(plugin.genericNotice.Length > 0 ? plugin.genericNotice : "导出没有完成。");
             item.Folder = output.Folder;
-            if (output.DrawnFrames == 0 && Replay(item, "recording")) return BatchPoll.Replay;
-            if (output.DrawnFrames == 0) return BatchPoll.Failed("录到的画面里没有这个特效，素材是空的。");
             var notes = new List<string>();
             if (output.Mismatch.Length > 0) notes.Add($"灰底自检有 {output.Mismatch.Length} 帧不符，请仔细看");
             if (replays > 0) notes.Add($"前 {replays} 次播放没有显示，自动重放后录成");

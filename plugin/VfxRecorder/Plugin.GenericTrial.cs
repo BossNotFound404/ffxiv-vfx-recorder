@@ -12,7 +12,7 @@ namespace VfxRecorder;
 public sealed partial class Plugin
 {
     private sealed record GenericOutput(Guid RunId, string Index, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
-        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote, string? Shot = null, int DrawnFrames = 0);
+        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote, string? Shot = null);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
         internal readonly Guid RunId = runId;
@@ -38,6 +38,7 @@ public sealed partial class Plugin
     private HashSet<string> genericChecked = [];
     private float genericSeconds = GenericSequence.DefaultFrames / 60f;
     private int genericStart, genericCancel;
+    private bool genericNotShown;   // the last take ended without the effect in it
 
     // 0.6.1: cropped EXR data windows import into AE with opaque black outside
     // the window (a black mask on the Multiply layer), so the panel always
@@ -524,6 +525,11 @@ public sealed partial class Plugin
                 genericOutput = trial.Work.GetAwaiter().GetResult();
                 genericNotice = "";
             }
+            catch (GenericSequence.NotShownException e)
+            {
+                genericNotShown = true;
+                genericNotice = e.Message;
+            }
             catch (Exception e)
             {
                 genericNotice = trial.Stop.IsCancellationRequested ? "已取消录制。" : "录制或导出未完成。" + GenericFailure(e);
@@ -563,6 +569,7 @@ public sealed partial class Plugin
                 var label = RecordingLabel.Create(next.Session.Directory, preset, target.GameBuild, DateTimeOffset.Now);
                 var take = await GenericSequence.RecordAsync(next.Session, next.Keys, next.Frames, next.Stop.Token,
                     () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = play; }, label).ConfigureAwait(false);
+                GenericSequence.RequireShown(take);
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;
                 try { next.Shot?.Write(take.Index, take.Request.Token); }
@@ -571,9 +578,10 @@ public sealed partial class Plugin
                 // What this export actually left, not what the setting says now (S8, astra I05).
                 bool rawKept = File.Exists(take.Index) && !File.Exists(take.Index + ".raw-deleted.json");
                 return new GenericOutput(next.RunId, take.Index, result.Folder, take.Frames, take.AffineMismatchFrames,
-                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote, result.Shot, take.DrawnFrames);
+                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote, result.Shot);
             });
             genericNotice = "";
+            genericNotShown = false;
             genericTrial = next;
             return true;
         }

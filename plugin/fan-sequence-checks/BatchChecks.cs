@@ -85,7 +85,7 @@ internal static class BatchChecks
         Require(queue.Finished && items.All(i => i.Status == BatchStatus.Done), "镜头停住后应从同一个继续录完。");
 
         // R3g: an effect that did not come up is played again from an empty screen; then it counts as any other.
-        foreach (var at in new[] { BatchStep.Plan, BatchStep.Export })
+        foreach (var at in new[] { BatchStep.Plan, BatchStep.Record })
         {
             game = new Game();
             game.Answer = (step, item) => step == at && item.Path == "e2" && game.Log.Count(l => l == at + ":e2") < 3 ? BatchPoll.Replay : BatchPoll.Finished;

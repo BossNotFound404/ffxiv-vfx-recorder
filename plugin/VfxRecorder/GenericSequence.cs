@@ -58,7 +58,7 @@ internal static class GenericSequence
     // process. Particle emitters change their element count every frame, so
     // candidates are generic keys present in changed playing samples and absent
     // from every empty sample, not draw states.
-    // Nothing the effect draws is in any playing sample. Some effects of the arenas come up only now and
+    // Nothing the effect draws is in any playing sample, or in any frame of a take. Some effects of the arenas come up only now and
     // then; why is not known. A batch plays them again (R3g).
     internal sealed class NotShownException(string reason) : InvalidOperationException(reason);
 
@@ -194,6 +194,13 @@ internal static class GenericSequence
         var mismatch = rows.EnumerateArray().Where(f => ReadFlag(f, "affineMismatch")).Select(f => ReadInt(f, "index")).ToArray();
         return new(request, request.Report, Hash(bytes), rows.GetArrayLength(), keys, mismatch, ReadString(report, "stopReason"))
             { DrawnFrames = rows.EnumerateArray().Count(f => ReadInt(f, "genericDraws") > 0) };
+    }
+
+    // An effect that was there for the samples can still stay away when it is played for the take: every
+    // draw of the scene is there, only its own are missing (R3h). There is nothing to export then.
+    internal static void RequireShown(Take take)
+    {
+        if (take.DrawnFrames == 0) throw new NotShownException($"录到的 {take.Frames} 帧里都没有这个特效，这一次播放没有显示出来，没有生成素材。镜头和预设不用改，再录一次即可。");
     }
 
     // The extension holds a take in memory, up to a fixed size. A little less than what fitted fits again.

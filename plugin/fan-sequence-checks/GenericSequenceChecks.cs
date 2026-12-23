@@ -125,6 +125,10 @@ internal static class GenericSequenceChecks
         File.WriteAllText(index, Index("complete", crack, smoke).ToJsonString());
         var take = GenericSequence.ReadCompleted(request, [crack, smoke], 4);
         Require(take.Frames == 2 && take.AffineMismatchFrames.SequenceEqual([1]) && take.StopReason == "user", "通用索引解析错误。");
+        // R3h: a take without the effect is told apart before anything is exported.
+        GenericSequence.RequireShown(take with { DrawnFrames = 1 });
+        try { GenericSequence.RequireShown(take with { DrawnFrames = 0 }); throw new InvalidOperationException("空录制应报没有显示。"); }
+        catch (GenericSequence.NotShownException error) when (error.Message.Contains("2 帧")) { }
         Expect(() => GenericSequence.ReadCompleted(request, [smoke, crack], 4), "标识");
         File.WriteAllText(index, Index("generic_unsupported_min_max_blend", crack).ToJsonString());
         Expect(() => GenericSequence.ReadCompleted(request, [crack], 4), "generic_unsupported_min_max_blend");
