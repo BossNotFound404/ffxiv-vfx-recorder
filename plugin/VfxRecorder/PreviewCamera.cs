@@ -6,8 +6,9 @@ namespace VfxRecorder;
 // R3c: where the camera was when an effect was last played, kept so that a batch can put it back.
 // Everything is relative to the character, who carries or stands at the effect: a view taken
 // anywhere holds anywhere. Angles are radians, as in the game's camera.
+// Ground: how high the character stood (R3k), since the floor cuts an effect played on it. Null in older views.
 internal sealed record CameraView(bool Free, float[] Offset, float DirH, float DirV, float FoV, float Distance,
-    float Reach, int Width, int Height, float[][] Points, DateTime Taken)
+    float Reach, int Width, int Height, float[][] Points, DateTime Taken, float? Ground = null)
 {
     internal const float PixelTolerance = 2;
 
@@ -30,8 +31,11 @@ internal sealed record CameraView(bool Free, float[] Offset, float DirH, float D
             return [local.X, local.Y, local.Z, (p.Screen.X - width / 2f) / height, (p.Screen.Y - height / 2f) / height];
         }
         var offset = Turn(camera - player, -facing);
-        return new(free, [offset.X, offset.Y, offset.Z], Wrap(dirH - facing), dirV, fov, distance, reach, width, height, points.Select(Point).ToArray(), taken);
+        return new(free, [offset.X, offset.Y, offset.Z], Wrap(dirH - facing), dirV, fov, distance, reach, width, height, points.Select(Point).ToArray(), taken, player.Y);
     }
+
+    // How far above the character the effect has to be put to be as high as it was.
+    internal float Lift(float height) => Ground is { } then && Math.Abs(then - height) > 0.05f ? then - height : 0;
 
     internal Vector3 Position(Vector3 player, float facing) => player + Turn(new(Offset[0], Offset[1], Offset[2]), facing);
     internal float Heading(float facing) => Wrap(DirH + facing);
@@ -73,11 +77,13 @@ internal sealed record CameraView(bool Free, float[] Offset, float DirH, float D
 
     internal bool SameAs(CameraView o) => Free == o.Free && Width == o.Width && Height == o.Height && Math.Abs(FoV - o.FoV) < 1e-4f &&
         Math.Abs(Wrap(DirH - o.DirH)) < 2e-4f && Math.Abs(DirV - o.DirV) < 2e-4f && Math.Abs(Distance - o.Distance) < 2e-3f &&
+        (Ground is { } a && o.Ground is { } b ? Math.Abs(a - b) < 0.05f : Ground == o.Ground) &&
         Offset.Zip(o.Offset).All(p => Math.Abs(p.First - p.Second) < 2e-3f);
 
     internal bool Valid => Offset is { Length: 3 } && Points is { Length: >= 3 } && Points.All(p => p is { Length: 5 } && p.All(float.IsFinite)) &&
         Offset.All(float.IsFinite) && float.IsFinite(DirH) && float.IsFinite(DirV) && Math.Abs(DirV) <= MathF.PI / 2 &&
-        FoV is > 0.01f and < MathF.PI && Distance is >= 0 and < 1000 && Reach is > 0 and < 10_000 && Width > 0 && Height > 0;
+        FoV is > 0.01f and < MathF.PI && Distance is >= 0 and < 1000 && Reach is > 0 and < 10_000 && Width > 0 && Height > 0 &&
+        (Ground is not { } g || float.IsFinite(g) && Math.Abs(g) < 10_000);
 }
 
 internal readonly record struct CameraPose(Vector3 Position, float DirH, float DirV, float FoV)

@@ -47,11 +47,12 @@ public sealed partial class Plugin
         {
             if (verificationObjects.LocalPlayer is not { } player || ReadCamera() is not { } camera) return;
             if (!shot.HasAnchors && screenSize.X > 0)
-                shot.SetAnchors(screenSize, ShotAnchors(player.Position));
+                shot.SetAnchors(screenSize, ShotAnchors(PlaceOf(player.Position)));
             ShotActor? end = null;
             if (linkEnds is { To.Standin: true } && standin.Alive) end = new("standin", standin.Position, player.Rotation, player.HitboxRadius);
             else if (trial.NeedsTarget && targets.Target is { } target) end = new("target", target.Position, target.Rotation, target.HitboxRadius);
-            shot.Add(Stopwatch.GetTimestamp(), camera, new("player", player.Position, player.Rotation, player.HitboxRadius), end, ReadEffect(trial.EffectPath));
+            // The place it was played for: the ruler measures there, not at a character far below (R3k).
+            shot.Add(Stopwatch.GetTimestamp(), camera, new("player", PlaceOf(player.Position), player.Rotation, player.HitboxRadius), end, ReadEffect(trial.EffectPath));
         }
         catch (Exception error)
         {

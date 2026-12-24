@@ -24,6 +24,10 @@ public sealed partial class Plugin
     private long previewReadTicks;
     private string previewCameraNotice = "";
 
+    // R3k: a batch puts an effect at the height it was tried at, without moving the character.
+    private float batchLift;
+    private Vector3 PlaceOf(Vector3 player) => BatchActive ? player with { Y = player.Y + batchLift } : player;
+
     private readonly record struct FoVLimits(float Minimum, float Maximum);
 
     private void FindCammy()
@@ -88,7 +92,7 @@ public sealed partial class Plugin
             throw new InvalidOperationException(view.Free ? "这个机位是在自由镜头里记的，请打开 Cammy 自由镜头。" : "这个机位是在普通镜头里记的，请关掉 Cammy 自由镜头。");
         if (placeOnly && view.Free) { cammyPosition!.SetValue(null, corrected!.Value.Position); return; }
         // The limits hold the angle, as Cammy and the studio do; at the end the first ones come back.
-        var pose = corrected ?? view.Pose(player.Position, player.Rotation);
+        var pose = corrected ?? view.Pose(PlaceOf(player.Position), player.Rotation);
         (camera->MinFoV, camera->MaxFoV) = limits is { } l ? (l.Minimum, l.Maximum) : (pose.FoV, pose.FoV);
         camera->FoV = pose.FoV;
         if (pose.DirV < camera->DirVMin) camera->DirVMin = pose.DirV;
@@ -113,7 +117,7 @@ public sealed partial class Plugin
     }
 
     private float? ViewError(CameraView view) => verificationObjects.LocalPlayer is not { } player || screenSize.X <= 0 ? null
-        : view.Error(player.Position, player.Rotation, (int)screenSize.X, (int)screenSize.Y,
+        : view.Error(PlaceOf(player.Position), player.Rotation, (int)screenSize.X, (int)screenSize.Y,
             point => verificationGameGui.WorldToScreen(point, out var screen, out _) ? screen - screenOrigin : null);
 
     // Called for every playback the user starts, not for its rounds.
@@ -155,7 +159,7 @@ public sealed partial class Plugin
         if (cameras.Of(preset.Path) is { } view)
         {
             WrappedPresetText(FormattableString.Invariant($"机位：画面约 {view.Coverage}，每米 {view.PixelsPerMetre:0} 像素；") +
-                FormattableString.Invariant($"{(view.Free ? "自由镜头" : "普通镜头")}，离特效 {view.Reach:0} 米，{view.Taken:MM-dd HH:mm} 记下。"));
+                FormattableString.Invariant($"{(view.Free ? "自由镜头" : "普通镜头")}，离特效 {view.Reach:0} 米，{(view.Ground is { } ground ? FormattableString.Invariant($"高度 {ground:0.#}，") : "没有记高度（旧记录，按开始时角色的高度录），")}{view.Taken:MM-dd HH:mm} 记下。"));
             ImGui.SameLine();
             if (ImGui.SmallButton("清除机位"))
             {

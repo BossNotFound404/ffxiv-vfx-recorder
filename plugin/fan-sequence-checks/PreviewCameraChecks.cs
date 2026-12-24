@@ -43,6 +43,16 @@ internal static class PreviewCameraChecks
             }
             Require(view.Error(player, 1.2f, 2560, 1440, _ => null) == null, "看不到角色时不应当作对准。");
         }
+        // R3k: tried 100 m up, recorded with the character on the floor.
+        {
+            var up = new Vector3(3, 100, -7);
+            var eye = up + new Vector3(0.7f, 92, 5);
+            var view = View(eye, 0.3f, -1.559f, 0.27f, up, 0.7f);
+            var place = player with { Y = player.Y + view.Lift(player.Y) };
+            Require(view.Ground == 100 && place == up && Vector3.Distance(view.Position(place, 0.7f), eye) < 1e-3f, "应回到试播时的高度。");
+            Require(view.Lift(100.01f) == 0 && view.Lift(150) == -50 && (view with { Ground = null }).Lift(0) == 0, "高度相同或没有记过时不应移动。");
+            Require(!view.SameAs(view with { Ground = 0 }) && view.SameAs(view with { Taken = default }) && (view with { Ground = null }).Valid && !(view with { Ground = float.NaN }).Valid, "高度变了应重新记。");
+        }
         // The first batch in the game: 297.2 m up at 11.73 degrees showed 61.1 m.
         var far = View(player + new Vector3(0, 297.2466f, 0), 0, -1.559f, 0.204808518f, player, 0);
         Require(Math.Abs(far.MetresHigh - 61.1) < 0.1 && far.Coverage.StartsWith("108.6×61.1") && Math.Abs(far.PixelsPerMetre - 23.6) < 0.1, "画面大小换算错误：" + far.Coverage);
@@ -167,7 +177,13 @@ internal static class PreviewCameraChecks
         store.Set("b.avfx", At(75));
         store.Set("a.avfx", null);
         store = new PreviewCameras(folder);
-        Require(store.Of("a.avfx") == null && store.Of("b.avfx") is { } kept && kept.SameAs(At(75)) && kept.Points.Length == 5 && !File.Exists(file + ".tmp"), "重新读取后应一致。");
+        Require(store.Of("a.avfx") == null && store.Of("b.avfx") is { } kept && kept.SameAs(At(75)) && kept.Ground == 0 && kept.Points.Length == 5 && !File.Exists(file + ".tmp"), "重新读取后应一致。");
+        // Views from before R3k have no height.
+        var older = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!;
+        older["cameras"]!["b.avfx"]!.AsObject().Remove("ground");
+        File.WriteAllText(file, older.ToJsonString());
+        store = new PreviewCameras(folder);
+        Require(store.Of("b.avfx") is { Ground: null }, "旧的机位记录应能读取。");
         store.Set("bad.avfx", At(60) with { FoV = float.NaN });
         Require(store.Of("bad.avfx") == null, "不正常的数值不应保存。");
         File.WriteAllText(file, "{ broken");

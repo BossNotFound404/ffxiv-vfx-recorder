@@ -258,7 +258,7 @@ public sealed partial class Plugin
             editor.Play(part.Path, PresetSpawn.Ground);
             var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
             if (added.Count == 0) throw new InvalidOperationException($"VFXEditor 没有放出部件 {part.Path}，整套不完整。请点「停止」清掉其余部件。");
-            var (position, turn) = part.Place(player.Position, player.Rotation);
+            var (position, turn) = part.Place(PlaceOf(player.Position), player.Rotation);
             foreach (var s in added)
             {
                 ownSpawns.Add(s.Key);
@@ -303,7 +303,9 @@ public sealed partial class Plugin
         foreach (var s in added)
         {
             ownSpawns.Add(s.Key);
-            if (spawn == PresetSpawn.Ground && size != EffectScale.One) editor.Resize(s.Key, size);
+            if (spawn == PresetSpawn.Ground && BatchActive && batchLift != 0 && verificationObjects.LocalPlayer is { } player)
+                editor.Arrange(s.Key, PlaceOf(player.Position), player.Rotation, size);
+            else if (spawn == PresetSpawn.Ground && size != EffectScale.One) editor.Resize(s.Key, size);
             OpenFade(editor, s.Key, path);
         }
         playNotice = "";

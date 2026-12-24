@@ -254,7 +254,7 @@ public sealed partial class Plugin
     private VerifyScene ReadVerifyScene()
     {
         var player = verificationObjects.LocalPlayer ?? throw new InvalidOperationException("读取不到当前角色，请等登录完成。");
-        Vector3 center = player.Position + Vector3.UnitY;
+        Vector3 center = PlaceOf(player.Position) + Vector3.UnitY;
         var anchors = new List<CameraAnchor>();
         foreach (var offset in new[] { Vector3.Zero, Vector3.UnitX, -Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ, -Vector3.UnitZ })
         {

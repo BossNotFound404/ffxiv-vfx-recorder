@@ -69,13 +69,19 @@ public sealed partial class Plugin
         if (items.Length == 0) throw new InvalidOperationException("请至少勾选一个可以录的预设。");
         var scene = ReadBatchScene();
         var own = batchUsesViews ? items.Select(i => (i.Name, View: previewCameras?.Of(i.Path))).Where(i => i.View != null).ToArray() : [];
-        (batchAims, batchCamera) = (false, null);
+        (batchAims, batchCamera, batchLift) = (false, null, 0);
         if (own.Length > 0)
         {
             var now = ReadView(out string problem) ?? throw new InvalidOperationException(problem);
             if (own.Where(i => i.View!.Free != now.Free).Select(i => i.Name).ToArray() is { Length: > 0 } other)
                 throw new InvalidOperationException((now.Free ? "这些特效的机位是在普通镜头里记的，现在开着自由镜头：" : "这些特效的机位是在自由镜头里记的，请先打开 Cammy 自由镜头：") +
                     string.Join("、", other.Take(5)) + (other.Length > 5 ? $" 等 {other.Length} 个" : "") + "。也可以重新试播，或取消「用各自记下的机位」。");
+            // Only what is placed in the scene, seen by the free camera, can be put at another height than the character's.
+            if (items.Where(i => previewCameras?.Of(i.Path) is { } view && view.Lift(scene.Position.Y) != 0 &&
+                    !(view.Free && canArrange && SpawnFor(presets.First(p => p.Path == i.Path)) == PresetSpawn.Ground))
+                .Select(i => FormattableString.Invariant($"{i.Name}（高度 {previewCameras!.Of(i.Path)!.Ground:0.#}）")).ToArray() is { Length: > 0 } high)
+                throw new InvalidOperationException("这些特效试播时角色的高度和现在不一样，不能自动调整，请先把角色调到那个高度：" + string.Join("、", high.Take(5)) +
+                    (high.Length > 5 ? $" 等 {high.Length} 个" : "") + "。用自由镜头试播的「脚下」特效不受这个限制。");
             (batchAims, batchCamera) = (true, (now, ReadFoVLimits() ?? throw new InvalidOperationException("读不到镜头的焦距。")));
         }
         batchScene = scene;
@@ -169,6 +175,7 @@ public sealed partial class Plugin
                     var preset = library.Presets.FirstOrDefault(p => p.Path == item.Path) ?? throw new InvalidOperationException("预设库里已经没有这个预设。");
                     (stopped, cut, started, aimed) = (null, false, false, false);
                     replays = retakes = 0;
+                    plugin.batchLift = plugin.batchAims && plugin.batchScene is { } start ? ViewOf(item).Lift(start.Position.Y) : 0;
                     library.Select(preset.Path);
                     plugin.SyncPresetSelection(library, preset.Group);
                     Interlocked.Exchange(ref plugin.verificationRefresh, 1);
@@ -222,10 +229,10 @@ public sealed partial class Plugin
         {
             var view = ViewOf(item);
             var player = plugin.verificationObjects.LocalPlayer ?? throw new InvalidOperationException("读取不到当前角色。");
-            aim = new(view.Pose(player.Position, player.Rotation), view.Free, Now);
+            aim = new(view.Pose(plugin.PlaceOf(player.Position), player.Rotation), view.Free, Now);
             aimLogged = 0;
             plugin.PutView(view);
-            plugin.log.Information("Batch camera for {Name}: wrote {Pose}", item.Name, aim.Command.ToString());
+            plugin.log.Information("Batch camera for {Name}: wrote {Pose}, effect {Lift} m above the character", item.Name, aim.Command.ToString(), plugin.batchLift);
         }
 
         private BatchPoll PollAim(BatchItem item)
@@ -364,6 +371,7 @@ public sealed partial class Plugin
         public void Abort(BatchStep step)
         {
             aimed = false;
+            plugin.batchLift = 0;
             plugin.verifyAfterStop = null;
             Interlocked.Exchange(ref plugin.verificationStartPath, null);
             Interlocked.Exchange(ref plugin.genericStart, 0);
@@ -390,7 +398,7 @@ public sealed partial class Plugin
         if (batch is { } queue) { DrawBatchRun(queue); return; }
         if (presetLibrary is not { } library) { WrappedPresetText(presetNotice); return; }
         WrappedPresetText("先试播，调好镜头，再决定勾不勾。每个特效会记住最后一次播放时的镜头，批量录制时自动摆回去。");
-        WrappedPresetText("开始后不要动镜头和角色，机位会跟着角色的高度走。有地面贴花的在高度 0 录；下半部分会被地面挡住的，先把角色抬高，单独录一批。没有记过机位的，用开始时的镜头。");
+        WrappedPresetText("开始后不要动镜头和角色。角色的高度也会记下：下半部分会被地面挡住的，把角色抬高再试播，录制时特效会自动放回那个高度。有地面贴花的在高度 0 试播。没有记过机位的，用开始时的镜头。");
         if (!library.Groups.Contains(batchGroup)) batchGroup = library.Groups[0];
         ImGui.SetNextItemWidth(260);
         if (ImGui.BeginCombo("分组###batchGroup", VisiblePresetLabel(batchGroup)))

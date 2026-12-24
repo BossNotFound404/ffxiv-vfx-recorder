@@ -42,7 +42,7 @@ public sealed partial class Plugin
     {
         var actor = spawn == PresetSpawn.Target ? targets.Target : verificationObjects.LocalPlayer;
         if (actor == null || actor.Address == 0) return null;
-        if (spawn == PresetSpawn.Ground) return actor.Position;
+        if (spawn == PresetSpawn.Ground) return PlaceOf(actor.Position);
         var model = ((ActorObject*)actor.Address)->DrawObject;
         return model == null ? actor.Position : (Vector3)model->Position;
     }
