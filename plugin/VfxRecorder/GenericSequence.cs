@@ -582,20 +582,72 @@ internal static class GenericSequence
     // recording's raw frames in one folder. Lossless and resumable.
     internal static string CompactProgressPath(string folder) => Path.Combine(folder, "compact-raw.progress.json");
 
-    internal static async Task<string> CompactFolderAsync(FileInfo? assembly, string folder, CancellationToken cancellation)
+    internal sealed record SpaceItem(int Count, long Bytes);
+    internal sealed record Space(SpaceItem Verification, SpaceItem Diagnostics, SpaceItem Archives, SpaceItem Loose, int Unreadable);
+
+    private static async Task<(int ExitCode, string Output, string Error)> RunFolderToolAsync(FileInfo? assembly, string operation,
+        TimeSpan limit, CancellationToken cancellation, params string[] args)
     {
         string exe = FanSequenceExporter.ToolPath(assembly);
         Require(File.Exists(exe), "缺少全画幅整理工具 FanExport。");
         var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe)!, UseShellExecute = false,
             CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
             StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8 };
-        foreach (string arg in new[] { "--compact-folder", folder, "--progress", CompactProgressPath(folder) }) start.ArgumentList.Add(arg);
-        (int ExitCode, string Output, string Error) run;
-        try { run = await FanSequenceExporter.RunToolForResultAsync(start, "旧录制压缩", cancellation, TimeSpan.FromHours(12)).ConfigureAwait(false); }
-        finally { TryDelete(CompactProgressPath(folder)); TryDelete(CompactProgressPath(folder) + ".tmp"); }
+        foreach (string arg in args) start.ArgumentList.Add(arg);
+        return await FanSequenceExporter.RunToolForResultAsync(start, operation, cancellation, limit).ConfigureAwait(false);
+    }
+
+    private static string LastLine((int ExitCode, string Output, string Error) run, string failure)
+    {
         if (run.ExitCode != 0)
-            throw new InvalidDataException("旧录制压缩未完成，未压缩的录制保持原样。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
-        string line = run.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? "";
+            throw new InvalidDataException(failure + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        return run.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? "";
+    }
+
+    internal static async Task<Space> ScanSpaceAsync(FileInfo? assembly, string folder, CancellationToken cancellation) =>
+        ReadSpace(LastLine(await RunFolderToolAsync(assembly, "读取占用", TimeSpan.FromMinutes(5), cancellation,
+            "--scan-space", folder).ConfigureAwait(false), ""));
+
+    internal static Space ReadSpace(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        Require(ReadString(root, "schema") == "vfx-recorder-space-v1", "整理工具和插件版本不一致，请把插件文件夹完整换成同一个包。");
+        SpaceItem Item(string name) => new(ReadInt(root.GetProperty(name), "count"), Long(root.GetProperty(name), "bytes"));
+        return new(Item("verification"), Item("diagnostics"), Item("archives"), Item("loose"), ReadInt(root, "unreadable"));
+    }
+
+    internal static async Task<string> CleanSpaceAsync(FileInfo? assembly, string folder, bool frames, bool pictures, CancellationToken cancellation)
+    {
+        string what = string.Join(",", new[] { frames ? "verification" : null, pictures ? "diagnostics" : null }.Where(k => k != null));
+        Require(what.Length > 0, "没有选择要清理的内容。");
+        try
+        {
+            return CleanText(LastLine(await RunFolderToolAsync(assembly, "清理空间", TimeSpan.FromHours(12), cancellation,
+                "--clean-space", folder, "--what", what, "--progress", CompactProgressPath(folder)).ConfigureAwait(false), ""));
+        }
+        finally { TryDelete(CompactProgressPath(folder)); TryDelete(CompactProgressPath(folder) + ".tmp"); }
+    }
+
+    internal static string CleanText(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var r = doc.RootElement;
+        int frames = ReadInt(r, "verification"), pictures = ReadInt(r, "diagnostics"), failed = ReadInt(r, "failed");
+        return $"已释放 {Megabytes(Long(r, "freedBytes"))}。" + (frames > 0 ? $"删掉验证单帧 {frames} 组。" : "") +
+            (pictures > 0 ? $"{pictures} 次录制去掉了参考画面。" : "") +
+            (failed > 0 ? $"有 {failed} 项没有清理，保持原样（可能正被其他程序占用，或文件不完整）。" : "");
+    }
+
+    internal static async Task<string> CompactFolderAsync(FileInfo? assembly, string folder, CancellationToken cancellation)
+    {
+        string line;
+        try
+        {
+            line = LastLine(await RunFolderToolAsync(assembly, "旧录制压缩", TimeSpan.FromHours(12), cancellation,
+                "--compact-folder", folder, "--progress", CompactProgressPath(folder)).ConfigureAwait(false), "旧录制压缩未完成，未压缩的录制保持原样。");
+        }
+        finally { TryDelete(CompactProgressPath(folder)); TryDelete(CompactProgressPath(folder) + ".tmp"); }
         using var doc = JsonDocument.Parse(line);
         var r = doc.RootElement;
         int packed = ReadInt(r, "packed"), resumed = ReadInt(r, "resumed"), skipped = ReadInt(r, "skipped");

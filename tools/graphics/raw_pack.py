@@ -20,6 +20,9 @@ time); any interruption after it leaves a verified archive, and the next run
 simply finishes deleting. Readers prefer an original file when it exists and
 otherwise read the archive, so every intermediate state stays exportable.
 
+The reference pictures can be taken out of an archive later (``drop_diagnostics``); its table
+then says ``diagnosticsRemoved``. The index stays as it was recorded and exports are the same.
+
 R9f: packing, unpacking and deleting one recording exclude each other, also
 between programs (two game clients, or the plugin and a command line).
 """
@@ -46,6 +49,7 @@ RECORDING_SCHEMAS = ("generic-native-operation-sequence-v1", "fan-native-operati
                      "tower-native-operation-sequence-v1")
 FRAME = re.compile(r"(?P<index>.+\.json)\.frame-(?P<n>\d+)\.(?:fanop|fanref|fanstage)")
 HEADER_BYTES = 32
+DIAGNOSTIC = (".fanref", ".fanstage")   # read by compare_reference.py only
 
 
 class RawDataDeleted(ValueError):
@@ -122,7 +126,11 @@ def _encode(data):
 
 
 def _decode(blob, size):
-    return _unshuffle(zlib.decompress(blob), size)
+    try:
+        data = zlib.decompress(blob)
+    except zlib.error as error:
+        raise ValueError(f"Archived frame is damaged: {error}") from None
+    return _unshuffle(data, size)
 
 
 def _read_table(path):
@@ -267,6 +275,8 @@ def _progress(callback, phase, done, total):
 def _verify_archive(index, archive, names, index_sha, callback=None, phase="verify"):
     table = _read_table(archive)
     entries = {e["file"]: e for e in table["frames"]}
+    if table.get("diagnosticsRemoved") is True:
+        names = [(name, size) for name, size in names if not name.endswith(DIAGNOSTIC)]
     if table.get("index") != index.name or table.get("indexSha256") != index_sha or len(entries) != len(names):
         raise ValueError(f"The archive does not belong to this recording index: {archive.name}")
     with archive.open("rb") as f:
@@ -394,6 +404,8 @@ def unpack(index, callback=None):
             raise ValueError(f"No archive and {len(missing)} frames are missing.")
         return {"frames": len(names), "restored": 0}
     entries = _verify_archive(index, archive, names, index_sha, callback)
+    if len(entries) != len(names):
+        raise ValueError("这次录制的核对用参考画面已经清理，不能再解压成单独的文件。重新导出不受影响。")
     restored = 0
     with archive.open("rb") as f:
         for done, (name, size) in enumerate(names, 1):
@@ -466,6 +478,64 @@ def delete_raw(index, expected_sha256=None):
             marker.unlink(missing_ok=True)
         raise OSError(f"有 {len(failed)} 个原始数据文件没能删除，可能正被其他程序占用：{failed[0]}")
     return {"frames": len(names), "freedBytes": freed}
+
+
+def diagnostic_bytes(archive):
+    """What the reference pictures take in this archive, with an unfinished copy of it."""
+    partial = archive.with_name(archive.name + ".partial")
+    return sum(e["length"] for e in _read_table(archive)["frames"] if e["file"].endswith(DIAGNOSTIC)) + \
+        (partial.stat().st_size if partial.exists() else 0)
+
+
+@_alone
+def drop_diagnostics(index):
+    """Take the reference pictures out of the archive of ``index``; returns the bytes freed.
+
+    The frames are copied as they are into a new archive, which is read back in full and checked
+    before it takes the place of the old one: until then the old one is complete.
+    """
+    index = Path(index).resolve(strict=True)
+    archive = pack_path(index)
+    partial = archive.with_name(archive.name + ".partial")
+    freed = 0
+    if partial.exists():
+        freed = partial.stat().st_size
+        partial.unlink()
+    table = _read_table(archive)
+    kept = [e for e in table["frames"] if not e["file"].endswith(DIAGNOSTIC)]
+    if len(kept) == len(table["frames"]):
+        return freed
+    names, index_sha = _frames(index)
+    if any((index.parent / name).exists() for name, _ in names):
+        raise ValueError("这次录制还没有压缩完，请先压缩旧录制。")
+    before, needed = archive.stat().st_size, sum(e["length"] for e in kept)
+    if shutil.disk_usage(index.parent).free < needed + (256 << 20):
+        raise ValueError(f"磁盘剩余空间不足（需要约 {(needed >> 20) + 256} MB）。")
+    small = {**table, "diagnosticsRemoved": True, "frames": []}
+    try:
+        with archive.open("rb") as source, partial.open("wb") as out:
+            out.write(MAGIC)
+            for entry in kept:
+                source.seek(entry["offset"])
+                blob = source.read(entry["length"])
+                small["frames"].append({**entry, "offset": out.tell()})
+                out.write(blob)
+            body = json.dumps(small, separators=(",", ":")).encode()
+            offset = out.tell()
+            out.write(body)
+            out.write(TAIL.pack(offset, len(body), END))
+            out.flush()
+            os.fsync(out.fileno())
+        _verify_archive(index, partial, names, index_sha)
+        after = partial.stat().st_size
+        os.replace(partial, archive)
+    except BaseException:
+        try:
+            partial.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    return freed + before - after
 
 
 def compact_folder(folder, callback=None, log=print):

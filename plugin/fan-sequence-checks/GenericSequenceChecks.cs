@@ -170,6 +170,12 @@ internal static class GenericSequenceChecks
             "压缩结果说明错误。");
         Require(Note("{\"rawArchive\":{\"error\":\"disk\"}}").Contains("原文件保持不变"), "压缩失败说明错误。");
         Require(Note("{\"rawArchive\":{\"deleted\":true,\"freedBytes\":1048576}}").Contains("无法再重新导出"), "删除说明错误。");
+        // What the capture folder takes, and what cleaning it did.
+        var space = GenericSequence.ReadSpace("{\"schema\":\"vfx-recorder-space-v1\",\"verification\":{\"count\":2,\"bytes\":5}," +
+            "\"diagnostics\":{\"count\":3,\"bytes\":5368709120},\"archives\":{\"count\":4,\"bytes\":7},\"loose\":{\"count\":0,\"bytes\":0},\"unreadable\":1}");
+        Require(space == new GenericSequence.Space(new(2, 5), new(3, 5368709120), new(4, 7), new(0, 0), 1), "占用情况解析错误。");
+        string cleaned = GenericSequence.CleanText("{\"freedBytes\":1288490188,\"verification\":0,\"diagnostics\":3,\"failed\":1}");
+        Require(cleaned.Contains("1.20 GB") && !cleaned.Contains("单帧") && cleaned.Contains("3 次录制") && cleaned.Contains("1 项没有清理"), "清理结果说明错误。");
 
         ManyCandidates(directory);
         ExportListStates();

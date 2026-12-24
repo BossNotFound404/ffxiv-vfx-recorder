@@ -123,6 +123,7 @@ public sealed partial class Plugin
             $" · 补导出格式：{string.Join("、", formats.Select(GenericSequence.FormatName))}（在「设置」里选）");
         if (reexportNotice.Length > 0) WrappedPresetText(reexportNotice);
         DrawSoundBatch(list, busy);
+        DrawSpace();
         ImGui.Separator();
 
         if (pending.Count > 0)
@@ -138,8 +139,6 @@ public sealed partial class Plugin
             if (!ImGui.CollapsingHeader($"{GroupLabel(group.Key)}（{group.Count()}）###lib{group.Key}")) continue;
             foreach (var entry in group) DrawLibraryRow(entry, formats, busy);
         }
-        ImGui.Spacing();
-        DrawCompactRecordings();
     }
 
     private void DrawLibraryRow(GenericSequence.ExportEntry entry, string[] formats, bool busy)

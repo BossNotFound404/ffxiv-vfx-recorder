@@ -625,6 +625,9 @@ def main():
     action.add_argument("--raw", choices=("pack", "unpack", "delete"),
                         help="only archive, restore or delete the raw frames of --index")
     action.add_argument("--compact-folder", type=Path, help="archive the raw frames of every finished recording here")
+    action.add_argument("--scan-space", type=Path, metavar="CAPTURE_DIR",
+                        help="0.8: what this folder holds that no export needs, as JSON")
+    action.add_argument("--clean-space", type=Path, metavar="CAPTURE_DIR", help="0.8: remove what --what names")
     action.add_argument("--add-formats", type=Path, metavar="EXPORT_DIR",
                         help="0.7: export --formats again from the raw data of --index into this existing export folder")
     action.add_argument("--scan-exports", type=Path, metavar="CAPTURE_DIR",
@@ -642,6 +645,7 @@ def main():
     cli.add_argument("--preview", action="store_true",
                      help="S9: also write the brightest frame as a transparent preview PNG (generic recordings)")
     cli.add_argument("--still-size", type=int, default=0, help="0.8: with --still, longest edge in pixels (0: as recorded)")
+    cli.add_argument("--what", default="", help="0.8: with --clean-space, verification and/or diagnostics (comma-separated)")
     cli.add_argument("--formats", default="exr",
                      help="0.7: comma-separated exr,h264,prores (generic recordings; default exr)")
     cli.add_argument("--ffmpeg", help="0.7: ffmpeg.exe path or folder (default: search PATH and common folders)")
@@ -667,7 +671,8 @@ def main():
         cli.error("Review and raw-frame trim require --paced-operations.")
     if args.review and (args.approved_review or args.first is not None or args.last is not None):
         cli.error("Apply --first or --last when exporting with --out.")
-    if not (args.compact_folder or args.scan_exports or args.find_ffmpeg or args.verify_export) and args.index is None:
+    if not (args.compact_folder or args.scan_exports or args.find_ffmpeg or args.verify_export or
+            args.scan_space or args.clean_space) and args.index is None:
         cli.error("--index is required.")
     try:
         formats = video_layers.parse_formats(args.formats)
@@ -703,6 +708,13 @@ def main():
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             cli.exit(1, f"未能导出静态图。{exc}\n")
         return
+    if args.scan_space:
+        import space
+        try:
+            print(json.dumps(space.scan(args.scan_space), ensure_ascii=False))
+        except OSError as exc:
+            cli.exit(1, f"无法读取采集目录。{exc}\n")
+        return
     progress = ProgressFile(args.progress)
     atexit.register(progress.close)  # also runs on cli.exit()
     if args.add_formats:
@@ -716,6 +728,13 @@ def main():
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             cli.exit(1, f"未能重新导出，原导出目录已恢复为补导出之前的状态。{exc}\n")
         print(json.dumps(summary, ensure_ascii=False))
+        return
+    if args.clean_space:
+        import space
+        try:
+            print(json.dumps(space.clean(args.clean_space, [k for k in args.what.split(",") if k], progress), ensure_ascii=False))
+        except (OSError, ValueError) as exc:
+            cli.exit(1, f"清理没有完成，录制和成品都没有受影响。{exc}\n")
         return
     if args.compact_folder or args.raw:
         try:

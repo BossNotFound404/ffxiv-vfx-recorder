@@ -484,85 +484,13 @@ public sealed partial class Plugin
         catch (Exception e) { (folder, problem) = ("", ShortBurstFailure(e)); return false; }
     }
 
-    private Task<string>? compactTask;
-    private CancellationTokenSource? compactStop;
     // Folder work that must not overlap a recording or another export (S8, astra I05).
     private bool FolderWorkBusy => soundTask is { IsCompleted: false } || reexportTask is { IsCompleted: false } || verifyTask is { IsCompleted: false } ||
         compactTask is { IsCompleted: false };
-    private string compactNotice = "";
-    private bool compactConfirm;
-    private string? compactFolder;
-    private GenericSequence.Progress? compactProgress;
-    private long compactReadTicks;
-
-    // 0.6: archive raw frames of recordings made before 0.6 (lossless, resumable, reversible).
-    private void DrawCompactRecordings()
-    {
-        ImGui.Separator();
-        ImGui.TextUnformatted("整理旧录制");
-        if (compactTask is { } task)
-        {
-            if (!task.IsCompleted)
-            {
-                if (compactFolder is { } folder && Environment.TickCount64 - compactReadTicks > 250)
-                {
-                    compactReadTicks = Environment.TickCount64;
-                    compactProgress = GenericSequence.ReadProgress(GenericSequence.CompactProgressPath(folder)) ?? compactProgress;
-                }
-                var p = compactProgress;
-                ImGui.ProgressBar(p is { Total: > 0 } ? Math.Clamp(p.Done / (float)p.Total, 0, 1) : 0, new System.Numerics.Vector2(-1, 0),
-                    p is { Total: > 0 } ? $"录制 {p.Phase.Split(' ')[0]} · {p.Done}/{p.Total}" : "");
-                WrappedPresetText("正在无损压缩旧录制的原始数据，压缩完才能录制。可以随时停止或关闭游戏，下次会从中断处继续，不会丢失数据。");
-                ImGui.BeginDisabled(compactStop is not { IsCancellationRequested: false });
-                if (ImGui.SmallButton(compactStop is { IsCancellationRequested: true } ? "正在停止……###compactStop" : "停止压缩###compactStop")) compactStop?.Cancel();
-                ImGui.EndDisabled();
-                return;
-            }
-        }
-        WrappedPresetText("把采集目录里已有录制的原始帧无损压缩（约为原来的 30%），之后仍可重新导出。" +
-            "每次录制先完整写入并逐帧核对，通过后才删除原文件；中途中断不会丢数据。");
-        if (compactNotice.Length > 0) WrappedPresetText(compactNotice);
-        ImGui.BeginDisabled(IsBusy());
-        if (!compactConfirm)
-        {
-            if (ImGui.SmallButton("压缩旧录制的原始数据……")) compactConfirm = true;
-        }
-        else
-        {
-            if (ImGui.SmallButton("确认开始压缩"))
-            {
-                compactConfirm = false;
-                compactNotice = "";
-                if (CaptureFolder(out string folder, out compactNotice))
-                {
-                    compactFolder = folder;
-                    var assembly = pi.AssemblyLocation;
-                    var stop = compactStop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                    compactTask = Task.Run(() => GenericSequence.CompactFolderAsync(assembly, folder, stop.Token));
-                }
-            }
-            ImGui.SameLine();
-            if (ImGui.SmallButton("取消")) compactConfirm = false;
-        }
-        ImGui.EndDisabled();
-    }
 
     private bool UpdateGenericTrial()
     {
-        if (compactTask is { IsCompleted: true } compacted)
-        {
-            try { compactNotice = compacted.GetAwaiter().GetResult(); }
-            catch (Exception e)
-            {
-                bool stopped = compactStop is { IsCancellationRequested: true };
-                compactNotice = lifetime.IsCancellationRequested ? "" : stopped ? "已停止。压缩好的保留，其余保持原样，下次会接着压缩。" : ShortBurstFailure(e);
-                if (!stopped) log.Warning(e, "Raw compaction failed");
-            }
-            compactStop?.Dispose();
-            compactStop = null;
-            compactTask = null;
-            compactProgress = null;
-        }
+        FinishFolderWork();
         if (genericTrial is { } trial)
         {
             if (Interlocked.Exchange(ref genericCancel, 0) != 0 && !trial.Stop.IsCancellationRequested) trial.Stop.Cancel();
