@@ -15,7 +15,7 @@ internal sealed partial class GameSounds : ISoundSource, IDisposable
 {
     private readonly GameData game;
     private static readonly object Sync = new();
-    private static Dictionary<string, List<(string, SoundCue[])>>? index;
+    private static Dictionary<string, List<AnimationUse>>? index;
     private static readonly Dictionary<string, SoundScene[]> areas = [];
 
     internal GameSounds(string sqpack) =>
@@ -25,7 +25,7 @@ internal sealed partial class GameSounds : ISoundSource, IDisposable
 
     public byte[]? Data(string path) => game.FileExists(path) ? game.GetFile(path)?.Data : null;
 
-    public IReadOnlyList<(string Animation, SoundCue[] Cues)> Animations(string effect)
+    public IReadOnlyList<AnimationUse> Animations(string effect)
     {
         lock (Sync) index ??= Build();
         return index.TryGetValue(effect.ToLowerInvariant(), out var found) ? found : [];
@@ -82,10 +82,10 @@ internal sealed partial class GameSounds : ISoundSource, IDisposable
     [GeneratedRegex(@"^sg[a-z]{2}_[a-z0-9]{4}_|\.sgb$")]
     private static partial Regex SceneShort();
 
-    private Dictionary<string, List<(string, SoundCue[])>> Build()
+    private Dictionary<string, List<AnimationUse>> Build()
     {
         const string slot = "[SKL_ID]";
-        var found = new Dictionary<string, List<(string, SoundCue[])>>(StringComparer.Ordinal);
+        var found = new Dictionary<string, List<AnimationUse>>(StringComparer.Ordinal);
         var skeletons = game.GetExcelSheet<ModelChara>()!.Where(m => m.Type is 2 or 3).Select(m => $"{(m.Type == 2 ? 'd' : 'm')}{m.Model:D4}").Distinct().ToArray();
         foreach (string key in game.GetExcelSheet<ActionTimeline>()!.Select(a => a.Key.ExtractText()).Where(k => k.Length > 0).Distinct())
             foreach (string skeleton in key.Contains(slot) ? skeletons : [""])
@@ -98,7 +98,7 @@ internal sealed partial class GameSounds : ISoundSource, IDisposable
                 foreach (var effect in played.DistinctBy(p => p.Path))
                 {
                     if (!found.TryGetValue(effect.Path, out var uses)) found[effect.Path] = uses = [];
-                    if (uses.Count < 64) uses.Add((name[(name.LastIndexOf('/') + 1)..], effect.Cues));
+                    if (uses.Count < 64) uses.Add(new(name[(name.LastIndexOf('/') + 1)..], effect.Cues, played.Where(p => p.Path != effect.Path).Select(p => (p.Path, p.At - effect.At)).ToArray()));
                 }
             }
         return found;

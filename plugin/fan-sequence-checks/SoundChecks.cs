@@ -89,11 +89,11 @@ internal static class SoundChecks
     private sealed class Files : ISoundSource
     {
         internal readonly Dictionary<string, byte[]> All = [];
-        internal readonly List<(string, SoundCue[])> Uses = [];
+        internal readonly List<AnimationUse> Uses = [];
         internal readonly List<SoundScene> Places = [];
         public IReadOnlyList<SoundScene> Scenes(string effect) => Places;
         public byte[]? Data(string path) => All.GetValueOrDefault(path);
-        public IReadOnlyList<(string Animation, SoundCue[] Cues)> Animations(string effect) => Uses;
+        public IReadOnlyList<AnimationUse> Animations(string effect) => Uses;
     }
 
     internal static void Run(string directory)
@@ -143,11 +143,11 @@ internal static class SoundChecks
         var files = new Files();
         files.All["vfx/x.avfx"] = Effect();
         files.All["sound/vfx/a.scd"] = files.All["sound/vfx/b.scd"] = files.All["sound/one.scd"] = files.All["sound/two.scd"] = Sound(1, 1, (Track(), Audio(level)));
-        files.Uses.Add(("sp01", [new("sound/one.scd", 0, 0.1), new("sound/vfx/b.scd", 0, 0.605)]));
-        files.Uses.Add(("sp02", [new("sound/one.scd", 0, 0.1), new("sound/vfx/b.scd", 0, 0.605)]));
+        files.Uses.Add(new("sp01", [new("sound/one.scd", 0, 0.1), new("sound/vfx/b.scd", 0, 0.605)], []));
+        files.Uses.Add(new("sp02", [new("sound/one.scd", 0, 0.1), new("sound/vfx/b.scd", 0, 0.605)], []));
         var (plan, note) = SoundExport.Plan(["vfx/x.avfx"], files);
         Check(plan.Count == 3 && note == null && plan.All(p => p.Choice == 0), "the same sound is taken once");
-        files.Uses.Add(("sp03", [new("sound/two.scd", 0, 0)]));
+        files.Uses.Add(new("sp03", [new("sound/two.scd", 0, 0)], []));
         (plan, note) = SoundExport.Plan(["vfx/x.avfx"], files);
         Check(plan.Count(p => p.Choice == 1) == 1 && plan.Count(p => p.Choice == 2) == 1 && note!.Contains("2 个动作"), "actions that sound different");
         string take = Directory.CreateDirectory(Path.Combine(directory, "sound-take")).FullName;
@@ -166,8 +166,17 @@ internal static class SoundChecks
         files.All["vfx/none.avfx"] = Block("AVFX", Field("Ver", 1), Field("x", 2));
         string silent = Directory.CreateDirectory(Path.Combine(directory, "sound-silent")).FullName;
         Check(SoundExport.Write(silent, "x", ["vfx/none.avfx"], files, default) is { Files: 0, Note.Length: > 0 } && Directory.GetFileSystemEntries(silent).Length == 0, "an effect without sounds");
-        for (int i = 0; i < 6; i++) files.Uses.Add(($"many{i}", [new("sound/one.scd", i, 0)]));
+        for (int i = 0; i < 6; i++) files.Uses.Add(new($"many{i}", [new("sound/one.scd", i, 0)], []));
         Check(SoundExport.Plan(["vfx/none.avfx"], files) is { Sounds.Count: 0, Note.Length: > 0 }, "too many actions");
+
+        // Another effect of the animation carries the sound: on for an effect without any, else only offered.
+        files.Uses.Clear();
+        files.Uses.Add(new("sp04", [], [("vfx/x.avfx", 0.5), ("vfx/gone.avfx", 0)]));
+        (plan, note) = SoundExport.Plan(["vfx/none.avfx"], files);
+        Check(note == null && plan.Select(p => (p.Cue.File, p.Cue.Start, p.Beside)).SequenceEqual([("sound/vfx/a.scd", 0.6, false), ("sound/vfx/b.scd", 1.1, false)]), "the sound of an effect beside it");
+        files.Uses[0] = new("sp04", [new("sound/one.scd", 0, 0)], [("vfx/x.avfx", 0.5)]);
+        (plan, note) = SoundExport.Plan(["vfx/none.avfx"], files);
+        Check(plan.Select(p => p.Beside).SequenceEqual([false, true, true]) && note!.Contains("默认关闭"), "more sounds beside its own");
 
         // Scenes: 1 and 2 come together, 3 replaces them; sound 11 goes round, 14 is in no stage.
         static StageCommand C(uint id, StageAction action, int frame = 0, double fade = 0) => new(id, action, frame, fade);

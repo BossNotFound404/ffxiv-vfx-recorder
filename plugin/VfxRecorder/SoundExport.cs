@@ -9,8 +9,8 @@ namespace VfxRecorder;
 internal interface ISoundSource
 {
     byte[]? Data(string path);
-    // The animations that play an effect: their names, and the sounds they play themselves.
-    IReadOnlyList<(string Animation, SoundCue[] Cues)> Animations(string effect);
+    // The animations that play an effect.
+    IReadOnlyList<AnimationUse> Animations(string effect);
     // The scenes that an effect is placed in.
     IReadOnlyList<SoundScene> Scenes(string effect);
 }
@@ -28,7 +28,8 @@ internal static partial class SoundExport
 
     // Choice 0 always plays; from 1 on they are the ways different actions sound, of which one is right.
     // Later: heard when the effect goes away or changes; where that is, only the editor knows.
-    internal sealed record Planned(SoundCue Cue, int Choice, string From, bool Later = false);
+    // Beside: named by another effect of the same animation, while this one is not silent itself.
+    internal sealed record Planned(SoundCue Cue, int Choice, string From, bool Later = false, bool Beside = false);
 
     internal static (List<Planned> Sounds, string? Note) Plan(IReadOnlyList<string> effects, ISoundSource source)
     {
@@ -55,6 +56,7 @@ internal static partial class SoundExport
                     foreach (var cue in ways[i].First().Cues) Add(cue, ways.Count == 1 ? 0 : i + 1, "动作 " + ways[i].First().Animation);
             if (ways.Count is > 1 and <= MaxChoices) note = $"有 {ways.Count} 个动作用这个特效，声音不同，都导出了。AE 里默认只开第一种，请听一下再选。";
         }
+        if (effects.Count == 1) note = AddBeside(effects[0], source, found, note);
         var scenes = SceneSound.Of(effects, source.Scenes(effects[0]));
         var staged = scenes.Where(w => !w.Later).ToList();
         if (staged.Count > MaxChoices) note = "这个部件在很多阶段里声音各不相同，没法确定是哪一个，没有导出机关的声音。";
@@ -69,7 +71,33 @@ internal static partial class SoundExport
             if (after.Count > 0) note += "还有它消失或变化时的声音，AE 里默认关闭，请自己放到对应的时间。";
         }
         if (found.Count > MaxSounds) note = $"声音太多，只导出前 {MaxSounds} 个。" + note;
-        return (found.OrderBy(f => f.Later).ThenBy(f => f.Choice).ThenBy(f => f.Cue.Start).Take(MaxSounds).ToList(), note);
+        return (found.OrderBy(f => f.Beside).ThenBy(f => f.Later).ThenBy(f => f.Choice).ThenBy(f => f.Cue.Start).Take(MaxSounds).ToList(), note);
+    }
+
+    // An animation often plays several effects of which one carries the sound for all.
+    private static string? AddBeside(string effect, ISoundSource source, List<Planned> found, string? note)
+    {
+        var known = new Dictionary<string, SoundCue[]>();
+        SoundCue[] Of(string path)
+        {
+            if (known.TryGetValue(path, out var cues)) return cues;
+            try { return known[path] = source.Data(path) is { } data ? EffectSound.OfEffect(data) : []; }
+            catch (InvalidDataException) { return known[path] = []; }
+        }
+        var ways = source.Animations(effect).Select(a => (a.Animation, Cues: a.Beside.SelectMany(b => Of(b.Path).Select(c => c with { Start = Math.Round(c.Start + b.At, 4) }))
+                .DistinctBy(c => (c.File, c.Number, Math.Round(c.Start, 2))).OrderBy(c => c.Start).ToArray())).Where(a => a.Cues.Length > 0)
+            .GroupBy(a => string.Join('|', a.Cues.Select(c => FormattableString.Invariant($"{c.File}#{c.Number}@{c.Start:0.00}")))).Select(g => g.First()).ToList();
+        if (ways.Count == 0) return note;
+        if (ways.Count > MaxChoices) return note ?? (found.Count == 0 ? "很多动作都用这个特效，声音各不相同，没法确定是哪一个，没有导出动作里的声音。" : null);
+        bool silent = found.Count == 0 && note == null;
+        int before = found.Count;
+        for (int i = 0; i < ways.Count; i++)
+            foreach (var cue in ways[i].Cues)
+                if (silent) found.Add(new(cue, ways.Count == 1 ? 0 : i + 1, "动作 " + ways[i].Animation + " 里的其他特效"));
+                else if (!found.Any(f => f.Cue.File == cue.File && f.Cue.Number == cue.Number && Math.Abs(f.Cue.Start - cue.Start) < Together))
+                    found.Add(new(cue, 0, "动作 " + ways[i].Animation + " 里的其他特效", Beside: true));
+        if (silent) return ways.Count > 1 ? $"有 {ways.Count} 个动作用这个特效，声音不同，都导出了。AE 里默认只开第一种，请听一下再选。" : null;
+        return found.Count > before ? note + "同一个动作里其他特效的声音也导出了，AE 里默认关闭。" : note;
     }
 
     internal static SoundResult Write(string folder, string name, IReadOnlyList<string> effects, ISoundSource source, CancellationToken token)
@@ -94,7 +122,7 @@ internal static partial class SoundExport
                     {
                         string file = $"{name}_音效{rows.Count + 1}.wav";
                         File.WriteAllBytes(Path.Combine(staged, file), SoundFile.Wav(variants[v]));
-                        rows.Add(new { file, start = Math.Round(p.Cue.Start, 4), seconds = Math.Round(variants[v].Seconds, 3), muted = v > 0 || p.Choice > first || p.Later, later = p.Later,
+                        rows.Add(new { file, start = Math.Round(p.Cue.Start, 4), seconds = Math.Round(variants[v].Seconds, 3), muted = v > 0 || p.Choice > first || p.Later || p.Beside, later = p.Later, beside = p.Beside,
                             from = p.From, variant = variants.Length > 1 ? v + 1 : 0, source = p.Cue.File, number = p.Cue.Number });
                     }
                 }

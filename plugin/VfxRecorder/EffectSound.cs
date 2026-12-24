@@ -13,6 +13,8 @@ internal sealed record SoundCue(string File, int Number, double Start)          
     internal double FadeOut { get; init; }
     internal double? Stop { get; init; }
 }
+// One way an effect is played: the animation, its own sounds, and the effects it plays next to this one, all told from this one's start.
+internal sealed record AnimationUse(string Animation, SoundCue[] Cues, (string Path, double At)[] Beside);
 internal sealed record PlayedEffect(string Path, double At, SoundCue[] Cues);    // cues: seconds from the effect's start
 
 internal static class EffectSound
