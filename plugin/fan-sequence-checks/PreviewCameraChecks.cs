@@ -67,7 +67,7 @@ internal static class PreviewCameraChecks
 
         // The game as its log showed it: a written heading is pulled back by up to pi/40 towards the one before, and
         // the angle of view glides. Nothing moves the camera, or a key does for a while (R3f).
-        foreach (float from in new[] { 1.2f, 1.60f, 1.52f, 1.5013f, 1.4227f, -2.9f })
+        foreach (float from in new[] { 1.2f, 1.60f, 1.52f, 1.5013f, 1.4227f, -2.9f, 1.49596f, 1.50674f, 1.5005f, 1.5022f })
         foreach (float zoom in new[] { 0.78f, 0.1173f, 0.1641f })
         foreach (long held in new[] { 0L, 60, 2500 })
         {
@@ -98,6 +98,36 @@ internal static class PreviewCameraChecks
             }
             Require(result == CameraAim.Result.Done && off < 1 && Math.Abs(fov / 0.1641f - 1) <= CameraAim.ZoomTolerance && now < 4000 + held && Math.Abs(at.Y - aim.Command.Position.Y) < 1e-3f && aim.Command.FoV == view.FoV,
                 $"应能摆准（原来 {from}、{zoom}、按住 {held} 毫秒）：{result}，差 {off}，焦距 {fov}，{now} 毫秒，写了 {aim.Written} 次。");
+        }
+        // R9c: far from the middle of the map only some headings exist, and the character may stand elsewhere than when the effect was tried.
+        foreach (var stand in new[] { new Vector3(0, 0, 0), new(0, 0, -41), new(3, 0, 75), new(100, 0, -88.7f), new(-120, 5, 0.4f) })
+        foreach (float turned in new[] { 0f, 0.7f, -1.57f })
+        foreach (float from in new[] { -0.0862f, -0.0755f, -0.0216f, -0.0054f, -0.0021f, 0, 0.0054f, 0.0108f, 0.0431f, 0.0785f, 2 })
+        {
+            var view = View(new(0.3f, 32, -0.9f), 1.54924f, -1.559f, 0.78f, new(0, 0, 0), 0);
+            var wanted = view.Pose(stand, turned);
+            float reach = 0.06f * MathF.Cos(wanted.DirV);
+            // The heading as the game works it out again from where the camera and its place are.
+            float Kept(float h) => MathF.Atan2(wanted.Position.X + reach * MathF.Sin(h) - wanted.Position.X, wanted.Position.Z + reach * MathF.Cos(h) - wanted.Position.Z);
+            float most = Math.Max(Math.Abs(wanted.Position.X), Math.Abs(wanted.Position.Z)), apart = (MathF.BitIncrement(most) - most) / reach;
+            var aim = new CameraAim(wanted, true, 0);
+            float heading = Kept(wanted.DirH + from);
+            void Write()
+            {
+                if (!aim.PlaceOnly) heading = Kept(aim.Command.DirH - Math.Clamp(CameraView.Wrap(aim.Command.DirH - heading), -MathF.PI / 40, MathF.PI / 40));
+            }
+            Write();
+            var result = CameraAim.Result.Wait;
+            float off = 0;
+            for (long now = 0; now < 15_000 && result is (CameraAim.Result.Wait or CameraAim.Result.Write); now += 8)
+            {
+                var drawn = wanted with { DirH = heading, Position = wanted.Position + new Vector3(0, 0.06f, 0) };
+                result = aim.Look(view.Error(stand, turned, 2560, 1440, p => Project(p, drawn.Position, drawn.DirH, drawn.DirV, drawn.FoV, 2560, 1440)), drawn, now);
+                if (result == CameraAim.Result.Write) Write();
+            }
+            off = Math.Abs(CameraView.Wrap(heading - wanted.DirH));
+            Require(result == CameraAim.Result.Done && aim.Written <= 4 && off <= Math.Max(CameraAim.AngleTolerance, 0.61f * apart),
+                $"换了站位也应摆到最近的朝向（{stand}、{turned}、差 {from}）：{result}，差 {off}，写了 {aim.Written} 次。");
         }
         // Nothing helps, it keeps moving, or it cannot be read: never taken for good.
         var stuck = new CameraAim(new(default, 0, -1.5f, 0.4f), true, 0);

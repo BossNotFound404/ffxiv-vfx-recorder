@@ -96,8 +96,10 @@ internal readonly record struct CameraPose(Vector3 Position, float DirH, float D
 }
 
 // Goes by the picture, since the game does not simply take what is written (seen in its log, R3e):
-// - the heading is pulled back by pi/40 towards where it was, once per write, so the same heading written
-//   again changes nothing. It is written again with the difference added until it lands.
+// - the heading is pulled back by up to pi/40 towards where it was, once per write, so a small turn may change
+//   nothing at all. It is written that much too far, and then lands (R9c).
+// - the game works the heading out again from two places a hair apart, so far from the middle of the map only
+//   some headings exist: 0.3 degrees apart at 41 m, looking down. The nearest one is as good as it gets (R9c).
 // - the angle of view glides to its value, by a quarter of a second for each e-fold. It only takes waiting.
 // - the place of the free camera is taken as written. When it is elsewhere, a key moves it (R3f): it is put
 //   back once it rests, and what never rests is no fault of the effect.
@@ -109,6 +111,9 @@ internal sealed class CameraAim
     // The place of the free camera and of the drawn one differ by a hand's breadth.
     internal const float PlaceTolerance = 0.2f;
     private const float StillTolerance = 0.005f;   // from one frame to the next
+    private const float Pull = MathF.PI / 40, FreeReach = 0.06f, CoarsestHeading = 0.02f;
+    private const float PixelsPerTurn = 3000;      // what a turn moves at the edge of the picture, per radian
+    private readonly float headingTolerance;
     private readonly CameraPose wanted;
     private readonly bool free;
     private readonly long started;
@@ -116,7 +121,15 @@ internal sealed class CameraAim
     private Vector3? place;
     private long movedAt = long.MinValue / 2;
 
-    internal CameraAim(CameraPose wanted, bool free, long now) => (this.wanted, Command, this.free, started, at) = (wanted, wanted, free, now, now);
+    internal CameraAim(CameraPose wanted, bool free, long now) => (this.wanted, Command, this.free, started, at, headingTolerance) = (wanted, wanted, free, now, now, free ? NearestHeading(wanted) : AngleTolerance);
+
+    private static float NearestHeading(CameraPose wanted)
+    {
+        float far = Math.Max(Math.Abs(wanted.Position.X), Math.Abs(wanted.Position.Z));
+        float apart = (MathF.BitIncrement(far) - far) / (FreeReach * MathF.Cos(wanted.DirV));
+        // Half way to the next one, and a little for rounding. Never so far that it would show.
+        return Math.Clamp(0.6f * apart, AngleTolerance, CoarsestHeading);
+    }
 
     internal CameraPose Command { get; private set; }
     internal int Written { get; private set; } = 1;
@@ -137,9 +150,9 @@ internal sealed class CameraAim
         if (free && place is { } last && Vector3.Distance(last, seen.Position) > StillTolerance) (movedAt, Rise) = (now, seen.Position.Y - last.Y);
         place = seen.Position;
         bool moving = now - movedAt < LookMs;
-        bool turned = Math.Abs(heading) <= AngleTolerance && Math.Abs(pitch) <= AngleTolerance;
+        bool turned = Math.Abs(heading) <= headingTolerance && Math.Abs(pitch) <= AngleTolerance;
         bool zoomed = Math.Abs(seen.FoV / wanted.FoV - 1) <= ZoomTolerance;
-        if (turned && placed && !moving && zoomed && error <= CameraView.PixelTolerance)
+        if (turned && placed && !moving && zoomed && error <= CameraView.PixelTolerance + (headingTolerance > AngleTolerance ? Math.Abs(heading) * PixelsPerTurn : 0))
         {
             if (good < 0) good = now;
             return now - good >= HoldMs ? Result.Done : Result.Wait;
@@ -149,9 +162,11 @@ internal sealed class CameraAim
         if (turned && placed || moving || now - at < LookMs) return Result.Wait;
         if (Written >= Tries) return placed ? Result.Failed : Result.Moving;
         PlaceOnly = turned;
+        // At least as far as the pull reaches, on the side it has to turn to.
+        float further = CameraView.Wrap(Command.DirH + heading - wanted.DirH), side = heading < 0 ? -1 : 1;
         if (!turned) Command = Command with
         {
-            DirH = CameraView.Wrap(Command.DirH + heading), DirV = Math.Clamp(Command.DirV + pitch, -1.57f, 1.57f),
+            DirH = Math.Abs(heading) <= AngleTolerance ? Command.DirH : CameraView.Wrap(wanted.DirH + side * Math.Max(side * further, Pull)), DirV = Math.Clamp(Command.DirV + pitch, -1.57f, 1.57f),
         };
         (at, Written) = (now, Written + 1);
         return Result.Write;
