@@ -19,11 +19,16 @@ the rename leaves the originals untouched (the stale partial is discarded next
 time); any interruption after it leaves a verified archive, and the next run
 simply finishes deleting. Readers prefer an original file when it exists and
 otherwise read the archive, so every intermediate state stays exportable.
+
+R9f: packing, unpacking and deleting one recording exclude each other, also
+between programs (two game clients, or the plugin and a command line).
 """
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
+from contextlib import contextmanager
+from functools import lru_cache, wraps
 import hashlib
 import json
+import msvcrt
 import os
 from pathlib import Path
 import re
@@ -45,6 +50,45 @@ HEADER_BYTES = 32
 
 class RawDataDeleted(ValueError):
     pass
+
+
+class RawDataBusy(ValueError):
+    pass
+
+
+@contextmanager
+def exclusive(path, what):
+    """Hold ``path`` as a lock for this block, or raise RawDataBusy at once.
+
+    The lock is the open file's byte range, which Windows gives up with the process:
+    a lock file left behind by a crash or a power cut blocks nothing.
+    """
+    try:
+        handle = os.open(path, os.O_CREAT | os.O_RDWR | os.O_BINARY)
+    except PermissionError:   # being removed by its last holder right now
+        raise RawDataBusy(f"{what}正在被另一个程序处理，请稍后再试。") from None
+    try:
+        try:
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise RawDataBusy(f"{what}正在被另一个程序处理，请稍后再试。") from None
+        yield
+    finally:
+        os.close(handle)
+        try:
+            os.unlink(path)   # refused by Windows while anyone else has it open
+        except OSError:
+            pass
+
+
+def _alone(work):
+    """Run ``work(index, ...)`` while no other program changes the same raw data."""
+    @wraps(work)
+    def run(index, *args, **kwargs):
+        index = Path(index).resolve(strict=True)
+        with exclusive(index.with_name(index.name + ".raw-lock"), "这次录制的原始数据"):
+            return work(index, *args, **kwargs)
+    return run
 
 
 def pack_path(index):
@@ -192,12 +236,12 @@ def _frames(index):
     """Frame names and sizes the index promises, without schema-specific checks."""
     raw = index.read_bytes()
     record = json.loads(raw)
-    if record.get("schema") not in RECORDING_SCHEMAS or not isinstance(record.get("frames"), list):
+    if not isinstance(record, dict) or record.get("schema") not in RECORDING_SCHEMAS or not isinstance(record.get("frames"), list):
         raise ValueError(f"Not a native operation recording: {index.name}")
     names = []
     for i, frame in enumerate(record["frames"]):
         name = f"{index.name}.frame-{i}.fanop"
-        if frame.get("file") != name or type(frame.get("bytes")) is not int or frame["bytes"] < HEADER_BYTES:
+        if not isinstance(frame, dict) or frame.get("file") != name or type(frame.get("bytes")) is not int or frame["bytes"] < HEADER_BYTES:
             raise ValueError(f"Unexpected frame entry {i} in {index.name}")
         names.append((name, frame["bytes"]))
         if "referenceFile" in frame:
@@ -252,6 +296,7 @@ def _remove_originals(index, names):
     return removed
 
 
+@_alone
 def pack(index, callback=None, workers=None, interrupt_after=None):
     """Fold the frames of ``index`` into a verified archive, then delete them.
 
@@ -337,6 +382,7 @@ def _drain(future, out, table, done, total, callback, interrupt_after):
     return done
 
 
+@_alone
 def unpack(index, callback=None):
     """Restore every original frame file and remove the archive."""
     index = Path(index).resolve(strict=True)
@@ -360,7 +406,10 @@ def unpack(index, callback=None):
             if hashlib.sha256(data).hexdigest() != entry["sha256"]:
                 raise ValueError(f"Archived frame failed its checksum: {name}")
             temp = target.with_name(target.name + ".partial")
-            temp.write_bytes(data)
+            with temp.open("wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())   # the archive goes away below
             os.replace(temp, target)
             restored += 1
             _progress(callback, "restore", done, len(names))
@@ -368,31 +417,54 @@ def unpack(index, callback=None):
     return {"frames": len(names), "restored": restored}
 
 
-def delete_raw(index):
-    """Delete originals and archive; keep the index and a marker listing checksums."""
+@_alone
+def delete_raw(index, expected_sha256=None):
+    """Delete originals and archive; keep the index and a marker listing checksums.
+
+    ``expected_sha256`` names the index that was just exported; any other is refused.
+    A file that cannot be deleted raises OSError after the rest is gone. While the whole
+    recording can still be read, no marker says that it was deleted.
+    """
     index = Path(index).resolve(strict=True)
     names, index_sha = _frames(index)
     archive = pack_path(index)
-    sums = {}
+    if expected_sha256 is not None and index_sha != expected_sha256:
+        raise ValueError("录制记录和刚导出的不是同一份，没有删除原始数据。")
+    marker, sums, freed, failed = deleted_marker(index), {}, 0, []
+    try:   # an earlier deletion that could not finish
+        earlier = json.loads(marker.read_bytes())
+        if earlier["indexSha256"] == index_sha:
+            sums.update(earlier["frameSha256"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     if archive.exists():
-        sums = {e["file"]: e["sha256"] for e in _read_table(archive)["frames"]}
-    freed = 0
+        table = _read_table(archive)
+        if table.get("index") != index.name or table.get("indexSha256") != index_sha:
+            raise ValueError(f"压缩包不属于这次录制，没有删除原始数据：{archive.name}")
+        sums.update({e["file"]: e["sha256"] for e in table["frames"]})
     for name, _ in names:
         path = index.parent / name
         if name not in sums and path.exists():
             sums[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-    marker = deleted_marker(index)
-    marker.write_text(json.dumps({"schema": DELETED_SCHEMA, "index": index.name, "indexSha256": index_sha,
+    temp = marker.with_name(marker.name + ".tmp")
+    temp.write_text(json.dumps({"schema": DELETED_SCHEMA, "index": index.name, "indexSha256": index_sha,
                                   "deletedUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                   "frameSha256": sums}, indent=1) + "\n", encoding="utf-8")
-    for name, _ in names:
-        path = index.parent / name
-        if path.exists():
-            freed += path.stat().st_size
+    os.replace(temp, marker)
+    originals = [index.parent / name for name, _ in names]
+    for path in [*originals, archive]:   # the archive last: until then everything can be read
+        try:
+            size = path.stat().st_size
             path.unlink()
-    if archive.exists():
-        freed += archive.stat().st_size
-        archive.unlink()
+            freed += size
+        except FileNotFoundError:
+            pass
+        except OSError:
+            failed.append(path.name)
+    if failed:
+        if archive.exists() or all(path.exists() for path in originals):
+            marker.unlink(missing_ok=True)
+        raise OSError(f"有 {len(failed)} 个原始数据文件没能删除，可能正被其他程序占用：{failed[0]}")
     return {"frames": len(names), "freedBytes": freed}
 
 

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -194,9 +195,9 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
             if raw_action == "pack":
                 result["rawArchive"] = raw_pack.pack(index, progress)
             elif raw_action == "delete":
-                result["rawArchive"] = {"deleted": True, **raw_pack.delete_raw(index)}
+                result["rawArchive"] = {"deleted": True, **raw_pack.delete_raw(index, result["nativeIndexSha256"])}
         except (OSError, ValueError) as error:
-            result["rawArchive"] = {"error": str(error)}
+            result["rawArchive"] = {"action": raw_action, "error": str(error)}
         write_manifest(output, result)
     return result
 
@@ -244,6 +245,7 @@ def keep_other_files(folder, staged, report, formats):
 
 
 BACKUP_PREFIX = ".fan-reexport-backup-"
+BACKUP_NAME = re.compile(re.escape(BACKUP_PREFIX) + r"(?P<folder>.+)-\d{8}-\d{6}-\d+")
 
 
 class RollbackFailed(RuntimeError):
@@ -279,7 +281,7 @@ def _write_journal(backup, journal):
     os.replace(temp, backup / "journal.json")
 
 
-def replace_items(folder, staged, items):
+def replace_items(folder, staged, items, required=(), keep=None):
     """Replace folder/<item> by staged/<item> for every item, all or nothing (0.7.1).
 
     Old items are moved into a backup folder next to the export (not a
@@ -287,8 +289,12 @@ def replace_items(folder, staged, items):
     every step. On failure the new items are removed and the old ones moved
     back, and the result is compared with the SHA-256 taken before; if that
     is impossible the backup stays and RollbackFailed names it.
+    R9f: nothing is touched unless every item, and every file in ``required``, is
+    staged. ``keep(backup)`` may add to the staged items once the old ones have moved.
     Returns the backup path if it could not be removed after success, else None.
     """
+    if missing := [rel for rel in (*items, *required) if not (staged / rel).exists()]:
+        raise FileNotFoundError(f"新生成的文件不见了，可能被安全软件隔离：{missing[0]}")
     backup = folder.parent / f"{BACKUP_PREFIX}{folder.name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     backup.mkdir()
     journal = {"schema": "reexport-journal/1", "folder": folder.name, "items": list(items),
@@ -305,9 +311,9 @@ def replace_items(folder, staged, items):
                 move_with_retry(folder / rel, backup / rel)
                 journal["backedUp"].append(rel)
                 _write_journal(backup, journal)
+        if keep:
+            keep(backup)
         for rel in items:
-            if not (staged / rel).exists():
-                continue
             (folder / rel).parent.mkdir(parents=True, exist_ok=True)
             move_with_retry(staged / rel, folder / rel)
             journal["installed"].append(rel)
@@ -369,7 +375,9 @@ def interrupted_reexports(capture_folder):
             journal = json.loads((child / "journal.json").read_bytes())
             name, state = journal.get("folder"), journal.get("state")
         except (OSError, ValueError, AttributeError):
-            continue
+            # R9f: the old layers may be in there, so it counts. The folder's own name says what of.
+            match = BACKUP_NAME.fullmatch(child.name)
+            name, state = match and match["folder"], "unreadable"
         # Only a plain folder name next to the backup counts (no separators or "..").
         if not isinstance(name, str) or not name or name in (".", "..") or Path(name).name != name or "\\" in name:
             continue
@@ -386,17 +394,17 @@ def pending_recovery_text(backups):
 
 
 def raw_status(index):
-    if raw_pack.deleted_marker(index).exists():
-        return "deleted"
+    deleted = raw_pack.deleted_marker(index).exists()
     if not index.is_file():
-        return "missing"
+        return "deleted" if deleted else "missing"
     if raw_pack.pack_path(index).exists():
         return "packed"
+    # R9f: what is on disk counts; a deletion that stopped before its first file left everything.
     capture = json.loads(index.read_bytes())
     frames = capture.get("frames") or []
     if frames and all((index.parent / f["file"]).is_file() for f in frames):
         return "raw"
-    return "incomplete"
+    return "deleted" if deleted else "incomplete"
 
 
 def read_generic_export(folder):
@@ -506,11 +514,20 @@ def verify_export(folder, ffmpeg_path=None):
     return {"folder": str(folder), "formatStates": export_integrity.check_all(folder, report, full=True, ffmpeg=ffmpeg)}
 
 
-def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, overwrite=False, progress=None):
-    """Export more formats from the raw data of an earlier generic recording into its folder (0.7)."""
+def add_formats(index, folder, formats, **options):
+    """Export more formats from the raw data of an earlier generic recording into its folder (0.7).
+
+    R9f: one at a time for each folder, also between programs.
+    """
+    folder = folder.resolve(strict=True)
+    with raw_pack.exclusive(folder.with_name(f".{folder.name}.reexport.lock"), "这个导出目录"):
+        return _add_formats(index, folder, formats, **options)
+
+
+def _add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, overwrite=False, progress=None):
     from pack_fan_operations import export as export_operations, preview_files, sha256_file
 
-    index, folder = index.resolve(strict=True), folder.resolve(strict=True)
+    index = index.resolve(strict=True)
     backups = interrupted_reexports(folder.parent).get(folder.name)
     if backups:
         raise PendingRecovery(pending_recovery_text(backups), backups[0])
@@ -533,7 +550,13 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
             raise FileExistsError("已有文件：" + "、".join(shown[f] + ("" if f in whole else "（不完整或改动过）") for f in existing) +
                                   "。确认后会重新生成并替换它们，目录里的其他文件会保留。")
 
+    def refuse_substitute():
+        # R9f: leave to replace the asked formats never covers the EXR made instead of a video.
+        if occupied_formats(folder, report, [f for f in wanted if f not in asked]):
+            raise ValueError(f"{video_layers.find_ffmpeg(ffmpeg_path)[1]}目录里已有 EXR 序列，没有改动任何文件。")
+
     refuse_silent_overwrite(asked)
+    refuse_substitute()
     if note and not overwrite and occupied_formats(folder, report, wanted):
         raise ValueError(note)
     first, last = report["sourceRangeInclusive"]
@@ -551,6 +574,7 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
         if any(report.get(key) != before.get(key) for key in ("nativeIndexSha256", "mediaName", "sourceFrames")):
             raise ValueError("导出目录在补导出期间变成了另一条录制，未做任何修改。")
         refuse_silent_overwrite(wanted)
+        refuse_substitute()
         present = present_formats(folder, report)
         merged = dict(report)
         formats_now = [f for f in video_layers.ALL_FORMATS if f in set(present) | set(wanted)]
@@ -580,7 +604,9 @@ def add_formats(index, folder, formats, *, precision="half", ffmpeg_path=None, o
         keep_other_files(folder, staged, report, wanted)
         layers = [rel for fmt in wanted for rel in format_paths(fmt, report)]
         items = layers + [name for name, _ in names if name not in layers]
-        leftover = replace_items(folder, staged, items)
+        required = [rel for fmt in wanted for rel in _expected(report, fmt)]
+        # What was saved into a layer folder since the copy above is still taken along.
+        leftover = replace_items(folder, staged, items, required, lambda old: keep_other_files(old, staged, report, wanted))
         if leftover:
             note = (note + " " if note else "") + f"补导出已完成，但备份目录未能删除，可手动删除：{leftover}"
     return {"folder": str(folder), "added": wanted, "formats": formats_now, "note": note}

@@ -566,7 +566,8 @@ internal static class GenericSequence
         if (!manifest.TryGetProperty("rawArchive", out var raw) || raw.ValueKind != JsonValueKind.Object)
             return "原始数据保持未压缩。";
         if (ReadString(raw, "error") is { } error)
-            return "原始数据压缩未完成，原文件保持不变（" + (error.Length > 120 ? error[..119] + "…" : error) + "）。";
+            return (ReadString(raw, "action") == "delete" ? "原始数据没有全部删除（" : "原始数据压缩未完成，原文件保持不变（") +
+                (error.Length > 120 ? error[..119] + "…" : error) + "）。";
         if (raw.TryGetProperty("deleted", out var deleted) && deleted.ValueKind == JsonValueKind.True)
             return $"已按设置删除原始数据，释放 {Megabytes(Long(raw, "freedBytes"))}。这次录制无法再重新导出。";
         return $"原始数据已无损压缩：{Megabytes(Long(raw, "rawBytes"))} → {Megabytes(Long(raw, "archiveBytes"))}，可随时重新导出。";
