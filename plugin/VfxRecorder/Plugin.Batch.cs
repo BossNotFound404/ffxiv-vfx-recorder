@@ -121,7 +121,7 @@ public sealed partial class Plugin
         private CameraAim? aim;
         private long aimLogged;
         private int aimSamples;
-        private string? stopped;
+        private string? stopped, floor;
         private Task<GenericSequence.Plan>? planning;
 
         private const string FreeCameraKeys = "请点一下游戏画面，按一下空格（上升键）再松开，看到镜头不再移动后点「继续」。机位不用重新记。";
@@ -191,6 +191,7 @@ public sealed partial class Plugin
                     planning = Task.Run(() => GenericSequence.Collect(target.Report(target.Last!.RunId), target.Session));
                     break;
                 case BatchStep.Record:
+                    floor = plugin.FloorWarning(plugin.pickedPreset!)?.TrimEnd('。');
                     (stopped, cut, started) = (null, false, false);
                     StopPlayback();
                     break;
@@ -351,6 +352,7 @@ public sealed partial class Plugin
             var notes = new List<string>();
             if (output.Mismatch.Length > 0) notes.Add($"灰底自检有 {output.Mismatch.Length} 帧不符，请仔细看");
             if (replays + retakes > 0) notes.Add($"有 {replays + retakes} 次播放没有显示，自动重放后录成");
+            if (floor != null) notes.Add(floor);
             if (cut) notes.Add("录到最长秒数时还在播放；如果它本来会结束，结尾可能没录到");
             if (plugin.genericPlan?.Plan.LightNotice != null) notes.Add("它照在地面上的光没有录进来");
             if (GenericSequence.FramingNote(output.Folder, output.Preview) is { } framing) notes.Add(framing);
@@ -388,7 +390,7 @@ public sealed partial class Plugin
         if (batch is { } queue) { DrawBatchRun(queue); return; }
         if (presetLibrary is not { } library) { WrappedPresetText(presetNotice); return; }
         WrappedPresetText("先试播，调好镜头，再决定勾不勾。每个特效会记住最后一次播放时的镜头，批量录制时自动摆回去。");
-        WrappedPresetText("开始后不要动镜头和角色。角色高度保持 0。没有记过机位的，用开始时的镜头。");
+        WrappedPresetText("开始后不要动镜头和角色，机位会跟着角色的高度走。有地面贴花的在高度 0 录；下半部分会被地面挡住的，先把角色抬高，单独录一批。没有记过机位的，用开始时的镜头。");
         if (!library.Groups.Contains(batchGroup)) batchGroup = library.Groups[0];
         ImGui.SetNextItemWidth(260);
         if (ImGui.BeginCombo("分组###batchGroup", VisiblePresetLabel(batchGroup)))

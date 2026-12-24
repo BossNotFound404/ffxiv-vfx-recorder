@@ -22,8 +22,7 @@ public sealed partial class Plugin
         FloorNotice? found = null;
         try
         {
-            if (pickedPreset is { } preset && client.IsLoggedIn && !ChangingArea && (preset.Parts?.Any(p => AdviceFor(p.Path).PaintsFloor) ?? AdviceFor(preset.Path).PaintsFloor) &&
-                PlayedAt(SpawnFor(preset)) is { } place && FloorAdvice.Warning(true, place.Y, FloorBelow(place)) is { } text)
+            if (pickedPreset is { } preset && client.IsLoggedIn && !ChangingArea && FloorWarning(preset) is { } text)
                 found = new(preset.Path, text);
         }
         catch (Exception error)
@@ -33,6 +32,10 @@ public sealed partial class Plugin
         }
         floorNotice = found;
     }
+
+    private string? FloorWarning(EffectPreset preset) =>
+        (preset.Parts?.Any(p => AdviceFor(p.Path).PaintsFloor) ?? AdviceFor(preset.Path).PaintsFloor) && PlayedAt(SpawnFor(preset)) is { } place
+            ? FloorAdvice.Warning(true, place.Y, FloorBelow(place)) : null;
 
     // An effect on a character follows the model, which can be moved apart from the character.
     private unsafe Vector3? PlayedAt(PresetSpawn spawn)

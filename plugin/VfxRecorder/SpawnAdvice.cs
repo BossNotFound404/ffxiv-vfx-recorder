@@ -63,6 +63,12 @@ internal sealed record SpawnAdvice(PresetSpawn Spawn, string Reason, bool TwoEnd
             : new(PresetSpawn.Self, "特效文件里有角色挂点，要挂在角色身上。想挂到 Boss 或木人上，先选中它再用「目标」。", PaintsFloor: paintsFloor);
     }
 
+    // R3j: an arena effect (bg/) without binders has nothing to hang on. Played on a character it stays at the
+    // origin of the scene, however high the character stands; only "Ground" follows the character's place.
+    internal bool GroundOnly(string path) => Spawn == PresetSpawn.Ground && path.StartsWith("bg/", StringComparison.Ordinal);
+
+    internal PresetSpawn Settle(string path, PresetSpawn? chosen) => GroundOnly(path) ? PresetSpawn.Ground : chosen ?? Spawn;
+
     // Only when the effect cannot be read.
     internal static SpawnAdvice FromPath(string path) => path.StartsWith("vfx/omen/", StringComparison.Ordinal)
         ? new(PresetSpawn.Ground, "没能读取特效文件，按路径推荐：地面范围提示。")

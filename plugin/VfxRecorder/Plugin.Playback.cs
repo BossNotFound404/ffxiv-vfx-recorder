@@ -94,9 +94,11 @@ public sealed partial class Plugin
         foreach (var option in new[] { PresetSpawn.Ground, PresetSpawn.Self, PresetSpawn.Target, PresetSpawn.Link })
         {
             ImGui.SameLine();
+            ImGui.BeginDisabled(advice.GroundOnly(preset.Path) && option != PresetSpawn.Ground);
             if (ImGui.RadioButton(EffectPreset.SpawnLabel(option) + (option == advice.Spawn ? "（推荐）" : "") + "###spawn" + option,
                     spawn == option) && option != preset.KnownSpawn)
                 SetPresetSpawn(preset, option, $"已记为「{EffectPreset.SpawnLabel(option)}」。");
+            ImGui.EndDisabled();
         }
         ImGui.EndDisabled();
         ImGui.SameLine();
@@ -106,6 +108,8 @@ public sealed partial class Plugin
                 "没有记录时按推荐播放，播放成功后自动记进预设；在 VFXEditor 里播放过的，照那里的方式记下。随时可以改选。");
         if (spawn == PresetSpawn.Link) WrappedPresetText("连线从自己连到终点，从验证到录制不要换终点。连线通常不会自己消失，看完点「停止」。");
         if (spawn == PresetSpawn.Link) DrawStandin(busy);
+        if (advice.GroundOnly(preset.Path)) WrappedPresetText("场地特效没有角色挂点，只能放在脚下，会跟着角色的高度。" + (advice.PaintsFloor
+            ? "它有贴在地面上的部分，角色要站在地板上。" : "下半部分被地面挡住时，把角色抬高再播放。"));
         if (spawn == PresetSpawn.Ground) DrawSize(preset, busy);
         else if (spawn != PresetSpawn.Link)
             WrappedPresetText(MarkerOf(preset.Path) == null ? "挂在角色身上的特效按原始大小播放。"
@@ -324,7 +328,7 @@ public sealed partial class Plugin
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SpawnAdvice> spawnAdvice = new();
 
-    private PresetSpawn SpawnFor(EffectPreset preset) => preset.IsSet ? PresetSpawn.Ground : preset.KnownSpawn ?? AdviceFor(preset.Path).Spawn;
+    private PresetSpawn SpawnFor(EffectPreset preset) => preset.IsSet ? PresetSpawn.Ground : AdviceFor(preset.Path).Settle(preset.Path, preset.KnownSpawn);
 
     // From the game's own file, read once per effect.
     private SpawnAdvice AdviceFor(string path) => spawnAdvice.GetOrAdd(path, key =>

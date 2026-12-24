@@ -179,6 +179,10 @@ internal static class PlaybackChecks
         }
         catch (InvalidOperationException e) when (e.Message.Contains("不兼容")) { }
         Installed();
+        var arena = new SpawnAdvice(PresetSpawn.Ground, "");
+        Require(new PresetSpawn?[] { null, PresetSpawn.Self, PresetSpawn.Target }.All(s => arena.Settle("bg/a.avfx", s) == PresetSpawn.Ground) &&
+            arena.Settle("vfx/omen/eff/a.avfx", PresetSpawn.Self) == PresetSpawn.Self &&
+            new SpawnAdvice(PresetSpawn.Self, "").Settle("bg/a.avfx", PresetSpawn.Target) == PresetSpawn.Target, "没有挂点的场地特效应只放在脚下，其他的照所选。");
         Fade();
         Console.WriteLine("Playback checks passed.");
     }
