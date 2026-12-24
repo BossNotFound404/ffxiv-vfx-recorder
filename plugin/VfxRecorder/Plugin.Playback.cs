@@ -25,6 +25,8 @@ public sealed partial class Plugin
     private bool canResize, canArrange;
     private long loopRespawnAt;
     private readonly HashSet<object> ownSpawns = [];
+    private readonly HashSet<object> lastSpawns = [];   // of the last round only
+    private readonly HashSet<string> chosenSpawns = [];   // placed by hand since the start: not relearned
     private string playNotice = "";
     private string? playError;
     private long playCheckedTicks;
@@ -97,7 +99,10 @@ public sealed partial class Plugin
             ImGui.BeginDisabled(advice.GroundOnly(preset.Path) && option != PresetSpawn.Ground);
             if (ImGui.RadioButton(EffectPreset.SpawnLabel(option) + (option == advice.Spawn ? "（推荐）" : "") + "###spawn" + option,
                     spawn == option) && option != preset.KnownSpawn)
+            {
+                chosenSpawns.Add(preset.Path);
                 SetPresetSpawn(preset, option, $"已记为「{EffectPreset.SpawnLabel(option)}」。");
+            }
             ImGui.EndDisabled();
         }
         ImGui.EndDisabled();
@@ -179,9 +184,11 @@ public sealed partial class Plugin
                 verifyPlaybackAt = 0;
                 editor.Clear();
                 ownSpawns.Clear();
+                lastSpawns.Clear();
                 playNotice = "";
                 NotePreview(null);
             }
+            else if (request != null && !InWorld) playNotice = "请等登录和切场完成，再播放。";
             else if (request != null)
             {
                 verificationLooping |= verificationRun != null;   // ends with the verification it was played for
@@ -193,17 +200,21 @@ public sealed partial class Plugin
             if (autoPlay is { } automatic)
             {
                 autoPlay = null;
-                if (!Looping && linkEnds == null)
+                // Asked for by a take that has been stopped or cancelled since: not played into the next thing.
+                if (!Looping && linkEnds == null && InWorld && genericTrial is { Recording: true, Exporting: false, SaveRequested: false } trial &&
+                    ReferenceEquals(trial, automatic.Take) && !trial.Stop.IsCancellationRequested)
                 {
-                    PlayOnce(editor, automatic.Path, automatic.Spawn, automatic.Size, automatic.Parts);
-                    recordedLink = automatic.Spawn == PresetSpawn.Link;
+                    var play = automatic.Play;
+                    PlayOnce(editor, play.Path, play.Spawn, play.Size, play.Parts);
+                    recordedLink = play.Spawn == PresetSpawn.Link;
                     autoPlayed = true;
-                    NotePreview(automatic.Path);
+                    NotePreview(play.Path);
                 }
             }
             var shown = editor.Spawned();
             ownSpawns.RemoveWhere(key => !shown.Any(s => Equals(s.Key, key)));
             setSpawns.RemoveWhere(key => !ownSpawns.Contains(key));
+            lastSpawns.RemoveWhere(key => !ownSpawns.Contains(key));
             // A set is on screen until its last part is gone.
             bool Showing(string path) => loopParts != null && path == setPath ? setSpawns.Count > 0 : shown.Any(s => s.Path == path);
             if (resizeRequest is { } resize)
@@ -212,7 +223,7 @@ public sealed partial class Plugin
                 if (loopPath == resize.Path) loopSize = resize.Size;
                 foreach (var s in shown.Where(s => s.Path == resize.Path && ownSpawns.Contains(s.Key) && s.Spawn == PresetSpawn.Ground)) editor.Resize(s.Key, resize.Size);
             }
-            if (loopPath is { } path && !Showing(path))
+            if (loopPath is { } path && !Showing(path) && InWorld)
             {
                 // Played to its end: repeat after a short pause, as VFXEditor's own loop does.
                 if (loopRespawnAt == 0) loopRespawnAt = Environment.TickCount64 + LoopDelayMs;
@@ -251,6 +262,7 @@ public sealed partial class Plugin
         if (parts.FirstOrDefault(p => !presetData.FileExists(p.Path)) is { } missing) throw new InvalidOperationException("游戏里没有这个部件：" + missing.Path);
         var player = verificationObjects.LocalPlayer ?? throw new InvalidOperationException("读取不到当前角色，请等登录完成。");
         setSpawns.Clear();
+        lastSpawns.Clear();
         setPath = path;
         foreach (var part in parts)
         {
@@ -263,6 +275,7 @@ public sealed partial class Plugin
             {
                 ownSpawns.Add(s.Key);
                 setSpawns.Add(s.Key);
+                lastSpawns.Add(s.Key);
                 editor.Arrange(s.Key, position, turn, part.Scale);
                 OpenFade(editor, s.Key, part.Path);
             }
@@ -300,9 +313,11 @@ public sealed partial class Plugin
             throw new InvalidOperationException(spawn == PresetSpawn.Target
                 ? "VFXEditor 没有播放出来。「目标」需要先选中一个目标。"
                 : "VFXEditor 没有播放出来。请确认角色已经载入，路径在游戏里存在（VFXEditor 会弹出提示）。");
+        lastSpawns.Clear();
         foreach (var s in added)
         {
             ownSpawns.Add(s.Key);
+            lastSpawns.Add(s.Key);
             if (spawn == PresetSpawn.Ground && BatchActive && batchLift != 0 && verificationObjects.LocalPlayer is { } player)
                 editor.Arrange(s.Key, PlaceOf(player.Position), player.Rotation, size);
             else if (spawn == PresetSpawn.Ground && size != EffectScale.One) editor.Resize(s.Key, size);
@@ -347,23 +362,48 @@ public sealed partial class Plugin
     // is gone: checked every frame, and not kept over a change of area.
     private ((ulong Id, nint Address) From, (ulong Id, nint Address, bool Standin) To)? linkEnds;
 
-    // Nobody watches the two characters once this plugin is gone.
-    private void ClearLinkOnUnload()
+    // Nobody watches the two characters of a tether once this plugin is gone, and nobody ends a loop or a batch.
+    // What was put into the game goes: its effects, the stand-in, the character's height and the camera of a batch.
+    // What the user plays in VFXEditor stays.
+    private void CleanUpOnUnload()
     {
-        if (linkEnds == null && !standin.Exists || framework.IsFrameworkUnloading) return;
-        void Clear()
+        if (framework.IsFrameworkUnloading) return;
+        int taken = 0;
+        void Step(Action step)
         {
-            linkEnds = null;
-            Editor()?.ClearLinks();
-            standin.Remove();
+            try { step(); }
+            catch (Exception error) { log.Warning(error, "Could not clean up everything while unloading"); }
+        }
+        void CleanUp()
+        {
+            if (Interlocked.Exchange(ref taken, 1) != 0) return;   // too late: given up below
+            Step(RemoveOwnEffects);
+            Step(standin.Remove);   // after the tether, which refers to it
+            if (BatchActive) Step(PutBackAfterBatch);
+            Step(ReleaseLimits);
         }
         try
         {
-            if (framework.IsInFrameworkUpdateThread) Clear();
-            else framework.RunOnFrameworkThread(Clear).Wait(TimeSpan.FromSeconds(1));
+            if (framework.IsInFrameworkUpdateThread) CleanUp();
+            else if (!framework.RunOnFrameworkThread(CleanUp).Wait(TimeSpan.FromSeconds(1)) && Interlocked.Exchange(ref taken, 1) == 0)
+                log.Warning("The game did not give time to clean up while unloading");
         }
-        catch (Exception error) { log.Warning(error, "Could not remove the tether or its stand-in"); }
+        catch (Exception error) { log.Warning(error, "Could not clean up while unloading"); }
     }
+
+    private void RemoveOwnEffects()
+    {
+        (loopPath, linkEnds) = (null, null);
+        if (ownSpawns.Count == 0 && !standin.Exists || Editor() is not { } editor) return;
+        editor.ClearLinks();
+        var left = editor.Spawned();
+        // In a form of the list that cannot remove one alone, only when nothing else is there.
+        if (left.All(s => ownSpawns.Contains(s.Key))) editor.Clear();
+        else foreach (var s in left.Where(s => ownSpawns.Contains(s.Key))) editor.Remove(s.Key);
+        ownSpawns.Clear();
+    }
+
+    private bool InWorld => client.IsLoggedIn && !ChangingArea && verificationObjects.LocalPlayer != null;
 
     private void GuardLink(VfxEditorPlayback editor)
     {
@@ -385,14 +425,16 @@ public sealed partial class Plugin
     private void LearnSpawn(List<(object Key, string Path, PresetSpawn? Spawn)> shown)
     {
         // VFXEditor cannot play a tether between two characters: how it was tried there says nothing.
-        if (pickedPreset is not { } preset || AdviceFor(preset.Path).TwoEnds) return;
+        // One placed by hand stays: the same effect still playing there would undo the choice at once.
+        if (pickedPreset is not { } preset || AdviceFor(preset.Path).TwoEnds || chosenSpawns.Contains(preset.Path)) return;
         var theirs = shown.FirstOrDefault(s => s.Path == preset.Path && s.Spawn != null && !ownSpawns.Contains(s.Key));
         if (theirs.Spawn is { } spawn && spawn != preset.KnownSpawn)
             SetPresetSpawn(preset, spawn, $"已按 VFXEditor 里的播放方式，把这个预设记为「{EffectPreset.SpawnLabel(spawn)}」。");
     }
 
     // S10: starting a take plays the effect once, when recording has started.
-    private volatile PlayRequest? autoPlay;
+    private sealed record AutoPlay(PlayRequest Play, GenericTrial Take);
+    private volatile AutoPlay? autoPlay;
     private bool autoPlayed;   // read by a batch, which must not save an empty take
 
     // The loop a verification started ends with it.

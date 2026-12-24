@@ -591,7 +591,7 @@ internal static class GenericSequence
             StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8 };
         foreach (string arg in new[] { "--compact-folder", folder, "--progress", CompactProgressPath(folder) }) start.ArgumentList.Add(arg);
         (int ExitCode, string Output, string Error) run;
-        try { run = await FanSequenceExporter.RunToolForResultAsync(start, "旧录制压缩", cancellation).ConfigureAwait(false); }
+        try { run = await FanSequenceExporter.RunToolForResultAsync(start, "旧录制压缩", cancellation, TimeSpan.FromHours(12)).ConfigureAwait(false); }
         finally { TryDelete(CompactProgressPath(folder)); TryDelete(CompactProgressPath(folder) + ".tmp"); }
         if (run.ExitCode != 0)
             throw new InvalidDataException("旧录制压缩未完成，未压缩的录制保持原样。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());

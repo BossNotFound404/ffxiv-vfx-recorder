@@ -36,7 +36,19 @@ public sealed partial class Plugin
     private (Guid RunId, GenericSequence.Plan Plan)? genericPlan;
     private string genericNotice = "";
     private HashSet<string> genericChecked = [];
-    private float genericSeconds = GenericSequence.DefaultFrames / 60f;
+    private float genericSeconds
+    {
+        get => float.IsFinite(shortcutSettings.RecordSeconds) ? Math.Clamp(shortcutSettings.RecordSeconds, 1f, GenericSequence.MaxFrames / 60f) : GenericSequence.DefaultFrames / 60f;
+        set => shortcutSettings.RecordSeconds = value;
+    }
+
+    private void DrawSeconds(string label)
+    {
+        float seconds = genericSeconds;
+        if (ImGui.SliderFloat(label, ref seconds, 1f, GenericSequence.MaxFrames / 60f, "%.1f")) genericSeconds = seconds;
+        if (ImGui.IsItemDeactivatedAfterEdit()) pi.SavePluginConfig(shortcutSettings);
+    }
+
     private int genericStart, genericCancel;
     private bool genericNotShown;   // the last take ended without the effect in it
 
@@ -160,7 +172,7 @@ public sealed partial class Plugin
 
         StepTitle(4, "录制");
         ImGui.SetNextItemWidth(160);
-        ImGui.SliderFloat("最长秒数", ref genericSeconds, 1f, GenericSequence.MaxFrames / 60f, "%.1f");
+        DrawSeconds("最长秒数");
         if (MemoryWarning() is { } warning) WrappedPresetText(warning);
         string[] keys = candidates.Where(k => genericChecked.Contains(k.Key)).Select(k => k.Key).ToArray();
         if (genericNotice.Length > 0) WrappedPresetText(genericNotice);
@@ -232,7 +244,7 @@ public sealed partial class Plugin
     {
         bool changed = false;
         bool reference = shortcutSettings.ReferenceCapture;
-        if (ImGui.Checkbox("手动录制时同时保存核对用参考画面", ref reference))
+        if (ImGui.Checkbox("诊断：同时保存核对用参考画面（手动和批量都存，每条多占约 190 MB）", ref reference))
         {
             shortcutSettings.ReferenceCapture = reference;
             FanSequenceBridge.ReferenceRequested = reference;
@@ -241,7 +253,7 @@ public sealed partial class Plugin
         if (reference)
         {
             ImGui.Indent();
-            WrappedPresetText("用来核对已观察范围内，图层重组与游戏画面的差异。文件会变大，不影响导出。");
+            WrappedPresetText("只用来核对录得准不准，导出素材用不到，平时可以关掉。");
             bool stage = shortcutSettings.ReferenceStageDiagnostic;
             if (ImGui.Checkbox("诊断：另存实验性阶段窗口", ref stage))
             {
@@ -453,6 +465,7 @@ public sealed partial class Plugin
     }
 
     private Task<string>? compactTask;
+    private CancellationTokenSource? compactStop;
     // Folder work that must not overlap a recording or another export (S8, astra I05).
     private bool FolderWorkBusy => soundTask is { IsCompleted: false } || reexportTask is { IsCompleted: false } || verifyTask is { IsCompleted: false } ||
         compactTask is { IsCompleted: false };
@@ -479,7 +492,10 @@ public sealed partial class Plugin
                 var p = compactProgress;
                 ImGui.ProgressBar(p is { Total: > 0 } ? Math.Clamp(p.Done / (float)p.Total, 0, 1) : 0, new System.Numerics.Vector2(-1, 0),
                     p is { Total: > 0 } ? $"录制 {p.Phase.Split(' ')[0]} · {p.Done}/{p.Total}" : "");
-                WrappedPresetText("正在无损压缩旧录制的原始数据。可以中途关闭游戏，下次会从中断处继续，不会丢失数据。");
+                WrappedPresetText("正在无损压缩旧录制的原始数据，压缩完才能录制。可以随时停止或关闭游戏，下次会从中断处继续，不会丢失数据。");
+                ImGui.BeginDisabled(compactStop is not { IsCancellationRequested: false });
+                if (ImGui.SmallButton(compactStop is { IsCancellationRequested: true } ? "正在停止……###compactStop" : "停止压缩###compactStop")) compactStop?.Cancel();
+                ImGui.EndDisabled();
                 return;
             }
         }
@@ -501,7 +517,8 @@ public sealed partial class Plugin
                 {
                     compactFolder = folder;
                     var assembly = pi.AssemblyLocation;
-                    compactTask = Task.Run(() => GenericSequence.CompactFolderAsync(assembly, folder, lifetime.Token));
+                    var stop = compactStop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                    compactTask = Task.Run(() => GenericSequence.CompactFolderAsync(assembly, folder, stop.Token));
                 }
             }
             ImGui.SameLine();
@@ -517,9 +534,12 @@ public sealed partial class Plugin
             try { compactNotice = compacted.GetAwaiter().GetResult(); }
             catch (Exception e)
             {
-                compactNotice = lifetime.IsCancellationRequested ? "" : ShortBurstFailure(e);
-                if (!lifetime.IsCancellationRequested) log.Warning(e, "Raw compaction failed");
+                bool stopped = compactStop is { IsCancellationRequested: true };
+                compactNotice = lifetime.IsCancellationRequested ? "" : stopped ? "已停止。压缩好的保留，其余保持原样，下次会接着压缩。" : ShortBurstFailure(e);
+                if (!stopped) log.Warning(e, "Raw compaction failed");
             }
+            compactStop?.Dispose();
+            compactStop = null;
             compactTask = null;
             compactProgress = null;
         }
@@ -576,7 +596,7 @@ public sealed partial class Plugin
             {
                 var label = RecordingLabel.Create(next.Session.Directory, preset, target.GameBuild, DateTimeOffset.Now);
                 var take = await GenericSequence.RecordAsync(next.Session, next.Keys, next.Frames, next.Stop.Token,
-                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = play; }, label).ConfigureAwait(false);
+                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = new(play, next); }, label).ConfigureAwait(false);
                 GenericSequence.RequireShown(take);
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;
@@ -591,6 +611,7 @@ public sealed partial class Plugin
             });
             genericNotice = "";
             genericNotShown = false;
+            Interlocked.Exchange(ref genericCancel, 0);   // meant for an earlier take
             genericTrial = next;
             return true;
         }

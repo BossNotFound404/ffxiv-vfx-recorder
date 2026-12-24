@@ -184,6 +184,10 @@ internal static class PreviewCameraChecks
         }
 
         CameraView At(float height, bool free = true) => View(player + new Vector3(0, height, 0), 0, -1.559f, 0.4f, player, 0, free: free);
+        Require(CameraLimits.When(false, false) == CameraLimits.Return.Now && CameraLimits.When(true, true) == CameraLimits.Return.Now &&
+            CameraLimits.When(true, false) == CameraLimits.Return.Never && CameraLimits.When(false, true) == CameraLimits.Return.Later &&
+            CameraLimits.When(false, null) == CameraLimits.Return.Later && CameraLimits.When(true, null) == CameraLimits.Return.Later,
+            "批量中途开关自由镜头后，焦距范围应还给它所属的镜头。");
         var track = new PreviewTracker();
         Require(track.Observe(1, "a", At(60), 0) == null && track.Observe(1, "a", At(60), 400) == null, "镜头没停稳不应保存。");
         Require(track.Observe(1, "a", At(60), 500) is { Path: "a" } s && s.View.SameAs(At(60)), "停稳后应保存。");

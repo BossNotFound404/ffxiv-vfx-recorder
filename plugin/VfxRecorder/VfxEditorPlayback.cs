@@ -81,8 +81,9 @@ internal sealed class VfxEditorPlayback
     {
         if (!CanLink) throw new InvalidOperationException("这个版本的 VFXEditor 不支持「自己 → 目标」。其他播放位置不受影响。");
         if (from == 0 || to == 0 || from == to) throw new InvalidOperationException("「自己 → 目标」需要先选中自己以外的一个目标。");
-        // Tethers do not end by themselves: another one on top would only be brighter.
-        ClearLinks(path);
+        // Tethers do not end by themselves: another one on top would only be brighter. Any other one goes too:
+        // only the two characters of the last tether are watched, and one that outlives its characters is not safe.
+        ClearLinks();
         var effect = newEffect!.Invoke([from, to, path]);
         if (Pointer.Unbox((Pointer)effectHandle!.GetValue(effect)!) == null) return false;
         spawned.Add(effect, newItem!.Invoke([path, Enum.ToObject(itemType.FieldType, 0), false]));   // SpawnType.None: none of its own
@@ -150,6 +151,15 @@ internal sealed class VfxEditorPlayback
     // The game object of an effect placed in the scene; 0 for any other, and when this form of the list does not tell.
     internal unsafe nint EffectAddress(object key) => IsPlaced(key) && key.GetType().GetField("Vfx") is { FieldType.IsPointer: true } field
         ? (nint)Pointer.Unbox((Pointer)field.GetValue(key)!) : 0;
+
+    // One preview, as VFXEditor removes its own. False when this form of the list does not tell how.
+    internal bool Remove(object key)
+    {
+        if (tupleItem != null || !spawned.Contains(key) || key.GetType().GetMethod("Remove", Type.EmptyTypes) is not { } remove) return false;
+        spawned.Remove(key);
+        remove.Invoke(key, null);
+        return true;
+    }
 
     // Removes every preview VFXEditor shows, also those started in the editor.
     internal void Clear() => clear();

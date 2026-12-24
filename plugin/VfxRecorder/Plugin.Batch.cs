@@ -20,7 +20,7 @@ public sealed partial class Plugin
     private volatile Action? batchAction;   // from the panel, done on the framework thread
     private BatchScene? batchScene;
     // Where the camera was at the start: for effects without a view of their own, and for the end.
-    private (CameraView View, FoVLimits Limits)? batchCamera;
+    private (CameraView View, CameraLimits Limits)? batchCamera;
     private BatchHeight? batchHeight;
     private bool batchAims, batchUsesViews = true;
     private string batchNotice = "", batchGroup = PresetLibrary.DefaultGroup;
@@ -33,6 +33,7 @@ public sealed partial class Plugin
 
     private void UpdateBatch()
     {
+        ReleaseLimits();
         if (Interlocked.Exchange(ref batchAction, null) is { } action)
         {
             batchNotice = "";
@@ -51,19 +52,29 @@ public sealed partial class Plugin
         if (!queue.Finished) return;
         foreach (var item in queue.Items) log.Information("Batch recording: {Name} {Status} {Note}", item.Name, item.Status, item.Note);
         batchRecorded = null;
+        PutBackAfterBatch();
+        if (batchRestore is { } restore && presetLibrary is { } library && library.Presets.FirstOrDefault(p => p.Path == restore) is { } last)
+            PickPreset(library, last.Group, last);
+        batchRestore = null;
+    }
+
+    // The character and the camera as the batch found them. Framework thread; also when the plugin is unloaded in between.
+    private void PutBackAfterBatch()
+    {
+        batchLift = 0;
         // Before the camera, which goes by the character.
         if (batchHeight is { } height && verificationObjects.LocalPlayer is { } player && height.Away(player.Position.Y) && !MoveCharacter(height.Home))
             batchNotice = FormattableString.Invariant($"角色没有放回开始时的高度 {height.Home:0.##}，请在绿幕里用「调整站位」调回去。");
         batchHeight = null;
         if (batchAims && batchCamera is { } first)
         {
-            try { PutView(first.View, first.Limits); }
+            // Older limits still held belong to a camera that has been in use since before this batch.
+            heldLimits ??= (first.View.Free, first.Limits);
+            try { PutView(first.View); }
             catch (Exception error) { batchNotice += "镜头没有放回开始时的位置。" + error.GetBaseException().Message; }
+            ReleaseLimits();
         }
         batchCamera = null;
-        if (batchRestore is { } restore && presetLibrary is { } library && library.Presets.FirstOrDefault(p => p.Path == restore) is { } last)
-            PickPreset(library, last.Group, last);
-        batchRestore = null;
     }
 
     private bool MoveCharacter(float height)
@@ -99,7 +110,7 @@ public sealed partial class Plugin
                 .Select(i => FormattableString.Invariant($"{i.Name}（高度 {previewCameras!.Of(i.Path)!.Ground:0.#}）")).ToArray() is { Length: > 0 } high && !MoveCharacter(scene.Position.Y))
                 throw new InvalidOperationException("这些特效试播时角色的高度和现在不一样，绿幕没有响应，不能自动调整（需要第 14 版以上，并在棚里）。请先把角色调到那个高度：" + string.Join("、", high.Take(5)) +
                     (high.Length > 5 ? $" 等 {high.Length} 个" : "") + "。用自由镜头试播的「脚下」特效不受这个限制。");
-            (batchAims, batchCamera) = (true, (now, ReadFoVLimits() ?? throw new InvalidOperationException("读不到镜头的焦距。")));
+            (batchAims, batchCamera) = (true, (now, ReadCameraLimits() ?? throw new InvalidOperationException("读不到镜头的焦距。")));
         }
         batchScene = scene;
         batchHeight = new(scene.Position.Y);
@@ -284,7 +295,7 @@ public sealed partial class Plugin
             switch (result)
             {
                 case CameraAim.Result.Write:
-                    plugin.PutView(view, corrected: aim.Command, placeOnly: aim.PlaceOnly);
+                    plugin.PutView(view, aim.Command, placeOnly: aim.PlaceOnly);
                     plugin.log.Information("Batch camera for {Name}: wrote {Pose}", item.Name, aim.Command.ToString());
                     return BatchPoll.Waiting;
                 case CameraAim.Result.Done:
@@ -474,8 +485,15 @@ public sealed partial class Plugin
             ImGui.Separator();
         }
         var picked = library.Presets.Where(p => batchPicked.Contains(p.Path) && BatchProblem(p) == null).ToArray();
+        var elsewhere = picked.Where(p => p.Group != batchGroup).GroupBy(p => p.Group).ToArray();
+        if (elsewhere.Length > 0)
+        {
+            WrappedPresetText("其他分组也有勾选，会一起录：" + string.Join("、", elsewhere.Select(g => $"{VisiblePresetLabel(g.Key)} {g.Count()} 个")) + "。");
+            if (ImGui.SmallButton("只录这个分组"))
+                foreach (var p in library.Presets.Where(p => p.Group != batchGroup)) batchPicked.Remove(p.Path);
+        }
         ImGui.SetNextItemWidth(160);
-        ImGui.SliderFloat("每个最长秒数###batchSeconds", ref genericSeconds, 1f, GenericSequence.MaxFrames / 60f, "%.1f");
+        DrawSeconds("每个最长秒数###batchSeconds");
         int viewed = picked.Count(p => previewCameras?.Of(p.Path) != null);
         ImGui.Checkbox($"用各自记下的机位（勾选的 {picked.Length} 个里 {viewed} 个有）###batchViews", ref batchUsesViews);
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("取消后，全部用开始时的镜头。");

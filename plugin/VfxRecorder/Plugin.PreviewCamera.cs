@@ -28,8 +28,6 @@ public sealed partial class Plugin
     private float batchLift;
     private Vector3 PlaceOf(Vector3 player) => BatchActive ? player with { Y = player.Y + batchLift } : player;
 
-    private readonly record struct FoVLimits(float Minimum, float Maximum);
-
     private void FindCammy()
     {
         if (!commands.Commands.TryGetValue("/cammy", out var active)) { (cammyCommand, cammyFree, cammyPosition) = (null, null, null); return; }
@@ -108,19 +106,35 @@ public sealed partial class Plugin
         return null;
     }
 
-    private static unsafe FoVLimits? ReadFoVLimits() => WorldCamera() is var camera && camera != null ? new(camera->MinFoV, camera->MaxFoV) : null;
+    private static unsafe CameraLimits? ReadCameraLimits() => WorldCamera() is var camera && camera != null
+        ? new(camera->MinFoV, camera->MaxFoV, camera->DirVMin, camera->DirVMax) : null;
+
+    // Not given back yet: the camera they belong to is not in use right now.
+    private (bool Free, CameraLimits Limits)? heldLimits;
+
+    private unsafe void ReleaseLimits()
+    {
+        if (heldLimits is not { } held) return;
+        var camera = WorldCamera();
+        var when = CameraLimits.When(held.Free, camera == null ? null : FreeCamera());
+        if (when == CameraLimits.Return.Later) return;
+        heldLimits = null;
+        if (when == CameraLimits.Return.Never) return;
+        (camera->MinFoV, camera->MaxFoV) = (held.Limits.FoVMinimum, held.Limits.FoVMaximum);
+        (camera->DirVMin, camera->DirVMax) = (held.Limits.DirVMinimum, held.Limits.DirVMaximum);
+    }
 
     // Framework thread. The picture shows it a few frames later: see ViewError.
-    private unsafe void PutView(CameraView view, FoVLimits? limits = null, CameraPose? corrected = null, bool placeOnly = false)
+    private unsafe void PutView(CameraView view, CameraPose? corrected = null, bool placeOnly = false)
     {
         var camera = WorldCamera();
         if (camera == null || verificationObjects.LocalPlayer is not { } player) throw new InvalidOperationException("现在的镜头不能控制，请切回普通第三人称或自由镜头。");
         if (view.Free != FreeCamera())
             throw new InvalidOperationException(view.Free ? "这个机位是在自由镜头里记的，请打开自由镜头。" : "这个机位是在普通镜头里记的，请关掉自由镜头。");
         if (placeOnly && view.Free) { PutFreePlace(corrected!.Value.Position); return; }
-        // The limits hold the angle, as Cammy and the studio do; at the end the first ones come back.
+        // The limits hold the angle, as Cammy and the studio do; at the end the first ones come back (ReleaseLimits).
         var pose = corrected ?? view.Pose(PlaceOf(player.Position), player.Rotation);
-        (camera->MinFoV, camera->MaxFoV) = limits is { } l ? (l.Minimum, l.Maximum) : (pose.FoV, pose.FoV);
+        (camera->MinFoV, camera->MaxFoV) = (pose.FoV, pose.FoV);
         camera->FoV = pose.FoV;
         if (pose.DirV < camera->DirVMin) camera->DirVMin = pose.DirV;
         if (pose.DirV > camera->DirVMax) camera->DirVMax = pose.DirV;
@@ -159,7 +173,8 @@ public sealed partial class Plugin
     {
         if (previewCameras == null) return;
         if (BatchActive) { previewTracker.Reset(); previewPath = null; return; }
-        if (previewPath != null && loopPath != previewPath && ownSpawns.Count == 0) previewPath = null;
+        // Its own last round, not whatever else is still on screen: the view would be kept for the wrong effect.
+        if (previewPath != null && loopPath != previewPath && lastSpawns.Count == 0) previewPath = null;
         if (previewPath != null && Environment.TickCount64 - previewReadTicks < 100) return;
         previewReadTicks = Environment.TickCount64;
         try

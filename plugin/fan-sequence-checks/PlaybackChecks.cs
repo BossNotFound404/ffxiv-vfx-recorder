@@ -29,13 +29,19 @@ namespace VfxEditor.Spawn
     }
 
     // The same controls as VFXEditor 1.9.4.6 stores them: the effect is the key, the item the value.
+    public class Effect
+    {
+        public int Removed;
+        public void Remove() => Removed++;
+    }
+
     public static class VfxSpawn1946
     {
         public static readonly Dictionary<object, VfxSpawnItem> Vfxs = [];
         public static bool IsActive => Vfxs.Count > 0;
-        public static void OnGround(string path, bool canLoop) => Vfxs[new object()] = new VfxSpawnItem(path, SpawnType.Ground);
-        public static void OnSelf(string path, bool canLoop) => Vfxs[new object()] = new VfxSpawnItem(path, SpawnType.Self);
-        public static void OnTarget(string path, bool canLoop) => Vfxs[new object()] = new VfxSpawnItem(path, SpawnType.Target);
+        public static void OnGround(string path, bool canLoop) => Vfxs[new Effect()] = new VfxSpawnItem(path, SpawnType.Ground);
+        public static void OnSelf(string path, bool canLoop) => Vfxs[new Effect()] = new VfxSpawnItem(path, SpawnType.Self);
+        public static void OnTarget(string path, bool canLoop) => Vfxs[new Effect()] = new VfxSpawnItem(path, SpawnType.Target);
         public static void Clear() => Vfxs.Clear();
     }
 
@@ -159,6 +165,7 @@ internal static class PlaybackChecks
         int before = editor.Spawned().Count;
         editor.Play("vfx/d.avfx", PresetSpawn.Target);
         Require(editor.Spawned().Count == before, "没有目标时 VFXEditor 不播放，录制器据此提示。");
+        Require(!editor.Remove(editor.Spawned()[0].Key) && editor.IsActive, "不知道怎样单独移除时不应动它。");
         editor.Clear();
         Require(!editor.IsActive && editor.Spawned().Count == 0, "停止应清掉所有预览。");
         try
@@ -172,6 +179,9 @@ internal static class PlaybackChecks
         older.Play("vfx/b.avfx", PresetSpawn.Self);
         Require(older.Spawned().Select(s => (s.Path, s.Spawn)).SequenceEqual([("vfx/a.avfx", PresetSpawn.Ground),
             ("vfx/b.avfx", (PresetSpawn?)PresetSpawn.Self)]), "应能读出 1.9.4.6 的预览列表。");
+        var mine = (VfxEditor.Spawn.Effect)older.Spawned()[0].Key;
+        Require(older.Remove(mine) && mine.Removed == 1 && !older.Remove(mine) && mine.Removed == 1 && older.Spawned() is [{ Path: "vfx/b.avfx" }],
+            "应只移除指定的一个预览，不碰用户自己放的，也不重复移除。");
         try
         {
             VfxEditorPlayback.Bind(typeof(VfxEditor.Spawn.VfxSpawnUnknown), "");
@@ -254,6 +264,8 @@ internal static class PlaybackChecks
         editor.Resize(effect, new(5, 1, 5));   // no longer listed: must not reach the game
         Require(editor.CanArrange, "已安装的 VFXEditor 应能摆放整套的部件。");
         editor.Arrange(effect, new(1, 2, 3), 1, new(5, 1, 5));
+        Require(new[] { "StaticVfx", "ActorVfx" }.All(t => assembly.GetType("VfxEditor.Structs.Vfx." + t)!.GetMethod("Remove", Type.EmptyTypes) != null),
+            "已安装的 VFXEditor 应能单独移除一个特效。");
         Require(editor.CanLink, "已安装的 VFXEditor 应支持「自己 → 目标」。");
         foreach (var (from, to) in new (nint, nint)[] { (0, 1), (1, 0), (1, 1) })
             try { editor.PlayLink("vfx/a.avfx", from, to); throw new Exception("缺少目标时不应播放。"); }

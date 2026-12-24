@@ -37,6 +37,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ExportSound { get; set; } = true;   // R8
     // S10: play the preset once through VFXEditor when a take has started.
     public bool PlayOnRecord { get; set; } = true;
+    // R9g: the longest take, in seconds.
+    public float RecordSeconds { get; set; } = GenericSequence.DefaultFrames / 60f;
     // S11d: how solid a tether's stand-in is, for screen recordings that should not show it.
     public float StandinOpacity { get; set; } = 1;
 }
@@ -47,6 +49,16 @@ public sealed partial class Plugin
     private readonly RecorderShortcutSettings shortcutSettings;
     private bool functionKeyDown;
     private bool shortcutFocused;
+    // Whether a field of a plugin window takes the keys, and when that was seen. Nothing is drawn while the
+    // game's interface is hidden: nobody types there then.
+    private volatile bool typing;
+    private long typingTicks;
+
+    private void NoteTyping()
+    {
+        typing = ImGui.GetIO().WantTextInput;
+        Volatile.Write(ref typingTicks, Environment.TickCount64);
+    }
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
@@ -74,13 +86,14 @@ public sealed partial class Plugin
                 pi.SavePluginConfig(shortcutSettings);
             }
         }
-        ImGui.TextWrapped("用当前勾选的绘制和最长秒数开始，再按一次停止并保存。每次启动游戏后要先在面板里验证一次。也可把 /vfxrec toggle 放进游戏宏；分开操作用 /vfxrec start 和 /vfxrec stop。/vfxrec start fan 或 tower 会先切换到蓝扇或分摊塔；已经选中并验证过时直接开始。");
+        ImGui.TextWrapped("用当前勾选的绘制和最长秒数开始，再按一次停止并保存。每次启动游戏后要先在面板里验证一次。也可把 /vfxrec toggle 放进游戏宏；分开操作用 /vfxrec start 和 /vfxrec stop。批量录制时，停止键会停掉整个批量。隐藏游戏界面时快捷键照常有效。/vfxrec start fan 或 tower 会先切换到蓝扇或分摊塔；已经选中并验证过时直接开始。");
     }
 
     private string ShortcutSummary() => shortcutSettings.Enabled
         ? $"快捷键 Ctrl+Shift+F{Math.Clamp(shortcutSettings.FunctionKey, 9, 12)} 已启用：按一次开始，再按一次停止。在「更多操作 › 快捷键与命令」里修改。"
         : "录制快捷键和 /vfxrec 命令在「更多操作 › 快捷键与命令」里设置。";
 
+    // Framework thread: the interface may be hidden during a take (R9g).
     private void PollShortcut()
     {
         if (!shortcutSettings.Enabled) return;
@@ -88,7 +101,7 @@ public sealed partial class Plugin
         if (!keys.IsVirtualKeyValid(key)) return;
         bool down = keys[key];
         bool focused = pi.UiBuilder.WindowHandlePtr != 0 && GetForegroundWindow() == pi.UiBuilder.WindowHandlePtr &&
-            !ImGui.GetIO().WantTextInput;
+            !(typing && Environment.TickCount64 - Volatile.Read(ref typingTicks) < 500);
         bool pressed = focused && shortcutFocused && down && !functionKeyDown;
         functionKeyDown = down;
         shortcutFocused = focused;
@@ -175,6 +188,12 @@ public sealed partial class Plugin
 
     private void RequestManualStop()
     {
+        if (batch is { Finished: false } queue)
+        {
+            // One take cut short would count as recorded, and the batch would go on (R9g).
+            batchAction = queue.Stop;
+            return;
+        }
         if (Interlocked.Exchange(ref genericStart, 0) != 0)
         {
             // Asked for, but not carried out yet: nothing has been recorded (S9b).
@@ -199,7 +218,7 @@ public sealed partial class Plugin
 
     private void ToggleManual()
     {
-        if (job != null || genericTrial != null || Volatile.Read(ref genericStart) != 0) RequestManualStop();
+        if (BatchActive || job != null || genericTrial != null || Volatile.Read(ref genericStart) != 0) RequestManualStop();
         else StartGeneric();
     }
 }

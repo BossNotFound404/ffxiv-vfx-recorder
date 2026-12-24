@@ -94,6 +94,17 @@ internal sealed record CameraView(bool Free, float[] Offset, float DirH, float D
 
 // R9d: how high the character stands during a batch. What lies in the scene is put at its height by itself;
 // what hangs on the character needs the character there.
+// What the game lets the camera do. A batch narrows it to hold the angle and gives it back at the end.
+internal readonly record struct CameraLimits(float FoVMinimum, float FoVMaximum, float DirVMinimum, float DirVMaximum)
+{
+    internal enum Return { Now, Later, Never }
+
+    // They belong to the camera they were read from. A free camera gives the game its own limits back when it
+    // closes: nothing is left to do then. One opened since has kept the narrowed ones and brings them back: wait for that.
+    internal static Return When(bool startedFree, bool? nowFree) =>
+        nowFree == null ? Return.Later : nowFree == startedFree ? Return.Now : startedFree ? Return.Never : Return.Later;
+}
+
 internal sealed class BatchHeight(float home)
 {
     private const float Same = 0.05f;

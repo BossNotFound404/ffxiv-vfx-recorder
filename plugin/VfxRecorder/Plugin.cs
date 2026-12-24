@@ -139,7 +139,7 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void Draw()
     {
-        PollShortcut();
+        NoteTyping();
         NoteViewport();
         savedDialogs.Draw();
         if (!open) return;
@@ -432,6 +432,7 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void Update(IFramework _)
     {
+        PollShortcut();
         UpdatePresetVerification();
         PollRendererFrame();
         UpdateReview();
@@ -530,14 +531,14 @@ public sealed partial class Plugin : IDalamudPlugin
         savedDialogs.Reset();
         pi.UiBuilder.OpenMainUi -= Show;
         framework.Update -= Update;
-        ClearLinkOnUnload();
         standinLeaving?.UnregisterAction();
         commands.RemoveHandler("/vfxrec");
         sceneProvider.UnregisterFunc();
         busyProvider.UnregisterFunc();
+        lifetime.Cancel();
+        CleanUpOnUnload();
         DisposeReview();
         DisposeRendererFrame();
-        lifetime.Cancel();
         StopReplayReading();
         DisposePresetVerification();
         if (job is { } pending)
