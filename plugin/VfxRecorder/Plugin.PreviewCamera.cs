@@ -51,6 +51,13 @@ public sealed partial class Plugin
         catch (TypeInitializationException) { return false; }
     }
 
+    // The studio's own free camera. Its places cannot be kept or put back yet, and must not be taken for the normal camera's.
+    private bool StudioFreeCamera()
+    {
+        try { return studioFreeCamera.HasFunction && studioFreeCamera.InvokeFunc().On; }
+        catch (Exception) { return false; }
+    }
+
     private static unsafe GameCamera* WorldCamera()
     {
         if (GameControl.Instance() == null) return null;
@@ -63,6 +70,11 @@ public sealed partial class Plugin
     private unsafe CameraView? ReadView(out string problem)
     {
         problem = "";
+        if (StudioFreeCamera())
+        {
+            problem = "录制器还不能记绿幕自带自由镜头的机位，已有的记录不变。需要记机位时，请在绿幕里改用 Cammy 的自由镜头。";
+            return null;
+        }
         var camera = WorldCamera();
         if (camera == null || verificationObjects.LocalPlayer is not { } player || ReadCamera() is not { } seen || screenSize.X <= 0)
         {

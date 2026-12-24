@@ -142,7 +142,7 @@ public sealed partial class Plugin
         public string? SceneProblem()
         {
             if (!plugin.CanPlay) return plugin.playError ?? "找不到 VFXEditor。";
-            if (plugin.batchAims && plugin.FreeCamera() != plugin.batchCamera?.View.Free) return "自由镜头被打开或关掉了，已暂停，正在录的这个会重新录。请恢复成开始时那样再继续。";
+            if (plugin.batchAims && (plugin.StudioFreeCamera() || plugin.FreeCamera() != plugin.batchCamera?.View.Free)) return "自由镜头被打开或关掉了，已暂停，正在录的这个会重新录。请恢复成开始时那样再继续。";
             // Until the camera has been placed for this effect, only the place counts.
             if (plugin.batchScene is not { } scene || plugin.verificationObjects.LocalPlayer is not { } player ||
                 !plugin.VerifySceneStillMatches(scene.View, aimed || !plugin.batchAims))

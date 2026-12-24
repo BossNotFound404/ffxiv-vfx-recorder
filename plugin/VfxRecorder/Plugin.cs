@@ -22,6 +22,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly ICallGateProvider<bool> busyProvider;
     private readonly ICallGateProvider<bool> sceneProvider;
     private readonly ICallGateSubscriber<bool> studioTransition;
+    private readonly ICallGateSubscriber<(bool On, System.Numerics.Vector3 Place)> studioFreeCamera;
     private readonly CancellationTokenSource lifetime = new();
     private bool open;
     private bool selectTower;
@@ -79,6 +80,7 @@ public sealed partial class Plugin : IDalamudPlugin
         FanSequenceBridge.StageRequested = shortcutSettings.ReferenceStageDiagnostic;
         FanSequenceBridge.ContinuousRequested = shortcutSettings.ReferenceContinuousDiagnostic;
         studioTransition = pi.GetIpcSubscriber<bool>("RoundTableStudio.IsTransitioning");
+        studioFreeCamera = pi.GetIpcSubscriber<(bool, System.Numerics.Vector3)>("RoundTableStudio.FreeCamera");
         busyProvider = pi.GetIpcProvider<bool>("VfxRecorder.IsBusy");
         busyProvider.RegisterFunc(IsBusy);
         sceneProvider = pi.GetIpcProvider<bool>("VfxRecorder.IsUsingScene");
