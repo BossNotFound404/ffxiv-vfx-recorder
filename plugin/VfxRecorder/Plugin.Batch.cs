@@ -94,7 +94,7 @@ public sealed partial class Plugin
     private void StartBatch(IEnumerable<EffectPreset> presets, bool ownViews)
     {
         if (!CanBegin()) throw new InvalidOperationException(StudioFault ?? "请等当前操作和切场结束，再开始批量录制。");
-        if (!CanPlay) throw new InvalidOperationException(playError ?? "批量录制需要 VFXEditor 来播放特效。");
+        if (!CanPlay) throw new InvalidOperationException(playError ?? "现在不能播放特效，无法批量录制。");
         var items = presets.Where(p => BatchProblem(p) == null).Select(p => new BatchItem(p.Path, p.Name, p.Group)).ToArray();
         if (items.Length == 0) throw new InvalidOperationException("请至少勾选一个可以录的预设。");
         var scene = ReadBatchScene();
@@ -172,7 +172,7 @@ public sealed partial class Plugin
 
         public string? SceneProblem()
         {
-            if (!plugin.CanPlay) return plugin.playError ?? "找不到 VFXEditor。";
+            if (!plugin.CanPlay) return plugin.playError ?? "现在不能播放特效。";
             if (plugin.batchAims && (plugin.StudioCameraFixed() || plugin.FreeCamera() != plugin.batchCamera?.View.Free)) return "自由镜头被打开或关掉了，已暂停，正在录的这个会重新录。请恢复成开始时那样再继续。";
             // Until the camera has been placed for this effect, only the place counts.
             if (plugin.batchScene is not { } scene || plugin.verificationObjects.LocalPlayer is not { } player ||

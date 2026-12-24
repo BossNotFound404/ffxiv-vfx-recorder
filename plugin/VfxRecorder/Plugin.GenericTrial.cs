@@ -182,7 +182,7 @@ public sealed partial class Plugin
         ImGui.EndDisabled();
         ImGui.SameLine();
         DrawPlayOnRecord();
-        if (shortcutSettings.PlayOnRecord && !CanPlay && editorSeen) ImGui.TextDisabled("没有可用的 VFXEditor：录制开始后请自己播放。");
+        if (shortcutSettings.PlayOnRecord && !CanPlay && editorSeen) ImGui.TextDisabled("现在不能自动播放：录制开始后请自己播放。");
         DrawExportSummary();
         ImGui.TextDisabled(ShortcutSummary());
 
@@ -202,7 +202,7 @@ public sealed partial class Plugin
             pi.SavePluginConfig(shortcutSettings);
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("录制真正开始时，让 VFXEditor 按上面选的播放位置播放一次，开头不会漏掉。\n已经在循环播放时不再另放。需要 VFXEditor；用快捷键开始也一样。");
+            ImGui.SetTooltip("录制真正开始时，按上面选的播放位置播放一次，开头不会漏掉。\n已经在循环播放时不再另放。用快捷键开始也一样。");
     }
 
     private void DrawOutput(GenericOutput output)

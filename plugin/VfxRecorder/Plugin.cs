@@ -62,7 +62,7 @@ public sealed partial class Plugin : IDalamudPlugin
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IClientState client, ICondition condition,
         IFramework framework, IPluginLog log, IKeyState keys, ITextureProvider textures, IDataManager presetData,
-        IGameGui gameGui, IObjectTable objects, ITargetManager targets)
+        IGameGui gameGui, IObjectTable objects, ITargetManager targets, ISigScanner scanner, IGameInteropProvider interop)
     {
         this.pi = pi;
         this.commands = commands;
@@ -78,6 +78,7 @@ public sealed partial class Plugin : IDalamudPlugin
         this.keys = keys;
         this.reviewTextures = textures;
         shortcutSettings = pi.GetPluginConfig() as RecorderShortcutSettings ?? new RecorderShortcutSettings();
+        PrepareOwnPlayback(scanner, interop);
         FanSequenceBridge.ReferenceRequested = shortcutSettings.ReferenceCapture;
         FanSequenceBridge.StageRequested = shortcutSettings.ReferenceStageDiagnostic;
         FanSequenceBridge.ContinuousRequested = shortcutSettings.ReferenceContinuousDiagnostic;
@@ -531,6 +532,7 @@ public sealed partial class Plugin : IDalamudPlugin
         busyProvider.UnregisterFunc();
         lifetime.Cancel();
         CleanUpOnUnload();
+        gameEffects?.Dispose();
         DisposeReview();
         DisposeRendererFrame();
         StopReplayReading();

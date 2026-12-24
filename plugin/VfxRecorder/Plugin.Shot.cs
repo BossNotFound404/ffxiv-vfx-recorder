@@ -85,10 +85,10 @@ public sealed partial class Plugin
 
     private static unsafe float[] Floats(void* matrix) => new ReadOnlySpan<float>(matrix, 16).ToArray();
 
-    // The effect itself, when it is one of VFXEditor's previews.
+    // The effect itself, when it is one of those played from here.
     private unsafe ShotEffect? ReadEffect(string path)
     {
-        if (!CanPlay || Editor() is not { } editor) return null;
+        if (!CanPlay || Player() is not { } editor) return null;
         var shown = editor.Spawned().Where(s => s.Path == path).Select(s => editor.EffectAddress(s.Key)).FirstOrDefault(a => a != 0);
         if (shown == 0) return null;
         var effect = (VfxObject*)shown;

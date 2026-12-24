@@ -46,7 +46,7 @@ public sealed partial class Plugin
     {
         DrawNeed(captureFolder != null ? true : captureProblem != null ? false : null, "采集扩展", captureProblem ?? "录制用的 ReShade 扩展。");
         ImGui.SameLine();
-        DrawNeed(!editorSeen ? null : playError == null, "特效播放", playError ?? "由 VFXEditor 播放，它的窗口不用打开。");
+        DrawNeed(!editorSeen ? null : playError == null, "特效播放", playError ?? (UseOwn ? "由录制器自己播放，不需要 VFXEditor。" : "由 VFXEditor 播放，它的窗口不用打开。"));
         ImGui.SameLine();
         DrawNeed(inStudio ? true : null, inStudio ? "在摄影棚里" : "不在摄影棚",
             inStudio ? "干净的背景，适合录素材。" : "不在摄影棚也能录，但周围的特效可能混进来。用 /rtstudio 打开绿幕插件进棚。");
@@ -316,6 +316,7 @@ public sealed partial class Plugin
         ImGui.SetNextItemWidth(ImGui.GetFontSize() * 12);
         DrawSeconds("最长秒数###settingSeconds");
         DrawPlayOnRecord();
+        DrawPlayer();
         ImGui.Separator();
         ImGui.TextColored(Heading, "导出");
         DrawExportOptions();

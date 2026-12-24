@@ -194,6 +194,7 @@ internal static class PlaybackChecks
             arena.Settle("vfx/omen/eff/a.avfx", PresetSpawn.Self) == PresetSpawn.Self &&
             new SpawnAdvice(PresetSpawn.Self, "").Settle("bg/a.avfx", PresetSpawn.Target) == PresetSpawn.Target, "没有挂点的场地特效应只放在脚下，其他的照所选。");
         Fade();
+        OwnPlaybackChecks.Run();
         Console.WriteLine("Playback checks passed.");
     }
 

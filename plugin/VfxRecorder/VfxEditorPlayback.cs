@@ -7,9 +7,9 @@ namespace VfxRecorder;
 // same ones as its own Spawn popup, without opening the editor. Not tied to one build: every member
 // is checked by name and signature, so an update that changes them only switches playback off.
 // Must be called on the framework thread, as VFXEditor's own buttons are.
-internal sealed class VfxEditorPlayback
+internal sealed class VfxEditorPlayback : IEffectPlayer
 {
-    internal const string Missing = "播放需要已启用的 VFXEditor。没有它也能录制，只是要自己播放特效。";
+    internal const string Missing = "没有已启用的 VFXEditor。没有它也能录制，只是要自己播放特效。";
     private const string Changed = "这个版本的 VFXEditor 与录制器不兼容，播放已停用。仍可在 VFXEditor 里自己播放。";
     private readonly Action<string, bool> ground, self, target;
     private readonly Action clear;
@@ -77,7 +77,7 @@ internal sealed class VfxEditorPlayback
 
     // From one character to another, listed as VFXEditor lists its own, so that its
     // de-spawn and the game's removal both take it off the list. False: nothing was created.
-    internal unsafe bool PlayLink(string path, nint from, nint to)
+    public unsafe bool PlayLink(string path, nint from, nint to)
     {
         if (!CanLink) throw new InvalidOperationException("这个版本的 VFXEditor 不支持「自己 → 目标」。其他播放位置不受影响。");
         if (from == 0 || to == 0 || from == to) throw new InvalidOperationException("「自己 → 目标」需要先选中自己以外的一个目标。");
@@ -91,7 +91,7 @@ internal sealed class VfxEditorPlayback
     }
 
     // Tethers only: VFXEditor's own previews always have a type.
-    internal void ClearLinks(string? path = null)
+    public void ClearLinks(string? path = null)
     {
         if (!CanLink) return;
         foreach (var old in Spawned().Where(s => s.Spawn == null && (path == null || s.Path == path)).Select(s => s.Key).ToList())
@@ -122,25 +122,25 @@ internal sealed class VfxEditorPlayback
     internal bool IsActive => active();
 
     // Never with its own loop: VFXEditor repeats only when its "Loop" option is on. The recorder repeats instead.
-    internal void Play(string path, PresetSpawn spawn) =>
+    public void Play(string path, PresetSpawn spawn) =>
         (spawn switch { PresetSpawn.Self => self, PresetSpawn.Target => target, _ => ground })(path, false);
 
-    internal bool CanResize => placedEffect != null && scaleEffect != null && updateEffect != null;
+    public bool CanResize => placedEffect != null && scaleEffect != null && updateEffect != null;
 
     internal bool IsPlaced(object key) => placedEffect != null && key.GetType() == placedEffect;
 
     // As many times what the effect was made.
-    internal void Resize(object key, EffectScale scale)
+    public void Resize(object key, EffectScale scale)
     {
         if (!CanResize || !IsPlaced(key) || !spawned.Contains(key)) return;
         scaleEffect!.Invoke(key, [new System.Numerics.Vector3((float)scale.X, (float)scale.Y, (float)scale.Z)]);
         updateEffect!.Invoke(key, null);
     }
 
-    internal bool CanArrange => CanResize && moveEffect != null && turnEffect != null;
+    public bool CanArrange => CanResize && moveEffect != null && turnEffect != null;
 
     // One part of a set, where the set has it.
-    internal void Arrange(object key, System.Numerics.Vector3 position, float turn, EffectScale scale)
+    public void Arrange(object key, System.Numerics.Vector3 position, float turn, EffectScale scale)
     {
         if (!CanArrange || !IsPlaced(key) || !spawned.Contains(key)) return;
         moveEffect!.Invoke(key, [position]);
@@ -149,11 +149,11 @@ internal sealed class VfxEditorPlayback
     }
 
     // The game object of an effect placed in the scene; 0 for any other, and when this form of the list does not tell.
-    internal unsafe nint EffectAddress(object key) => IsPlaced(key) && key.GetType().GetField("Vfx") is { FieldType.IsPointer: true } field
+    public unsafe nint EffectAddress(object key) => IsPlaced(key) && key.GetType().GetField("Vfx") is { FieldType.IsPointer: true } field
         ? (nint)Pointer.Unbox((Pointer)field.GetValue(key)!) : 0;
 
     // One preview, as VFXEditor removes its own. False when this form of the list does not tell how.
-    internal bool Remove(object key)
+    public bool Remove(object key)
     {
         if (tupleItem != null || !spawned.Contains(key) || key.GetType().GetMethod("Remove", Type.EmptyTypes) is not { } remove) return false;
         spawned.Remove(key);
@@ -162,10 +162,10 @@ internal sealed class VfxEditorPlayback
     }
 
     // Removes every preview VFXEditor shows, also those started in the editor.
-    internal void Clear() => clear();
+    public void Clear() => clear();
 
     // The previews on screen: key, path and how each was played.
-    internal List<(object Key, string Path, PresetSpawn? Spawn)> Spawned()
+    public List<(object Key, string Path, PresetSpawn? Spawn)> Spawned()
     {
         var list = new List<(object, string, PresetSpawn?)>();
         foreach (DictionaryEntry entry in spawned)

@@ -1,10 +1,11 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Plugin.Services;
 
 namespace VfxRecorder;
 
-// S10: play the selected preset from the panel through VFXEditor, once or repeated, and learn
-// from VFXEditor how an effect is played when the user plays it there.
+// S10: play the selected preset from the panel, once or repeated, and learn from VFXEditor how an
+// effect is played when the user plays it there. U3: the recorder plays it itself.
 public sealed partial class Plugin
 {
     private enum PlayAction { None, Once, Loop, Stop }
@@ -65,7 +66,8 @@ public sealed partial class Plugin
         if (ImGui.Button("停止")) playRequest = new(PlayAction.Stop, preset.Path, spawn);
         ImGui.EndDisabled();
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("停止循环，并清掉 VFXEditor 里所有正在显示的预览，包括在编辑器里自己放的。");
+            ImGui.SetTooltip(UseOwn ? "停止循环，并清掉录制器放的所有特效。在 VFXEditor 里自己放的不受影响。"
+                : "停止循环，并清掉 VFXEditor 里所有正在显示的预览，包括在编辑器里自己放的。");
         ImGui.SameLine();
         if (ImGui.SmallButton("复制路径")) ImGui.SetClipboardText(preset.Parts is { } own ? string.Join("\n", own.Select(p => p.Path).Distinct()) : preset.Path);
         ImGui.SameLine();
@@ -73,7 +75,8 @@ public sealed partial class Plugin
             playNotice = commands.ProcessCommand("/vfxedit") ? "" : "未找到 /vfxedit。请用 /xlplugins 安装或启用 VFXEditor。";
         if (playError != null) WrappedPresetText(playError);
         else if (verificationRun is { Phase: VerifyPhase.Empty }) ImGui.TextDisabled("正在采空场，采完就能播放。");
-        else if (Looping) ImGui.TextDisabled($"正在循环播放 · 由 VFXEditor {editorVersion} 播放，它的窗口不用打开");
+        else if (Looping) ImGui.TextDisabled(UseOwn ? "正在循环播放" : $"正在循环播放 · 由 VFXEditor {editorVersion} 播放，它的窗口不用打开");
+        DrawEditorPreviews();
         if (playNotice.Length > 0) WrappedPresetText(playNotice);
     }
 
@@ -136,17 +139,93 @@ public sealed partial class Plugin
         catch (Exception error) { playNotice = "无法保存播放位置。" + error.Message; }
     }
 
-    private VfxEditorPlayback? Editor()
+    private GameEffects? gameEffects;
+    private OwnPlayback? own;
+    private string? ownProblem;   // why the recorder cannot play by itself
+    private bool UseOwn => own != null && !shortcutSettings.PlayWithEditor;
+    private volatile bool changePlayer, clearEditor;
+    private volatile int editorPreviews;   // played in VFXEditor, while the recorder plays its own
+    private long editorCheckedTicks;
+
+    // A game version where the functions are not found leaves playback to VFXEditor, as before.
+    private void PrepareOwnPlayback(ISigScanner scanner, IGameInteropProvider interop)
     {
         try
         {
-            var editor = VfxEditorPlayback.Find(a => pi.GetPlugin(a) is { InternalName: "VFXEditor", IsLoaded: true });
+            gameEffects = new(scanner, interop, log);
+            own = new(gameEffects, CharacterFor, presetData.FileExists);
+        }
+        catch (Exception error)
+        {
+            ownProblem = error is InvalidOperationException ? error.Message : "录制器不能自己播放特效。" + error.GetBaseException().Message;
+            log.Warning(error, "The recorder cannot play effects by itself");
+        }
+    }
+
+    private OwnPlayback.Character? CharacterFor(PresetSpawn spawn) =>
+        (spawn == PresetSpawn.Target ? targets.Target : verificationObjects.LocalPlayer) is { } actor
+            ? new(actor.GameObjectId, actor.Address, actor.Position, actor.Rotation) : null;
+
+    private bool Here(ulong id, nint address) => verificationObjects.SearchById(id)?.Address == address;
+
+    private void DrawPlayer()
+    {
+        bool editor = shortcutSettings.PlayWithEditor;
+        ImGui.BeginDisabled(own == null || IsBusy());
+        if (ImGui.Checkbox("改用 VFXEditor 播放特效", ref editor)) changePlayer = true;
+        ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("平时不用勾选：录制器自己播放，不需要 VFXEditor。\n如果某个特效播放得不对，可以勾选后用 VFXEditor 再放一次对比。");
+        if (ownProblem != null) WrappedPresetText(ownProblem + "现在由 VFXEditor 播放。");
+    }
+
+    // They would be recorded too, and "stop" does not reach them.
+    private void DrawEditorPreviews()
+    {
+        if (editorPreviews is not (> 0 and var count)) return;
+        ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f));
+        WrappedPresetText($"VFXEditor 里还有 {count} 个特效在播放，会一起录进去。");
+        ImGui.PopStyleColor();
+        if (ImGui.SmallButton("清掉 VFXEditor 里的特效")) clearEditor = true;
+    }
+
+    private VfxEditorPlayback FindEditor() => VfxEditorPlayback.Find(a => pi.GetPlugin(a) is { InternalName: "VFXEditor", IsLoaded: true });
+
+    // What plays in VFXEditor while the recorder plays its own.
+    private void WatchEditor()
+    {
+        bool clear = clearEditor;
+        clearEditor = false;
+        if (!clear && Environment.TickCount64 - editorCheckedTicks < 500) return;
+        editorCheckedTicks = Environment.TickCount64;
+        try
+        {
+            var editor = FindEditor();
+            if (clear) editor.Clear();
+            var shown = editor.Spawned();
+            editorPreviews = shown.Count;
+            LearnSpawn(shown);
+        }
+        catch (InvalidOperationException) { editorPreviews = 0; }   // not there, or not readable: nothing to say
+    }
+
+    private IEffectPlayer? Player()
+    {
+        if (UseOwn)
+        {
+            (playError, editorSeen, editorVersion, canResize, canArrange) = (null, true, "", true, true);
+            return own;
+        }
+        try
+        {
+            editorPreviews = 0;
+            var editor = FindEditor();
             (playError, editorSeen, editorVersion, canResize, canArrange) = (null, true, editor.Version, editor.CanResize, editor.CanArrange);
             return editor;
         }
         catch (InvalidOperationException error)
         {
-            (playError, editorSeen) = (error.Message, true);
+            (playError, editorSeen) = (ownProblem + error.Message, true);
             loopPath = null;
             linkEnds = null;   // VFXEditor removes its previews when it unloads
             return null;
@@ -158,12 +237,23 @@ public sealed partial class Plugin
     {
         var request = Interlocked.Exchange(ref playRequest, null);
         bool due = request != null || resizeRequest != null || Looping || verifyPlaybackAt != 0 || autoPlay != null || linkEnds != null || verifyAfterStop != null ||
-            Environment.TickCount64 - playCheckedTicks > 500;
+            changePlayer || clearEditor || own is { IsActive: true } || Environment.TickCount64 - playCheckedTicks > 500;
         if (!due) return;
         playCheckedTicks = Environment.TickCount64;
         inStudio = client.IsLoggedIn && StandsInStudio();
         CheckFloor();
-        var editor = Editor();
+        if (changePlayer)
+        {
+            changePlayer = false;
+            if (!IsBusy())
+            {
+                RemoveOwnEffects();   // with the one that played them
+                lastSpawns.Clear();
+                shortcutSettings.PlayWithEditor = !shortcutSettings.PlayWithEditor;
+                pi.SavePluginConfig(shortcutSettings);
+            }
+        }
+        var editor = Player();
         if (verifyAfterStop is { } waiting && Environment.TickCount64 >= waiting.At)
         {
             verifyAfterStop = null;
@@ -173,6 +263,9 @@ public sealed partial class Plugin
         try
         {
             GuardLink(editor);
+            // Every frame while something is on screen: it does not outlive the characters or the area.
+            if (!InWorld) own?.Clear();
+            else own?.DropLost(holder => Here(holder.Id, holder.Address));
             if (recordedLink && genericTrial is not { Recording: true, Exporting: false })
             {
                 // The take is over; a tether would stay for good.
@@ -242,22 +335,23 @@ public sealed partial class Plugin
                 else if (loopPath == null || Environment.TickCount64 >= verifyPlaybackAt + VerifyShowMs)
                 {
                     verifyPlaybackAt = 0;
-                    playNotice = "特效没有出现在 VFXEditor 的预览里，没有开始采样。请检查播放位置，或自己播放后点「已在播放，采样」。";
+                    playNotice = "特效没有播放出来，没有开始采样。请检查播放位置，或自己播放后点「已在播放，采样」。";
                 }
             }
-            LearnSpawn(shown);
+            if (UseOwn) WatchEditor();
+            else LearnSpawn(shown);
         }
         catch (Exception error)
         {
             loopPath = null;
             verifyPlaybackAt = 0;
             playNotice = "播放没有完成：" + error.GetBaseException().Message;
-            log.Warning(error, "VFXEditor playback failed");
+            log.Warning(error, "Playback failed");
         }
     }
 
     // All parts in one frame, so that they start together.
-    private void PlaySet(VfxEditorPlayback editor, string path, IReadOnlyList<PresetPart> parts)
+    private void PlaySet(IEffectPlayer editor, string path, IReadOnlyList<PresetPart> parts)
     {
         if (!editor.CanArrange) throw new InvalidOperationException("这个版本的 VFXEditor 不能摆放部件，请改为逐个播放。");
         // Checked first: a set with a part missing would look finished.
@@ -271,7 +365,7 @@ public sealed partial class Plugin
             var before = editor.Spawned().Select(s => s.Key).ToHashSet();
             editor.Play(part.Path, PresetSpawn.Ground);
             var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
-            if (added.Count == 0) throw new InvalidOperationException($"VFXEditor 没有放出部件 {part.Path}，整套不完整。请点「停止」清掉其余部件。");
+            if (added.Count == 0) throw new InvalidOperationException($"没有放出部件 {part.Path}，整套不完整。请点「停止」清掉其余部件。");
             var (position, turn) = part.Place(PlaceOf(player.Position), player.Rotation);
             foreach (var s in added)
             {
@@ -285,7 +379,7 @@ public sealed partial class Plugin
         playNotice = "";
     }
 
-    private void PlayOnce(VfxEditorPlayback editor, string path, PresetSpawn spawn, EffectScale size, IReadOnlyList<PresetPart>? parts)
+    private void PlayOnce(IEffectPlayer editor, string path, PresetSpawn spawn, EffectScale size, IReadOnlyList<PresetPart>? parts)
     {
         loopRespawnAt = 0;
         if (parts != null) { PlaySet(editor, path, parts); return; }
@@ -313,8 +407,8 @@ public sealed partial class Plugin
         var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
         if (added.Count == 0)
             throw new InvalidOperationException(spawn == PresetSpawn.Target
-                ? "VFXEditor 没有播放出来。「目标」需要先选中一个目标。"
-                : "VFXEditor 没有播放出来。请确认角色已经载入，路径在游戏里存在（VFXEditor 会弹出提示）。");
+                ? "没有播放出来。「目标」需要先选中一个目标。"
+                : "没有播放出来。请确认角色已经载入，路径在游戏里存在。");
         lastSpawns.Clear();
         foreach (var s in added)
         {
@@ -338,7 +432,7 @@ public sealed partial class Plugin
     }
 
     // In the same update that made the effect, before the game draws it.
-    private void OpenFade(VfxEditorPlayback editor, object key, string path)
+    private void OpenFade(IEffectPlayer editor, object key, string path)
     {
         var result = EffectFade.Open(editor.EffectAddress(key), out string before);
         if (result == EffectFade.Result.Opened) log.Information("Distance fade of {Path} taken off: {Before}", path, before);
@@ -396,7 +490,9 @@ public sealed partial class Plugin
     private void RemoveOwnEffects()
     {
         (loopPath, linkEnds) = (null, null);
-        if (ownSpawns.Count == 0 && !standin.Exists || Editor() is not { } editor) return;
+        own?.Clear();   // nothing in it is anybody else's
+        if (UseOwn) { ownSpawns.Clear(); return; }
+        if (ownSpawns.Count == 0 && !standin.Exists || Player() is not { } editor) return;
         editor.ClearLinks();
         var left = editor.Spawned();
         // In a form of the list that cannot remove one alone, only when nothing else is there.
@@ -407,10 +503,9 @@ public sealed partial class Plugin
 
     private bool InWorld => client.IsLoggedIn && !ChangingArea && verificationObjects.LocalPlayer != null;
 
-    private void GuardLink(VfxEditorPlayback editor)
+    private void GuardLink(IEffectPlayer editor)
     {
         if (linkEnds is not { } ends) return;
-        bool Here(ulong id, nint address) => verificationObjects.SearchById(id)?.Address == address;
         if (client.IsLoggedIn && !condition[ConditionFlag.BetweenAreas] && !condition[ConditionFlag.BetweenAreas51] &&
             Here(ends.From.Id, ends.From.Address) && (ends.To.Standin ? standin.Alive && standin.Address == ends.To.Address : Here(ends.To.Id, ends.To.Address)))
         {

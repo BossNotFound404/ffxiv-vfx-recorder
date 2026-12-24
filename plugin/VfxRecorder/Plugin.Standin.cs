@@ -130,6 +130,6 @@ public sealed partial class Plugin
         if (linkEnds is not { To.Standin: true }) return;
         linkEnds = null;
         loopPath = null;
-        Editor()?.ClearLinks();
+        Player()?.ClearLinks();
     }
 }

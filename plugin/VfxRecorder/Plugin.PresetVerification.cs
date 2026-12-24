@@ -74,7 +74,7 @@ public sealed partial class Plugin
             WrappedPresetText(run.StopReason.Length > 0 ? run.StopReason : phase switch
             {
                 VerifyPhase.Empty => $"正在采空场 {run.Samples}/{EmptySamples}。保持机位，先不要播放特效。",
-                VerifyPhase.AwaitPlayback => "空场已采好。点「循环播放并采样」，录制器会让 VFXEditor 循环播放这个预设，出现后自动采样。也可以自己播放或连续触发，画面中央出现目标后点「已在播放，采样」。期间只播放这一项，最多等 2 分钟。",
+                VerifyPhase.AwaitPlayback => "空场已采好。点「循环播放并采样」，录制器会循环播放这个预设，出现后自动采样。也可以自己播放或连续触发，画面中央出现目标后点「已在播放，采样」。期间只播放这一项，最多等 2 分钟。",
                 VerifyPhase.Playing => $"正在采播放画面 {run.Samples}/{PlayingSamples}。保持机位，让目标持续可见；短特效请重复触发。",
                 VerifyPhase.Pixel => run.PixelChecks ? $"正在核对候选绘制的实际像素。请保持播放和机位。已开始 {run.Samples} 次单笔取样。"
                     : "正在比较空场与播放样本……",
@@ -100,7 +100,7 @@ public sealed partial class Plugin
             return;
         }
 
-        WrappedPresetText("固定机位，让特效出现在画面中央，把录制器、VFXEditor 面板和鼠标移到边缘。点下方按钮先采空场（特效还在播放时会自动停掉），再按提示播放特效。");
+        WrappedPresetText("固定机位，让特效出现在画面中央，把录制器面板和鼠标移到边缘。点下方按钮先采空场（特效还在播放时会自动停掉），再按提示播放特效。");
         var current = verificationTarget;
         bool ready = current != null && current.Path == selected.Path;
         if (ready && current!.CacheNotice.Length > 0) WrappedPresetText(current.CacheNotice);

@@ -16,6 +16,7 @@
     <Compile Include="../VfxRecorder/FrozenInputsDiagnostic.cs" Link="FrozenInputsDiagnostic.cs" />
     <Compile Include="../VfxRecorder/PresetLibrary.cs" Link="PresetLibrary.cs" />
     <Compile Include="../VfxRecorder/VfxEditorPlayback.cs" Link="VfxEditorPlayback.cs" />
+    <Compile Include="../VfxRecorder/EffectPlayer.cs" Link="EffectPlayer.cs" />
     <Compile Include="../VfxRecorder/SpawnAdvice.cs" Link="SpawnAdvice.cs" />
     <Compile Include="../VfxRecorder/EffectFade.cs" Link="EffectFade.cs" />
     <Compile Include="../VfxRecorder/Standin.cs" Link="Standin.cs" />
