@@ -214,7 +214,12 @@ public sealed partial class Plugin : IDalamudPlugin
         }
         if (tabs)
         {
-            if (ImGui.BeginTabItem("批量录制###batchTab"))
+            if (ImGui.BeginTabItem("从录像添加###replayTab"))
+            {
+                DrawReplay();
+                ImGui.EndTabItem();
+            }
+            if (ImGui.BeginTabItem("批量录制###batchTab", selectBatchTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
             {
                 DrawBatch();
                 ImGui.EndTabItem();
@@ -224,7 +229,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 DrawLibrary();
                 ImGui.EndTabItem();
             }
-            selectLibraryTab = false;
+            selectLibraryTab = selectBatchTab = false;
             ImGui.EndTabBar();
         }
         ImGui.End();
@@ -527,6 +532,7 @@ public sealed partial class Plugin : IDalamudPlugin
         DisposeReview();
         DisposeRendererFrame();
         lifetime.Cancel();
+        StopReplayReading();
         DisposePresetVerification();
         if (job is { } pending)
             _ = pending.Work.ContinueWith(task => { _ = task.Exception; lifetime.Dispose(); },

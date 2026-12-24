@@ -60,6 +60,13 @@ foreach (var (cast, spawn, control, result) in new (ushort, ushort, ushort, usho
     string plain = JsonSerializer.Serialize(report, new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
     Check(plain.Contains("真名") && !plain.Contains(PlayerName) && !json.Contains(Player.ToString()), "清单里没有玩家的名字和编号");
 
+    // The recorder's own list (R7).
+    var picked = ReplayPick.Read(made.Bytes(), new Fake(), id => "副本" + id, new DateTime(2026, 12, 20), default);
+    Check(picked is { Duty: "副本5", Pulls: 2 } && picked.Rows.Where(r => r.Count > 0).Select(r => (r.Kind, r.Count)).SequenceEqual(report.Effects.Select(e => (e.Kind, e.Uses.Count))), "录制器里的清单和网页一致");
+    Check(picked.Rows.First(r => r.Kind == EffectList.Area) is { First: "第 1 次 0:05.0", Entry: null, Info: "不能做成预设" } && ReplayPick.Shape(12, 40, 10) == "直线 40 × 10 米" && picked.Rows.All(r => !r.Detail.Contains(PlayerName) && !r.Detail.Contains(Player.ToString())), "写明首次出现和大小，没有玩家的名字和编号");
+    var stopped = new CancellationTokenSource(); stopped.Cancel();
+    try { ReplayPick.Read(made.Bytes(), new Fake(), id => "", default, stopped.Token); Check(false, "取消后应停止"); } catch (OperationCanceledException) { }
+
     var cut = made.Bytes()[..^5];
     Check(!new ReplayFile(cut).Complete && EffectList.Read(new ReplayFile(cut), new Fake()).Problems.Any(p => p.Contains("不完整")), "断开的录像会说明");
 
@@ -132,6 +139,34 @@ try
     library.ImportFile(pack);
     Check(library.Presets.Single(p => p.Path == "vfx/omen/eff/a.avfx") is { Group: "副本", KnownSpawn: PresetSpawn.Ground, Size: 100, Width: 16 }, "录制器导入后带着位置和长宽");
     Check(library.Presets.Single(p => p.Path == "vfx/x/c.avfx") is { Name: "我的名字", Note: "我的备注" } && library.Presets.Count == 7, "已有的预设不改动");
+    // The recorder adds the same presets without a file.
+    string other = Path.Combine(temp, "other");
+    var direct = new PresetLibrary(other);
+    direct.SavePreset("vfx/x/c.avfx", "我的名字", "我的备注", PresetLibrary.DefaultGroup);
+    var chosen = two.Where(e => e.Preset != null).Select(e => e.Preset!).Append(set).Distinct().Select(p => ReplayPick.ToPreset(p, "x")).ToArray();
+    var (where, fresh) = direct.AddAll(" 副本 ", chosen);
+    string Plain(PresetLibrary l) => JsonSerializer.Serialize(l.Presets.Select(p => new { p.Path, p.Name, p.Note, p.Group, p.Spawn, p.Size, p.Width, p.Height, p.Parts }));
+    Check(where == "副本" && fresh.Count == 4 && Plain(direct) == Plain(library) && Plain(new PresetLibrary(other)) == Plain(library), "直接加入和导入文件的结果一样");
+    var kept = Directory.GetFiles(other, "*.bak");
+    Check(kept.Length == 1 && !File.ReadAllText(kept[0]).Contains("scene_set"), "加入前的预设库留有备份");
+    Check(direct.AddAll("副本", chosen).Added.Count == 0 && Directory.GetFiles(other, "*.bak").Length == 1, "全都有了就不写入");
+    string saved = File.ReadAllText(Path.Combine(other, "effect-presets.json"));
+    foreach (var wrong in new[] { new EffectPreset("bad path", "x", "", ""), new EffectPreset("vfx/x/new.avfx", "", "", ""), new EffectPreset(PresetLibrary.SetFolder + "a/b.avfx", "x", "", "") })
+    {
+        bool threw = false;
+        try { direct.AddAll("新分组", [new("vfx/x/good.avfx", "好的", "", ""), wrong]); } catch (InvalidDataException) { threw = true; }
+        Check(threw && File.ReadAllText(Path.Combine(other, "effect-presets.json")) == saved, "有一个不对就整批不加");
+    }
+    // Finding recordings.
+    string games = Path.Combine(temp, "game"), replays = Path.Combine(games, "My Games", "FINAL FANTASY XIV - A Realm Reborn", "replay");
+    Check(ReplayPick.Folder(games, temp) == null, "没有录像文件夹时不报错");
+    Directory.CreateDirectory(Path.Combine(replays, "deleted"));
+    var big = new byte[1_200_000]; "FFXIVREPLAY"u8.CopyTo(big); big[0x20] = 5;
+    for (int i = 0; i < 33; i++) { string at = Path.Combine(replays, i % 2 == 0 ? "" : "deleted", i + ".dat"); File.WriteAllBytes(at, big); File.SetLastWriteTime(at, new DateTime(2026, 1, 1).AddDays(i)); }
+    File.WriteAllBytes(Path.Combine(replays, "small.dat"), big[..2000]); File.WriteAllBytes(Path.Combine(replays, "strange.dat"), new byte[1_200_000]);
+    var recent = ReplayPick.Recent(ReplayPick.Folder(temp, games)!);
+    Check(recent.Length == ReplayPick.Listed && Path.GetFileName(recent[0].File) == "32.dat" && recent[0].Duty == 5 && ReplayPick.Load(recent[0].File).Length == big.Length, "列出最近的录像，跳过太短的和不是录像的");
+    Check(ReplayPick.Clock(-0.04) == "0:00.0" && ReplayPick.Clock(-61.26) == "-1:01.3" && ReplayPick.Clock(59.97) == "1:00.0", "时间写法");
     Check(library.Presets.Single(p => p.IsSet).Parts is [{ Path: "bg/a/big.avfx" }, { X: 3, Turn: 90 }, _], "录制器导入整套后带着全部部件");
 }
 finally { Directory.Delete(temp, true); }

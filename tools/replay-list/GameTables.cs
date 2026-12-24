@@ -12,7 +12,7 @@ using VfxRecorder;
 
 namespace ReplayList;
 
-internal sealed partial class GameTables : IGameTables
+internal sealed partial class GameTables : IGameTables, IDisposable
 {
     private readonly GameData game;
     private readonly Dictionary<uint, ActionInfo?> actions = [];
@@ -32,6 +32,9 @@ internal sealed partial class GameTables : IGameTables
         headMarkers = Paths("Lockon", "vfx/lockon/eff/");
         tethers = Paths("Channeling", "vfx/channeling/eff/");
     }
+
+    // The files it keeps open.
+    public void Dispose() => ((object)game as IDisposable)?.Dispose();
 
     private static GameData Open(string sqpack, Language language) =>
         new(sqpack, new LuminaOptions { PanicOnSheetChecksumMismatch = false, DefaultExcelLanguage = language });

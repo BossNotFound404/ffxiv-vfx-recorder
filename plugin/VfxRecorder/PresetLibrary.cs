@@ -307,6 +307,26 @@ internal sealed class PresetLibrary
         }
     }
 
+    // R7: all of them or, when one is not valid, none. A path that is there already is left as it is.
+    // The library as it was stays beside it.
+    internal (string Group, IReadOnlyList<EffectPreset> Added) AddAll(string group, IEnumerable<EffectPreset> presets)
+    {
+        string name = Label(group, MaxGroupLength, "分组名称");
+        lock (sync)
+        {
+            string target = FindGroup(state, name) ?? name;
+            var paths = state.Presets.Select(p => p.Path).ToHashSet(StringComparer.Ordinal);
+            var added = presets.Select(p => Normalize(p with { Group = target })).Where(p => paths.Add(p.Path)).ToList();
+            if (added.Any(p => p.IsSet && p.Parts == null)) throw new InvalidDataException("有整套预设的部件无效。");
+            if (added.Count == 0) return (target, added);
+            if (!readOnly && File.Exists(storeFile))
+                File.Copy(storeFile, $"{storeFile}.before-{DateTime.Now:yyyyMMdd-HHmmss-fff}.bak", overwrite: false);
+            Commit(state with { Groups = state.Groups.Contains(target) ? state.Groups : [.. state.Groups, target], Presets = [.. state.Presets, .. added],
+                SelectedPath = state.SelectedPath == "" ? added[0].Path : state.SelectedPath });
+            return (target, added);
+        }
+    }
+
     internal void ExportFile(string file, IEnumerable<string> paths, IEnumerable<string>? groups = null)
     {
         string destination = ShareFilePath(file);
