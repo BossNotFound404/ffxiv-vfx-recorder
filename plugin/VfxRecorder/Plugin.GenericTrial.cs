@@ -12,7 +12,7 @@ namespace VfxRecorder;
 public sealed partial class Plugin
 {
     private sealed record GenericOutput(Guid RunId, string Index, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
-        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote, string? Shot = null);
+        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote, string? Shot = null, string? Sound = null);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
         internal readonly Guid RunId = runId;
@@ -195,6 +195,7 @@ public sealed partial class Plugin
             if (output.Preview is { } picture) DrawPreviewPicture(picture);
             if (output.PreviewNote is { Length: > 0 } previewNote) WrappedPresetText(previewNote);
             if (output.Shot is { Length: > 0 } shot) WrappedPresetText("拍摄记录：" + shot);
+            if (output.Sound is { Length: > 0 } sound) WrappedPresetText("音效：" + sound);
             WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。" +
                 "其他剪辑软件：把 03-video 里的 multiply 设为「正片叠底」、add 设为「相加」叠在画面上（见导入说明.txt）。");
             if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
@@ -303,6 +304,12 @@ public sealed partial class Plugin
         if (ImGui.Checkbox("生成预览图（最亮一帧的透明 PNG，多用几秒到十几秒）", ref preview))
         {
             shortcutSettings.ExportPreview = preview;
+            changed = true;
+        }
+        bool sound = shortcutSettings.ExportSound;
+        if (ImGui.Checkbox("附带音效（从游戏文件里读出这个特效的声音，存成 WAV）", ref sound))
+        {
+            shortcutSettings.ExportSound = sound;
             changed = true;
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
@@ -447,7 +454,7 @@ public sealed partial class Plugin
 
     private Task<string>? compactTask;
     // Folder work that must not overlap a recording or another export (S8, astra I05).
-    private bool FolderWorkBusy => reexportTask is { IsCompleted: false } || verifyTask is { IsCompleted: false } ||
+    private bool FolderWorkBusy => soundTask is { IsCompleted: false } || reexportTask is { IsCompleted: false } || verifyTask is { IsCompleted: false } ||
         compactTask is { IsCompleted: false };
     private string compactNotice = "";
     private bool compactConfirm;
@@ -559,6 +566,7 @@ public sealed partial class Plugin
             var preset = pickedPreset!;   // checked by GenericStartProblem: the plan belongs to it
             var assembly = pi.AssemblyLocation;
             var options = GenericExportOptions();
+            bool withSound = shortcutSettings.ExportSound;
             // S10: decided now; played on the framework thread once the add-on has the request.
             PlayRequest? play = (shortcutSettings.PlayOnRecord || BatchActive) && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset), ScaleFor(preset), preset.Parts) : null;
             next.EffectPath = preset.Path;
@@ -575,10 +583,11 @@ public sealed partial class Plugin
                 try { next.Shot?.Write(take.Index, take.Request.Token); }
                 catch (Exception error) { log.Warning(error, "Could not save how the take was shot"); }
                 var result = await GenericSequence.ExportAsync(assembly, take, options, next.Stop.Token).ConfigureAwait(false);
+                string? sound = withSound ? AddSounds(result.Folder, preset, next.Stop.Token) : null;
                 // What this export actually left, not what the setting says now (S8, astra I05).
                 bool rawKept = File.Exists(take.Index) && !File.Exists(take.Index + ".raw-deleted.json");
                 return new GenericOutput(next.RunId, take.Index, result.Folder, take.Frames, take.AffineMismatchFrames,
-                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote, result.Shot);
+                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote, result.Shot, sound);
             });
             genericNotice = "";
             genericNotShown = false;

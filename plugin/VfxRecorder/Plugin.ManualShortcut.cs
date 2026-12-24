@@ -34,6 +34,7 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool ShowLegacyRecorder { get; set; }
     // S9: the brightest frame as a transparent picture in every export.
     public bool ExportPreview { get; set; } = true;
+    public bool ExportSound { get; set; } = true;   // R8
     // S10: play the preset once through VFXEditor when a take has started.
     public bool PlayOnRecord { get; set; } = true;
     // S11d: how solid a tether's stand-in is, for screen recordings that should not show it.

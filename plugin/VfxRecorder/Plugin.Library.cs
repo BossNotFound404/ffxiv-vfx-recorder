@@ -85,6 +85,7 @@ public sealed partial class Plugin
 
         string[] formats = ChosenFormats();
         bool busy = IsBusy() || genericTrial != null || compactTask != null || StillBusy;
+        PollSounds();
         ImGui.SetNextItemWidth(180);
         ImGui.InputTextWithHint("###librarySearch", "按名字搜索", ref librarySearch, 80);
         ImGui.SameLine();
@@ -121,6 +122,7 @@ public sealed partial class Plugin
             (pending.Count > 0 ? $" · 待处理 {pending.Count} 条" : "") +
             $" · 补导出格式：{string.Join("、", formats.Select(GenericSequence.FormatName))}（在「录制 › 导出设置」中选择）");
         if (reexportNotice.Length > 0) WrappedPresetText(reexportNotice);
+        DrawSoundBatch(list, busy);
         ImGui.Separator();
 
         if (pending.Count > 0)
@@ -151,7 +153,7 @@ public sealed partial class Plugin
         string when = entry.Modified > 0 ? " · " + DateTimeOffset.FromUnixTimeSeconds(entry.Modified).ToLocalTime().ToString("MM-dd HH:mm") : "";
         WrappedPresetText(entry.ManifestText is { } manifest
             ? $"{manifest} · {entry.FramesText} · 等待恢复"
-            : $"{length}{entry.FramesText} · {entry.HaveText} · {entry.RawText}{when}");
+            : $"{length}{entry.FramesText} · {entry.HaveText}{(soundCounts.TryGetValue(entry.Folder, out int sounds) ? $" · {sounds} 个音效" : "")} · {entry.RawText}{when}");
         if (entry.Shot is { } shot) WrappedPresetText(shot);
         if (entry.DamagedText is { } damaged) WrappedPresetText(damaged);
         if (entry.PendingText is { } text) WrappedPresetText(text + "（备份目录中的 journal.json 记录了每一步。）");
@@ -183,6 +185,7 @@ public sealed partial class Plugin
                 ImGui.SameLine();
                 DrawStillButton(entry.Index, entry.Folder, entry.Folder);
             }
+            if (entry.Interrupted == null) DrawSoundButton(entry);
             ImGui.SameLine();
             if (ImGui.SmallButton("复制名字")) ImGui.SetClipboardText(entry.Name);
         }

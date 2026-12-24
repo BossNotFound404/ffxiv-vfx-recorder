@@ -149,7 +149,9 @@ def generic_preview_files(report, times, importer):
              "add 放在最上层并设为「相加 / 线性减淡（添加）」。不要用「滤色」代替「相加」。\n\n"
              "图层记录的是游戏后处理之前的颜色，按屏幕值直接合成。游戏之后还会提亮画面，所以明亮的特效可能比游戏里偏暗："
              "After Effects 导入时可选「相加层提亮」，默认关闭；其他软件可把 add 层提亮约 1.4 倍。很淡的特效不用提亮。"
-             "视频把超过 1 的高光截断为白色，需要完整精度时请导出 EXR。\n")
+             "视频把超过 1 的高光截断为白色，需要完整精度时请导出 EXR。\n\n"
+             "如果有 04-audio 文件夹，里面是这个特效的音效（WAV）。After Effects 导入时会放到对应时间；"
+             "其他软件请看其中「音效.json」里的 start（从画面第一帧起的秒数）。\n")
     files = {
         "sequence.json": json.dumps(report, indent=2, allow_nan=False).encode("utf-8") + b"\n",
         importer: Path(__file__).with_name("generic_sequence_import.jsx").read_text(encoding="utf-8-sig")

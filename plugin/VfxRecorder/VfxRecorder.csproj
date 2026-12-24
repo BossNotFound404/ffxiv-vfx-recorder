@@ -18,6 +18,7 @@
       <Private>false</Private>
     </Reference>
     <Compile Include="../../tools/replay-list/ReplayFile.cs;../../tools/replay-list/PacketMap.cs;../../tools/replay-list/EffectList.cs;../../tools/replay-list/SceneStages.cs;../../tools/replay-list/PresetMaker.cs;../../tools/replay-list/GameTables.cs" LinkBase="ReplayList" />
+    <EmbeddedResource Include="../../tools/graphics/generic_sequence_import.jsx" LogicalName="generic_sequence_import.jsx" />
     <None Update="VfxRecorder.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

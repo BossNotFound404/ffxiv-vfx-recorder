@@ -14,7 +14,8 @@ let dialogs = 0;
 class FootageItem {}
 class ImportOptions { constructor(f) { this.file = f; } }
 const BlendingMode = { MULTIPLY: "multiply", ADD: "add" }, KeyframeInterpolationType = { HOLD: 1 };
-function File(p) { return { exists: !/template/.test(p), name: p, parent: { fsName: "root" }, fsName: p }; }
+function File(p) { return { exists: /音效.json/.test(p) ? !!input.sounds : !/template|gone/.test(p), name: p, parent: { fsName: "root" }, fsName: p,
+  open() { return true; }, read() { return typeof input.sounds === "string" ? input.sounds : JSON.stringify(input.sounds, null, 2); }, close() {} }; }
 File.fileName = "x";
 const $ = { fileName: "x.jsx" };
 function alert(t) { alerts.push(t); }
@@ -39,7 +40,7 @@ class Window {
 }
 function property(v) { return { value: v, setValue(x) { if (!input.stuck) this.value = x; } }; }
 function layer(source) {
-  const l = { source, effects: [], numKeys: 0, setValuesAtTimes() {}, removeKey() {}, setInterpolationTypeAtKey() {},
+  const l = { source, moveToEnd() { l.last = true; }, audioEnabled: true, startTime: 0, effects: [], numKeys: 0, setValuesAtTimes() {}, removeKey() {}, setInterpolationTypeAtKey() {},
     property(n) {
       if (n !== "ADBE Effect Parade") return l;
       return { addProperty(name) {
@@ -52,13 +53,13 @@ function layer(source) {
 const item = o => Object.assign({ remove() {}, openInViewer() {}, mainSource: {}, width: 64, height: 32 }, o);
 const project = { numItems: 0, file: null, bitsPerChannel: 32, workingSpace: "None",
   item() { return {}; },
-  importFile: o => item({ duration: 4 / 60 }),
+  importFile: o => item({ duration: 4 / 60, hasAudio: !/mute/.test(o.file.name), wav: /wav/.test(o.file.name), remove() { this.removed = true; } }),
   items: { addFolder: n => item({ name: n, numItems: 0 }),
     addComp: (n, w, h, a, d) => { const c = item({ name: n, duration: d });
       c.layers = { addSolid: () => ({ source: item({}) }), add: s => layer(s) }; return c; } } };
 const app = { project, beginUndoGroup() {}, endUndoGroup() {}, beginSuppressDialogs() {}, endSuppressDialogs() {}, findMenuCommandId() { return 0; } };
 eval(input.script);
-console.log(JSON.stringify({ dialogs, alerts, layers: layers.map(l => ({ name: l.name, mode: l.blendingMode, effects: l.effects.map(e => [e.name, e.white.value]) })) }));
+console.log(JSON.stringify({ dialogs, alerts, layers: layers.map(l => ({ name: l.name, start: l.startTime, on: l.audioEnabled, last: !!l.last, removed: !!l.source.removed, mode: l.blendingMode, effects: l.effects.map(e => [e.name, e.white.value]) })) }));
 """
 
 
@@ -103,6 +104,33 @@ class ImportScriptTests(unittest.TestCase):
             self.assertIn("已导入", result["alerts"][-1])
             self.assertIn("0.714", result["alerts"][-1])
             self.assertIn("182", result["alerts"][-1])
+
+    @staticmethod
+    def sounds(*rows):
+        return {"schema": "effect-audio/1", "note": "括号 (alert) 只是文字", "sounds": [
+            {"file": f, "start": s, "seconds": n, "muted": m, "from": '动作 "x"'} for f, s, n, m in rows]}
+
+    def test_sounds_are_placed_at_their_time(self):
+        listed = self.sounds(("a.wav", 0, 0.05, False), ("b.wav", 0.02, 9, False), ("c.wav", -0.1, 9, True))
+        for formats in (("h264",), ("exr",)):
+            result = self.run_script(formats, sounds=listed)
+            placed = [l for l in result["layers"] if (l.get("name") or "").startswith("音效")]
+            self.assertEqual([(l["start"], l["on"], l["last"]) for l in placed], [(0, True, True), (0.02, True, True), (-0.1, False, True)])
+            self.assertIn("已放入 3 个音效，其中 1 个是备选", result["alerts"][-1])
+            self.assertIn("被截掉", result["alerts"][-1])
+            self.assertNotIn("比画面早", result["alerts"][-1])   # the early one is off
+        early = self.run_script(sounds=self.sounds(("a.wav", -1.6, 2, False)))
+        self.assertIn("比画面早 1.6 秒", early["alerts"][-1])
+        without = self.run_script()
+        self.assertNotIn("音效", without["alerts"][-1])
+
+    def test_bad_sounds_leave_the_picture(self):
+        for listed in (self.sounds(("gone.wav", 0, 1, False)), self.sounds(("mute.wav", 0, 1, False)), "{\"schema\": alert(1)}", "[", {"schema": "other/1"}):
+            result = self.run_script(sounds=listed)
+            self.assertEqual(len(result["alerts"]), 1)
+            self.assertIn("已导入", result["alerts"][-1])
+            self.assertIn("没有导入", result["alerts"][-1])
+            self.assertEqual([l.get("mode") for l in result["layers"]], ["multiply", "add"])
 
     def test_cancel_imports_nothing(self):
         self.assertEqual(self.run_script(cancel=True)["layers"], [])
