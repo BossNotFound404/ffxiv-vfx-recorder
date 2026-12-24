@@ -41,18 +41,52 @@ internal sealed class SoundFile
     }
 
     // The mixed sound, or one of several when the game picks one of them each time.
-    internal Pcm[] Render(int number)
+    // One that loops is repeated for the seconds asked for; without them it plays once.
+    internal Pcm[] Render(int number, double loopFor = 0)
     {
         try
         {
-            var (type, volume, parts) = Sound(number);
-            var played = parts.Select(p => (Audio: Decode(p.Audio), Track: Commands(p.Track))).Select(p => Play(p.Audio, p.Track, volume)).ToArray();
+            var (type, volume, parts, loops) = Sound(number);
+            var played = parts.Select(p => (Audio: loops && loopFor > 0 ? Repeat(p.Audio, loopFor) : Decode(p.Audio), Track: Commands(p.Track))).Select(p => Play(p.Audio, p.Track, volume)).ToArray();
             return type is 2 or 4 or 5 or 12 or 13 || played.Length == 1 ? played : [Mix(played)];
         }
         catch (Exception e) when (e is ArgumentOutOfRangeException or IndexOutOfRangeException or OverflowException) { throw new InvalidDataException("声音文件不完整。"); }
     }
 
-    private (int Type, float Volume, (int Track, int Audio)[] Parts) Sound(int number)
+    internal bool Loops(int number)
+    {
+        try { return Sound(number).Loops; }
+        catch (Exception e) when (e is ArgumentOutOfRangeException or IndexOutOfRangeException) { throw new InvalidDataException("声音文件不完整。"); }
+    }
+
+    // The audio says between which two samples it goes round, the last one included.
+    private Pcm Repeat(int number, double seconds)
+    {
+        var once = Decode(number);
+        int at = Entry(audios, audioCount, number), frames = once.Samples.Length / once.Channels, from = I32(at + 16), to = I32(at + 20) + 1;
+        if (to == 1) (from, to) = (0, frames);
+        if (from < 0 || to > frames || to - from < once.Rate / 100) throw new InvalidDataException("声音的循环位置不合理。");
+        var samples = new float[Math.Max(to, (int)Math.Ceiling(Math.Min(seconds, MaxSeconds) * once.Rate)) * once.Channels];
+        for (int i = 0; i < samples.Length / once.Channels; i++)
+            for (int c = 0, source = i < to ? i : from + (i - from) % (to - from); c < once.Channels; c++) samples[i * once.Channels + c] = once.Samples[source * once.Channels + c];
+        return once with { Samples = samples };
+    }
+
+    // Comes in, and is gone again the given time after the stop. Never cut hard, which would click.
+    internal static Pcm Shape(Pcm sound, double fadeIn, double stop, double fadeOut)
+    {
+        fadeOut = Math.Max(fadeOut, 0.02);
+        int frames = (int)Math.Min(sound.Samples.Length / sound.Channels, Math.Ceiling((stop + fadeOut) * sound.Rate));
+        var samples = sound.Samples[..(frames * sound.Channels)];
+        for (int i = 0; i < samples.Length; i++)
+        {
+            double at = i / sound.Channels / (double)sound.Rate;
+            samples[i] *= (float)((at < fadeIn ? at / fadeIn : 1) * (at > stop ? Math.Max(0, 1 - (at - stop) / fadeOut) : 1));
+        }
+        return sound with { Samples = samples };
+    }
+
+    private (int Type, float Volume, (int Track, int Audio)[] Parts, bool Loops) Sound(int number)
     {
         int at = Entry(sounds, soundCount, number), count = b[at], type = b[at + 3], flags = I32(at + 4);
         float volume = F32(at + 8);
@@ -66,7 +100,7 @@ internal sealed class SoundFile
         var parts = new (int, int)[count];
         for (int i = 0; i < count; i++, at += step) parts[i] = (U16(at), U16(at + 2));
         if (count == 0 || parts.Any(p => p.Item1 >= trackCount || p.Item2 >= audioCount)) throw new InvalidDataException("这种声音还不支持。");
-        return (type, volume, parts);
+        return (type, volume, parts, (flags & 1) != 0);
 
         static int Size(int size) => size is >= 4 and <= 0x400 ? size : throw new InvalidDataException("这种声音还不支持。");
     }

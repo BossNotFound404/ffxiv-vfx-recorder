@@ -4,8 +4,9 @@ using System.Text;
 namespace ReplayList;
 
 // One command of a scene file's timeline to one of the objects placed in that file.
-internal sealed record StageCommand(uint Object, StageAction Action, int Frame);
-internal enum StageAction { Show, Hide, Fade, Switch }
+// Fade: the seconds a sound takes to come or go.
+internal sealed record StageCommand(uint Object, StageAction Action, int Frame, double Fade = 0);
+internal enum StageAction { Show, Hide, Fade, Switch, Sound, Quiet }
 internal sealed record StageTimeline(string Name, IReadOnlyList<StageCommand> Commands);
 
 // A scene file (.sgb) carries named timelines that show and hide its parts: a pool that shrinks has one for
@@ -38,7 +39,7 @@ internal static class SceneStages
         for (int i = 0; i < slotCount; i++) objects[I32(b, slots + 8 * i)] = (uint)I32(b, slots + 8 * i + 4);
         var actors = new List<(int Slot, int[] Tracks)>();
         var tracks = new Dictionary<int, int[]>();
-        var commands = new Dictionary<int, (StageAction Action, int Frame)>();
+        var commands = new Dictionary<int, (StageAction Action, int Frame, double Fade)>();
         for (int i = 0, at = data + 12, count = I32(b, data + 8); i < count; i++)
         {
             int length = I32(b, at + 4), id = I16(b, at + 8);
@@ -47,10 +48,12 @@ internal static class SceneStages
             {
                 case "TMAC": actors.Add((I16(b, at + 10), Ids(b, at + 8 + I32(b, at + 20), I32(b, at + 24)))); break;
                 case "TMTR": tracks[id] = Ids(b, at + 8 + I32(b, at + 12), I32(b, at + 16)); break;
-                case "C058": commands[id] = (StageAction.Show, I16(b, at + 10)); break;
-                case "C019": commands[id] = (StageAction.Hide, I16(b, at + 10)); break;
+                case "C058": commands[id] = (StageAction.Show, I16(b, at + 10), 0); break;
+                case "C019": commands[id] = (StageAction.Hide, I16(b, at + 10), 0); break;
                 // 1 lets the effect run out; a higher number starts another look of an effect that stays.
-                case "C059": commands[id] = (I32(b, at + 20) == 1 ? StageAction.Fade : StageAction.Switch, I16(b, at + 10)); break;
+                case "C059": commands[id] = (I32(b, at + 20) == 1 ? StageAction.Fade : StageAction.Switch, I16(b, at + 10), 0); break;
+                case "C056": commands[id] = (StageAction.Sound, I16(b, at + 10), Seconds(b, at + 20)); break;
+                case "C057": commands[id] = (StageAction.Quiet, I16(b, at + 10), Seconds(b, at + 20)); break;
             }
             at += length;
         }
@@ -58,7 +61,7 @@ internal static class SceneStages
         foreach (var (slot, own) in actors)
             if (objects.TryGetValue(slot, out uint target))
                 foreach (int id in own.Where(tracks.ContainsKey).SelectMany(t => tracks[t]))
-                    if (commands.TryGetValue(id, out var c)) list.Add(new(target, c.Action, c.Frame));
+                    if (commands.TryGetValue(id, out var c)) list.Add(new(target, c.Action, c.Frame, c.Fade));
         return new(Encoding.ASCII.GetString(b, name, end), list);
     }
 
@@ -85,6 +88,7 @@ internal static class SceneStages
         return stages;
     }
 
+    private static double Seconds(byte[] b, int at) => BinaryPrimitives.ReadSingleLittleEndian(b.AsSpan(at, 4)) is >= 0 and <= 60_000 and var ms ? Math.Round(ms / 1000.0, 3) : 0;
     private static int I32(byte[] b, int at) => BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(at, 4));
     private static int I16(byte[] b, int at) => BinaryPrimitives.ReadInt16LittleEndian(b.AsSpan(at, 2));
     private static string Tag(byte[] b, int at) => Encoding.ASCII.GetString(b.AsSpan(at, 4));

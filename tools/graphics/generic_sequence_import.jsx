@@ -233,7 +233,7 @@
                 item.parentFolder = group;
                 var layer = target.layers.add(item);
                 created.push(item);
-                layer.name = "音效 " + (i + 1) + (list[i].muted ? "（备选，已关）" : "");
+                layer.name = "音效 " + (i + 1) + (list[i].later ? "（消失或变化时，已关）" : list[i].muted ? "（备选，已关）" : "");
                 layer.startTime = list[i].start;
                 if (list[i].muted) { layer.audioEnabled = false; off++; }
                 else if (list[i].start + list[i].seconds > target.duration + 0.1) cut = true;

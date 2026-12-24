@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
+using ReplayList;
 using VfxRecorder;
 
 // R8: made-up effects, animations and sound files; no game is needed.
@@ -54,17 +55,18 @@ internal static class SoundChecks
     private const int SourceRate = 24000, Blocks = 40, BlockSize = 70, PerBlock = 128;
 
     // A level tone needs no encoder: each block holds it, and pair 1 (512, -256) with nothing added keeps it.
-    private static byte[] Audio(short level)
+    private static byte[] Audio(short level, int loopFrom = 0, int loopTo = 0)
     {
         byte[] block = Join([1], Short(16), Short(level), Short(level), new byte[BlockSize - 7]);
         byte[] wave = Join(Short(2), Short(1), Int(SourceRate), Int(SourceRate * BlockSize / PerBlock), Short(BlockSize), Short(4), Short(32), Short(PerBlock), Short(7),
             Join(new[] { 256, 0, 512, -256, 0, 0, 192, 64, 240, 0, 460, -208, 392, -232 }.Select(Short).ToArray()));
-        return Join(Int(BlockSize * Blocks), Int(1), Int(SourceRate), Int(12), Int(0), Int(0), Int(wave.Length), Int(0), wave, Join(Enumerable.Repeat(block, Blocks).ToArray()));
+        return Join(Int(BlockSize * Blocks), Int(1), Int(SourceRate), Int(12), Int(loopFrom), Int(loopTo), Int(wave.Length), Int(0), wave, Join(Enumerable.Repeat(block, Blocks).ToArray()));
     }
 
-    private static byte[] Sound(int type, float volume, params (byte[] Track, byte[] Audio)[] parts)
+    private static byte[] Sound(int type, float volume, params (byte[] Track, byte[] Audio)[] parts) => Sound(0, type, volume, parts);
+    private static byte[] Sound(int flags, int type, float volume, (byte[] Track, byte[] Audio)[] parts)
     {
-        byte[] entry = Join([(byte)parts.Length, 0, 0, (byte)type], Int(0), Float(volume), Int(0),
+        byte[] entry = Join([(byte)parts.Length, 0, 0, (byte)type], Int(flags), Float(volume), Int(0),
             Join(parts.Select((_, i) => Join(Short(i), Short(i), type == 2 ? Int(1) : [])).ToArray()));
         const int head = 0x30;
         int tables = head + 0x20, tracks = tables + 4, audios = tracks + 4 * parts.Length, at = audios + 4 * parts.Length;
@@ -88,6 +90,8 @@ internal static class SoundChecks
     {
         internal readonly Dictionary<string, byte[]> All = [];
         internal readonly List<(string, SoundCue[])> Uses = [];
+        internal readonly List<SoundScene> Places = [];
+        public IReadOnlyList<SoundScene> Scenes(string effect) => Places;
         public byte[]? Data(string path) => All.GetValueOrDefault(path);
         public IReadOnlyList<(string Animation, SoundCue[] Cues)> Animations(string effect) => Uses;
     }
@@ -164,6 +168,43 @@ internal static class SoundChecks
         Check(SoundExport.Write(silent, "x", ["vfx/none.avfx"], files, default) is { Files: 0, Note.Length: > 0 } && Directory.GetFileSystemEntries(silent).Length == 0, "an effect without sounds");
         for (int i = 0; i < 6; i++) files.Uses.Add(($"many{i}", [new("sound/one.scd", i, 0)]));
         Check(SoundExport.Plan(["vfx/none.avfx"], files) is { Sounds.Count: 0, Note.Length: > 0 }, "too many actions");
+
+        // Scenes: 1 and 2 come together, 3 replaces them; sound 11 goes round, 14 is in no stage.
+        static StageCommand C(uint id, StageAction action, int frame = 0, double fade = 0) => new(id, action, frame, fade);
+        var (show, off, go, on, quiet) = (StageAction.Show, StageAction.Hide, StageAction.Fade, StageAction.Sound, StageAction.Quiet);
+        var scene = new SoundScene("b1", new Dictionary<uint, string> { [1] = "bg/a.avfx", [2] = "bg/b.avfx", [3] = "bg/c.avfx" },
+            new Dictionary<uint, string> { [10] = "sound/Pop.scd", [11] = "sound/loop.scd", [12] = "sound/end.scd" },
+            [new("on", [C(1, show), C(2, show), C(11, on, 0, 1.2), C(10, quiet)]), new("on_a", [C(1, show, 30), C(2, show, 30), C(10, on), C(10, quiet, 60, 0.5), C(11, on, 30)]),
+             new("away", [C(1, go), C(2, go), C(3, show), C(12, on), C(11, quiet, 0, 1)]), new("off", [C(1, off), C(2, off), C(3, off), C(10, quiet)])]);
+        var way = SceneSound.Of(["bg/A.avfx", "bg/b.avfx"], [scene, scene]);
+        Check(way.Count == 2 && !way[0].Later && way[0].From == "机关 b1 的阶段 on_a" && way[0].Cues is [{ File: "sound/pop.scd", Start: -1, Stop: 2, FadeOut: 0.5 }, { File: "sound/loop.scd", Start: 0, Stop: null }] &&
+            way[1] is { Later: true, Cues: [{ File: "sound/end.scd" }] }, "stages of a scene");
+        Check(SceneSound.Of(["bg/c.avfx"], [scene]) is [{ Later: false, Cues: [{ File: "sound/end.scd" }] }] && SceneSound.Of(["bg/a.avfx", "bg/c.avfx"], [scene]).Count == 0 &&
+            SceneSound.Of(["bg/a.avfx", "bg/none.avfx"], [scene]).Count == 0, "only stages that show it");
+        Check(SceneSound.Of(["bg/c.avfx"], [new("b2", new Dictionary<uint, string> { [3] = "bg/c.avfx" }, new Dictionary<uint, string> { [14] = "sound/loop.scd" }, [])]) is [{ Cues: [{ Placed: true, Stop: null, Start: 0 }] }], "a scene without stages");
+
+        // A loop lasts as long as the take, from its own points; one that is stopped ends there.
+        int whole = Blocks * PerBlock;
+        var round = new SoundFile(Sound(1, 1, 1, [(Track(), Audio(level, whole / 2, whole - 1))]));
+        Check(round.Loops(0) && Math.Abs(round.Render(0, 1.5).Single().Seconds - 1.5) < 0.001 && Math.Abs(round.Render(0).Single().Seconds - length) < 0.001 &&
+            Math.Abs(Mid(round.Render(0, 1.5).Single(), 1.2) - 0.25) < 0.0005, "a sound that loops");
+        var shaped = SoundFile.Shape(new(1000, 1, Enumerable.Repeat(1f, 2000).ToArray()), 0.1, 1, 0.5);
+        Check(shaped.Samples.Length == 1500 && Math.Abs(shaped.Samples[50] - 0.5) < 0.001 && shaped.Samples[900] == 1 && Math.Abs(shaped.Samples[1250] - 0.5) < 0.001, "fades");
+        files.All["bg/a.avfx"] = files.All["vfx/none.avfx"];
+        files.All["sound/pop.scd"] = files.All["sound/end.scd"] = files.All["sound/one.scd"];
+        files.All["sound/loop.scd"] = Sound(1, 1, 1, [(Track(), Audio(level, 0, whole - 1))]);
+        files.Uses.Clear();
+        files.Places.Add(scene);
+        string placed = Directory.CreateDirectory(Path.Combine(directory, "sound-scene")).FullName;
+        File.WriteAllText(Path.Combine(placed, "sequence.json"), "{\"outputFps\":60,\"timelineSourceIndices\":[" + string.Join(',', Enumerable.Repeat(0, 180)) + "]}");
+        Check(SoundExport.Write(placed, "机关", ["bg/a.avfx"], files, default) is { Files: 3 } made && made.Note.Contains("消失或变化"), "sounds of a scene");
+        using (var list = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(placed, "04-audio", "音效.json"))))
+        {
+            var rows = list.RootElement.GetProperty("sounds").EnumerateArray().ToArray();
+            Check(rows.Select(r => r.GetProperty("muted").GetBoolean()).SequenceEqual([false, false, true]) && rows[2].GetProperty("later").GetBoolean() && rows[0].GetProperty("start").GetDouble() == -1 &&
+                Math.Abs(rows[1].GetProperty("seconds").GetDouble() - 3) < 0.01, "a loop as long as the take");
+        }
+        files.Places.Clear();
 
         // Takes made before.
         File.WriteAllText(Path.Combine(take, "sequence.json"), """{"mediaName":"水箭头_1","label":{"preset":{"path":"vfx/x.avfx"}}}""");

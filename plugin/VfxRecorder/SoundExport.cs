@@ -11,6 +11,8 @@ internal interface ISoundSource
     byte[]? Data(string path);
     // The animations that play an effect: their names, and the sounds they play themselves.
     IReadOnlyList<(string Animation, SoundCue[] Cues)> Animations(string effect);
+    // The scenes that an effect is placed in.
+    IReadOnlyList<SoundScene> Scenes(string effect);
 }
 
 internal sealed record SoundResult(int Files, string Note);
@@ -25,17 +27,18 @@ internal static partial class SoundExport
     private const double Together = 0.02;
 
     // Choice 0 always plays; from 1 on they are the ways different actions sound, of which one is right.
-    internal sealed record Planned(string File, int Number, double Start, int Choice, string From);
+    // Later: heard when the effect goes away or changes; where that is, only the editor knows.
+    internal sealed record Planned(SoundCue Cue, int Choice, string From, bool Later = false);
 
     internal static (List<Planned> Sounds, string? Note) Plan(IReadOnlyList<string> effects, ISoundSource source)
     {
         var found = new List<Planned>();
         string? note = null;
-        void Add(SoundCue cue, int choice, string from)
+        void Add(SoundCue cue, int choice, string from, bool later = false)
         {
             // An effect and its animation can name the same sound, as do the parts of a set.
-            if (!found.Any(f => f.File == cue.File && f.Number == cue.Number && Math.Abs(f.Start - cue.Start) < Together && (f.Choice == choice || f.Choice == 0)))
-                found.Add(new(cue.File, cue.Number, cue.Start, choice, from));
+            if (!found.Any(f => f.Cue.File == cue.File && f.Cue.Number == cue.Number && Math.Abs(f.Cue.Start - cue.Start) < Together && f.Later == later && (f.Choice == choice || f.Choice == 0)))
+                found.Add(new(cue, choice, from, later));
         }
         foreach (string effect in effects.Distinct())
         {
@@ -52,8 +55,21 @@ internal static partial class SoundExport
                     foreach (var cue in ways[i].First().Cues) Add(cue, ways.Count == 1 ? 0 : i + 1, "动作 " + ways[i].First().Animation);
             if (ways.Count is > 1 and <= MaxChoices) note = $"有 {ways.Count} 个动作用这个特效，声音不同，都导出了。AE 里默认只开第一种，请听一下再选。";
         }
+        var scenes = SceneSound.Of(effects, source.Scenes(effects[0]));
+        var staged = scenes.Where(w => !w.Later).ToList();
+        if (staged.Count > MaxChoices) note = "这个部件在很多阶段里声音各不相同，没法确定是哪一个，没有导出机关的声音。";
+        else
+        {
+            for (int i = 0; i < staged.Count; i++)
+                foreach (var cue in staged[i].Cues) Add(cue, staged.Count == 1 ? 0 : i + 1, staged[i].From);
+            if (staged.Count > 1) note = $"机关有 {staged.Count} 个阶段用到它，声音不同，都导出了。AE 里默认只开第一种，请听一下再选。";
+            var after = scenes.Where(w => w.Later).Take(MaxChoices).ToList();
+            foreach (var way in after)
+                foreach (var cue in way.Cues) Add(cue, 0, way.From, true);
+            if (after.Count > 0) note += "还有它消失或变化时的声音，AE 里默认关闭，请自己放到对应的时间。";
+        }
         if (found.Count > MaxSounds) note = $"声音太多，只导出前 {MaxSounds} 个。" + note;
-        return (found.OrderBy(f => f.Choice).ThenBy(f => f.Start).Take(MaxSounds).ToList(), note);
+        return (found.OrderBy(f => f.Later).ThenBy(f => f.Choice).ThenBy(f => f.Cue.Start).Take(MaxSounds).ToList(), note);
     }
 
     internal static SoundResult Write(string folder, string name, IReadOnlyList<string> effects, ISoundSource source, CancellationToken token)
@@ -61,6 +77,7 @@ internal static partial class SoundExport
         var (planned, note) = Plan(effects, source);
         var rows = new List<object>();
         var problems = new List<string>();
+        double length = TakeSeconds(folder);
         string staged = Path.Combine(folder, $".{Folder}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(staged);
         try
@@ -71,24 +88,46 @@ internal static partial class SoundExport
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    var variants = new SoundFile(source.Data(p.File) ?? throw new InvalidDataException("游戏里没有这个声音文件。")).Render(p.Number);
+                    var sound = new SoundFile(source.Data(p.Cue.File) ?? throw new InvalidDataException("游戏里没有这个声音文件。"));
+                    var variants = Played(sound, p.Cue, length);
                     for (int v = 0; v < variants.Length && rows.Count < 2 * MaxSounds; v++)
                     {
                         string file = $"{name}_音效{rows.Count + 1}.wav";
                         File.WriteAllBytes(Path.Combine(staged, file), SoundFile.Wav(variants[v]));
-                        rows.Add(new { file, start = Math.Round(p.Start, 4), seconds = Math.Round(variants[v].Seconds, 3), muted = v > 0 || p.Choice > first,
-                            from = p.From, variant = variants.Length > 1 ? v + 1 : 0, source = p.File, number = p.Number });
+                        rows.Add(new { file, start = Math.Round(p.Cue.Start, 4), seconds = Math.Round(variants[v].Seconds, 3), muted = v > 0 || p.Choice > first || p.Later, later = p.Later,
+                            from = p.From, variant = variants.Length > 1 ? v + 1 : 0, source = p.Cue.File, number = p.Cue.Number });
                     }
                 }
-                catch (InvalidDataException e) { problems.Add($"{Path.GetFileName(p.File)}：{e.Message}"); }
+                catch (InvalidDataException e) { problems.Add($"{Path.GetFileName(p.Cue.File)}：{e.Message}"); }
             }
             if (problems.Count > 0) note = $"有 {problems.Count} 个声音没有导出（{string.Join("；", problems.Distinct().Take(3)).TrimEnd('。')}）。" + note;
-            if (rows.Count == 0) return new(0, planned.Count == 0 && note == null ? "这个特效自己和它的动作里都没有写声音。" : note ?? "");
+            if (rows.Count == 0) return new(0, planned.Count == 0 && note == null ? "这个特效自己、它的动作和场地机关里都没有写声音。" : note ?? "");
             File.WriteAllText(Path.Combine(staged, List), JsonSerializer.Serialize(new { schema = Schema, sounds = rows, note }, Json), new UTF8Encoding(false));
             Install(folder, staged);
             return new(rows.Count, $"{rows.Count} 个音效。" + note);
         }
         finally { if (Directory.Exists(staged)) Directory.Delete(staged, true); }
+    }
+
+    // A sound placed in a scene that loops and is not stopped lasts as long as the layers do.
+    private static Pcm[] Played(SoundFile sound, SoundCue cue, double length)
+    {
+        if (!cue.Placed) return sound.Render(cue.Number);
+        double wanted = cue.Stop is { } stop ? stop + cue.FadeOut + 0.1 : Math.Max(1, length - cue.Start);
+        double until = cue.Stop ?? (sound.Loops(cue.Number) ? wanted - 0.02 : double.MaxValue);
+        return sound.Render(cue.Number, wanted).Select(p => SoundFile.Shape(p, cue.FadeIn, until, cue.FadeOut)).ToArray();
+    }
+
+    private static double TakeSeconds(string folder)
+    {
+        const double unknown = 10;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(folder, "sequence.json")));
+            double seconds = doc.RootElement.GetProperty("timelineSourceIndices").GetArrayLength() / doc.RootElement.GetProperty("outputFps").GetDouble();
+            return seconds is > 0 and < 110 ? seconds : unknown;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException) { return unknown; }
     }
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };

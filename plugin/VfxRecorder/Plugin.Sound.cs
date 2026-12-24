@@ -72,7 +72,7 @@ public sealed partial class Plugin
                 work.Done++;
             }
             return (stop.IsCancellationRequested ? "已停止。" : "") + $"补音效：{made} 个素材有了音效。" +
-                (without.Count > 0 ? $"{without.Count} 个没有找到声音（场地机关的声音这一版还不支持）。" : "") + string.Join("；", notes.Take(5));
+                (without.Count > 0 ? $"{without.Count} 个没有找到声音。" : "") + string.Join("；", notes.Take(5));
         });
     }
 

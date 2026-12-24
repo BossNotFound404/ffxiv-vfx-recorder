@@ -5,7 +5,14 @@ namespace VfxRecorder;
 
 // R8: the sounds that go with an effect, read from the game's files. Nothing here needs the game.
 // Where a sound is named: an emitter of the effect itself (.avfx), or the animation that plays the effect (.tmb).
-internal sealed record SoundCue(string File, int Number, double Start);          // seconds from the effect's start
+internal sealed record SoundCue(string File, int Number, double Start)             // seconds from the effect's start
+{
+    // Of a sound placed in a scene: it goes on until it is stopped, these seconds after its own start.
+    internal bool Placed { get; init; }
+    internal double FadeIn { get; init; }
+    internal double FadeOut { get; init; }
+    internal double? Stop { get; init; }
+}
 internal sealed record PlayedEffect(string Path, double At, SoundCue[] Cues);    // cues: seconds from the effect's start
 
 internal static class EffectSound
