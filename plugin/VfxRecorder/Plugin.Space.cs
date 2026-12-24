@@ -97,6 +97,8 @@ public sealed partial class Plugin
         DrawSpaceChoice("验证特效时拍的单帧", s.Verification, "组", "验证完就用不到了。这次开游戏后拍的不算在内。", ref spaceFrames);
         DrawSpaceChoice("录制里核对用的参考画面", s.Diagnostics, "次录制",
             "只在排查「和游戏画面差多少」时用。去掉后仍可重新导出，结果一样。", ref spacePictures);
+        if (shortcutSettings.ReferenceCapture)
+            WrappedPresetText("现在每次录制都会再存参考画面。平时不需要，可以在「设置 › 诊断和旧功能」里关掉。");
         long chosen = (spaceFrames ? s.Verification.Bytes : 0) + (spacePictures ? s.Diagnostics.Bytes : 0);
         if (chosen == 0) spaceConfirm = false;
         if (!spaceConfirm)
