@@ -74,7 +74,7 @@ public sealed partial class Plugin
         {
             var now = ReadView(out string problem) ?? throw new InvalidOperationException(problem);
             if (own.Where(i => i.View!.Free != now.Free).Select(i => i.Name).ToArray() is { Length: > 0 } other)
-                throw new InvalidOperationException((now.Free ? "这些特效的机位是在普通镜头里记的，现在开着自由镜头：" : "这些特效的机位是在自由镜头里记的，请先打开 Cammy 自由镜头：") +
+                throw new InvalidOperationException((now.Free ? "这些特效的机位是在普通镜头里记的，现在开着自由镜头：" : "这些特效的机位是在自由镜头里记的，请先打开自由镜头：") +
                     string.Join("、", other.Take(5)) + (other.Length > 5 ? $" 等 {other.Length} 个" : "") + "。也可以重新试播，或取消「用各自记下的机位」。");
             // Only what is placed in the scene, seen by the free camera, can be put at another height than the character's.
             if (items.Where(i => previewCameras?.Of(i.Path) is { } view && view.Lift(scene.Position.Y) != 0 &&
@@ -142,7 +142,7 @@ public sealed partial class Plugin
         public string? SceneProblem()
         {
             if (!plugin.CanPlay) return plugin.playError ?? "找不到 VFXEditor。";
-            if (plugin.batchAims && (plugin.StudioFreeCamera() || plugin.FreeCamera() != plugin.batchCamera?.View.Free)) return "自由镜头被打开或关掉了，已暂停，正在录的这个会重新录。请恢复成开始时那样再继续。";
+            if (plugin.batchAims && (plugin.StudioCameraFixed() || plugin.FreeCamera() != plugin.batchCamera?.View.Free)) return "自由镜头被打开或关掉了，已暂停，正在录的这个会重新录。请恢复成开始时那样再继续。";
             // Until the camera has been placed for this effect, only the place counts.
             if (plugin.batchScene is not { } scene || plugin.verificationObjects.LocalPlayer is not { } player ||
                 !plugin.VerifySceneStillMatches(scene.View, aimed || !plugin.batchAims))

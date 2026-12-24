@@ -44,19 +44,33 @@ public sealed partial class Plugin
         if (position?.FieldType == typeof(Vector3) && free != null) (cammyFree, cammyPosition) = (free, position);
     }
 
-    private bool FreeCamera()
+    // Where the free camera is: the studio's own, else Cammy's. Both give the game the same number, so a
+    // place kept with one holds for the other. Null when none is on.
+    private Vector3? FreePlace()
     {
+        if (StudioCamera() is { } studio) return studio;
         FindCammy();
-        try { return cammyFree?.Invoke() == true; }
-        catch (TypeInitializationException) { return false; }
+        try { return cammyFree?.Invoke() == true ? (Vector3)cammyPosition!.GetValue(null)! : null; }
+        catch (TypeInitializationException) { return null; }
     }
 
-    // The studio's own free camera. Its places cannot be kept or put back yet, and must not be taken for the normal camera's.
-    private bool StudioFreeCamera()
+    private void PutFreePlace(Vector3 place)
     {
-        try { return studioFreeCamera.HasFunction && studioFreeCamera.InvokeFunc().On; }
-        catch (Exception) { return false; }
+        if (StudioCamera() == null) cammyPosition!.SetValue(null, place);
+        else if (!studioMoveCamera.HasFunction || !studioMoveCamera.InvokeFunc(place))
+            throw new InvalidOperationException("绿幕没有移动自由镜头。请更新绿幕，或重新打开自由镜头再试。");
     }
+
+    private bool FreeCamera() => FreePlace() != null;
+
+    private Vector3? StudioCamera()
+    {
+        try { return studioFreeCamera.HasFunction && studioFreeCamera.InvokeFunc() is { On: true } on ? on.Place : null; }
+        catch (Exception) { return null; }
+    }
+
+    // A studio from before it could be told where to go.
+    private bool StudioCameraFixed() => StudioCamera() != null && !studioMoveCamera.HasFunction;
 
     private static unsafe GameCamera* WorldCamera()
     {
@@ -70,22 +84,23 @@ public sealed partial class Plugin
     private unsafe CameraView? ReadView(out string problem)
     {
         problem = "";
-        if (StudioFreeCamera())
+        if (StudioCameraFixed())
         {
-            problem = "录制器还不能记绿幕自带自由镜头的机位，已有的记录不变。需要记机位时，请在绿幕里改用 Cammy 的自由镜头。";
+            problem = "这个版本的绿幕还不能配合记机位，已有的记录不变。请更新绿幕，或在绿幕里改用 Cammy 的自由镜头。";
             return null;
         }
         var camera = WorldCamera();
         if (camera == null || verificationObjects.LocalPlayer is not { } player || ReadCamera() is not { } seen || screenSize.X <= 0)
         {
-            problem = "现在的镜头读不到，请用普通第三人称或 Cammy 自由镜头。";
+            problem = "现在的镜头读不到，请用普通第三人称或自由镜头。";
             return null;
         }
         VerifyScene scene;
         try { scene = ReadVerifyScene(); }
         catch (InvalidOperationException) { problem = "角色不在画面里，机位没有记下。"; return null; }
-        bool free = FreeCamera();
-        var view = CameraView.Take(free, free ? (Vector3)cammyPosition!.GetValue(null)! : seen.Position, camera->DirH, camera->DirV, camera->FoV, camera->Distance,
+        var place = FreePlace();
+        bool free = place != null;
+        var view = CameraView.Take(free, place ?? seen.Position, camera->DirH, camera->DirV, camera->FoV, camera->Distance,
             Vector3.Distance(seen.Position, player.Position), player.Position, player.Rotation, (int)screenSize.X, (int)screenSize.Y,
             scene.Anchors.Select(a => (a.World, a.Screen - screenOrigin)), DateTime.Now);
         if (view.Valid) return view;
@@ -101,8 +116,8 @@ public sealed partial class Plugin
         var camera = WorldCamera();
         if (camera == null || verificationObjects.LocalPlayer is not { } player) throw new InvalidOperationException("现在的镜头不能控制，请切回普通第三人称或自由镜头。");
         if (view.Free != FreeCamera())
-            throw new InvalidOperationException(view.Free ? "这个机位是在自由镜头里记的，请打开 Cammy 自由镜头。" : "这个机位是在普通镜头里记的，请关掉 Cammy 自由镜头。");
-        if (placeOnly && view.Free) { cammyPosition!.SetValue(null, corrected!.Value.Position); return; }
+            throw new InvalidOperationException(view.Free ? "这个机位是在自由镜头里记的，请打开自由镜头。" : "这个机位是在普通镜头里记的，请关掉自由镜头。");
+        if (placeOnly && view.Free) { PutFreePlace(corrected!.Value.Position); return; }
         // The limits hold the angle, as Cammy and the studio do; at the end the first ones come back.
         var pose = corrected ?? view.Pose(PlaceOf(player.Position), player.Rotation);
         (camera->MinFoV, camera->MaxFoV) = limits is { } l ? (l.Minimum, l.Maximum) : (pose.FoV, pose.FoV);
@@ -111,12 +126,12 @@ public sealed partial class Plugin
         if (pose.DirV > camera->DirVMax) camera->DirVMax = pose.DirV;
         camera->DirV = pose.DirV;
         camera->DirH = pose.DirH;
-        if (view.Free) cammyPosition!.SetValue(null, pose.Position);
+        if (view.Free) PutFreePlace(pose.Position);
         else camera->Distance = Math.Clamp(view.Distance, camera->MinDistance, camera->MaxDistance);
     }
 
     // A key can move the free camera a little without the picture around the character showing it.
-    private bool FreeCameraAt(Vector3 place) => FreeCamera() && Vector3.Distance((Vector3)cammyPosition!.GetValue(null)!, place) <= 0.05f;
+    private bool FreeCameraAt(Vector3 place) => FreePlace() is { } now && Vector3.Distance(now, place) <= 0.05f;
 
     private static CameraPose? DrawnPose() => ReadCamera() is { } seen ? CameraPose.Drawn(seen.Position, seen.View, seen.FoV) : null;
 
@@ -125,7 +140,7 @@ public sealed partial class Plugin
     {
         var camera = WorldCamera();
         if (camera == null || verificationObjects.LocalPlayer is not { } player) return "no camera";
-        return FormattableString.Invariant($"drawn {DrawnPose()} | fields H {camera->DirH:0.#####} V {camera->DirV:0.#####} [{camera->DirVMin:0.####}, {camera->DirVMax:0.####}] FoV {camera->FoV:0.#####} [{camera->MinFoV:0.####}, {camera->MaxFoV:0.####}] distance {camera->Distance:0.###}/{camera->InterpDistance:0.###} input {camera->InputDeltaH:0.#####} {camera->InputDeltaV:0.#####} {camera->InputDeltaHAdjusted:0.#####} {camera->InputDeltaVAdjusted:0.#####} tilt {camera->TiltOffset:0.####} | free {(FreeCamera() ? cammyPosition!.GetValue(null) : null)} | player {player.Position} {player.Rotation:0.#####}");
+        return FormattableString.Invariant($"drawn {DrawnPose()} | fields H {camera->DirH:0.#####} V {camera->DirV:0.#####} [{camera->DirVMin:0.####}, {camera->DirVMax:0.####}] FoV {camera->FoV:0.#####} [{camera->MinFoV:0.####}, {camera->MaxFoV:0.####}] distance {camera->Distance:0.###}/{camera->InterpDistance:0.###} input {camera->InputDeltaH:0.#####} {camera->InputDeltaV:0.#####} {camera->InputDeltaHAdjusted:0.#####} {camera->InputDeltaVAdjusted:0.#####} tilt {camera->TiltOffset:0.####} | free {FreePlace()} | player {player.Position} {player.Rotation:0.#####}");
     }
 
     private float? ViewError(CameraView view) => verificationObjects.LocalPlayer is not { } player || screenSize.X <= 0 ? null
