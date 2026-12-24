@@ -86,12 +86,12 @@ public sealed partial class Plugin
                 pi.SavePluginConfig(shortcutSettings);
             }
         }
-        ImGui.TextWrapped("用当前勾选的绘制和最长秒数开始，再按一次停止并保存。每次启动游戏后要先在面板里验证一次。也可把 /vfxrec toggle 放进游戏宏；分开操作用 /vfxrec start 和 /vfxrec stop。批量录制时，停止键会停掉整个批量。隐藏游戏界面时快捷键照常有效。/vfxrec start fan 或 tower 会先切换到蓝扇或分摊塔；已经选中并验证过时直接开始。");
+        ImGui.TextWrapped("用当前勾选的绘制和最长秒数开始，再按一次停止并保存。每次启动游戏后要先在面板里验证一次。也可把 /vfxrec toggle 放进游戏宏；分开操作用 /vfxrec start 和 /vfxrec stop。一键录制时，停止键会保存已经录到的部分；批量录制时会停掉整个批量。隐藏游戏界面时快捷键照常有效。/vfxrec start fan 或 tower 会先切换到蓝扇或分摊塔；已经选中并验证过时直接开始。");
     }
 
     private string ShortcutSummary() => shortcutSettings.Enabled
-        ? $"快捷键 Ctrl+Shift+F{Math.Clamp(shortcutSettings.FunctionKey, 9, 12)} 已启用：按一次开始，再按一次停止。在「更多操作 › 快捷键与命令」里修改。"
-        : "录制快捷键和 /vfxrec 命令在「更多操作 › 快捷键与命令」里设置。";
+        ? $"快捷键 Ctrl+Shift+F{Math.Clamp(shortcutSettings.FunctionKey, 9, 12)} 已启用：按一次开始，再按一次停止。在「设置」里修改。"
+        : "录制快捷键和 /vfxrec 命令在「设置」里设置。";
 
     // Framework thread: the interface may be hidden during a take (R9g).
     private void PollShortcut()
@@ -146,7 +146,7 @@ public sealed partial class Plugin
         if (tower is bool wanted && pickedPreset?.Path != (wanted ? PresetLibrary.TowerPath : PresetLibrary.FanPath))
         {
             if (!IsBusy() && ChooseBuiltinPreset(wanted))
-                SetShortcutNotice($"已选中{(wanted ? "分摊塔" : "蓝扇")}。请先在步骤 2 验证，完成后再开始录制。");
+                SetShortcutNotice($"已选中{(wanted ? "分摊塔" : "蓝扇")}。请先在「手动步骤」里验证，完成后再开始录制。");
             return;
         }
         SetShortcutNotice(GenericStartProblem() ?? "");
@@ -160,7 +160,7 @@ public sealed partial class Plugin
         if (pickedPreset is not { } preset) return "请先选择一个预设。";
         if (verificationTarget is not { Last: { } receipt } target || target.Path != preset.Path ||
             genericPlan is not { } plan || plan.RunId != receipt.RunId)
-            return "请先完成步骤 2 的验证，再开始录制。";
+            return "请先在「手动步骤」里验证，再开始录制；也可以直接点「一键录制」。";
         if (TetherProblem(preset) is { } tether) return tether;
         return plan.Plan.Keys.Any(k => genericChecked.Contains(k.Key)) ? null : "请至少勾选一组要录的绘制。";
     }
@@ -191,7 +191,8 @@ public sealed partial class Plugin
         if (batch is { Finished: false } queue)
         {
             // One take cut short would count as recorded, and the batch would go on (R9g).
-            batchAction = queue.Stop;
+            if (OneTakeRunning && genericTrial is { Recording: true, Exporting: false } single) single.SaveRequested = true;   // the only one: kept
+            else batchAction = queue.Stop;
             return;
         }
         if (Interlocked.Exchange(ref genericStart, 0) != 0)

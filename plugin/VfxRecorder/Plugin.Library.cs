@@ -120,7 +120,7 @@ public sealed partial class Plugin
         var pending = list.Where(e => e.Interrupted != null || !e.ManifestReadable).ToList();
         ImGui.TextDisabled($"共 {reexportEntries.Length} 条" + (list.Count != reexportEntries.Length ? $" · 显示 {list.Count} 条" : "") +
             (pending.Count > 0 ? $" · 待处理 {pending.Count} 条" : "") +
-            $" · 补导出格式：{string.Join("、", formats.Select(GenericSequence.FormatName))}（在「录制 › 导出设置」中选择）");
+            $" · 补导出格式：{string.Join("、", formats.Select(GenericSequence.FormatName))}（在「设置」里选）");
         if (reexportNotice.Length > 0) WrappedPresetText(reexportNotice);
         DrawSoundBatch(list, busy);
         ImGui.Separator();
@@ -157,44 +157,68 @@ public sealed partial class Plugin
         if (entry.Shot is { } shot) WrappedPresetText(shot);
         if (entry.DamagedText is { } damaged) WrappedPresetText(damaged);
         if (entry.PendingText is { } text) WrappedPresetText(text + "（备份目录中的 journal.json 记录了每一步。）");
-        ImGui.BeginDisabled(busy || verifyTask != null);
-        if (ImGui.SmallButton("打开目录")) OpenDirectory(entry.ManifestText == "导出目录不存在" ? Path.GetDirectoryName(entry.Folder)! : entry.Folder);
+        bool idle = !busy && verifyTask == null;
+        if (ImGui.SmallButton("打开素材")) OpenDirectory(entry.ManifestText == "导出目录不存在" ? Path.GetDirectoryName(entry.Folder)! : entry.Folder);
         if (entry.ManifestReadable)
         {
             ImGui.SameLine();
-            if (ImGui.SmallButton(verifyFolder == entry.Folder ? "核验中……" : "核验"))
+            var again = PresetOf(entry);
+            ImGui.BeginDisabled(!idle || again == null);
+            if (ImGui.SmallButton("重录") && again != null && presetLibrary is { } library)
             {
-                var assembly = pi.AssemblyLocation;
-                string? ffmpeg = shortcutSettings.FfmpegPath;
-                verifyFolder = entry.Folder;
-                reexportNotice = "";
-                verifyTask = Task.Run(() => GenericSequence.VerifyExportAsync(assembly, entry, ffmpeg, lifetime.Token));
+                effectSearch = "";
+                effectEverywhere = effectFresh = false;
+                PickPreset(library, again.Group, again);
+                selectRecordTab = true;
             }
-            if (entry.CanExport)
-            {
-                ImGui.SameLine();
-                bool confirm = reexportConfirm == entry.Folder;
-                if (ImGui.SmallButton(confirm ? "确认覆盖并导出" : "补导出")) StartReexport(entry, formats, overwrite: confirm);
-                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                    ImGui.SetTooltip($"用原始数据导出：{string.Join("、", formats.Select(GenericSequence.FormatName))}。已有的文件会先问你。");
-                if (confirm)
-                {
-                    ImGui.SameLine();
-                    if (ImGui.SmallButton("取消")) { reexportConfirm = null; reexportNotice = ""; }
-                }
-                ImGui.SameLine();
-                DrawStillButton(entry.Index, entry.Folder, entry.Folder);
-            }
-            if (entry.Interrupted == null) DrawSoundButton(entry);
+            ImGui.EndDisabled();
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(again == null ? "预设库里没有同名的特效。" : "到「录制」页选中这个特效。原来的素材保留。");
             ImGui.SameLine();
-            if (ImGui.SmallButton("复制名字")) ImGui.SetClipboardText(entry.Name);
+            if (ImGui.SmallButton(verifyFolder == entry.Folder ? "核验中……###rowMore" : "更多…###rowMore")) ImGui.OpenPopup("###rowMenu");
+            DrawLibraryMenu(entry, formats, idle);
+            if (stillFolder == entry.Folder) { ImGui.SameLine(); DrawStillButton(entry.Index, entry.Folder, entry.Folder); }
+            if (entry.CanExport && reexportConfirm == entry.Folder)
+            {
+                ImGui.BeginDisabled(!idle);
+                if (ImGui.SmallButton("确认覆盖并导出")) StartReexport(entry, formats, overwrite: true);
+                ImGui.EndDisabled();
+                ImGui.SameLine();
+                if (ImGui.SmallButton("取消")) { reexportConfirm = null; reexportNotice = ""; }
+            }
         }
-        ImGui.EndDisabled();
         ImGui.EndGroup();
         DrawStill(entry.Folder);
         ImGui.Separator();
         ImGui.PopID();
     }
+
+    private void DrawLibraryMenu(GenericSequence.ExportEntry entry, string[] formats, bool idle)
+    {
+        if (!ImGui.BeginPopup("###rowMenu")) return;
+        if (ImGui.MenuItem("核验文件是否完整", "", false, idle))
+        {
+            var assembly = pi.AssemblyLocation;
+            string? ffmpeg = shortcutSettings.FfmpegPath;
+            verifyFolder = entry.Folder;
+            reexportNotice = "";
+            verifyTask = Task.Run(() => GenericSequence.VerifyExportAsync(assembly, entry, ffmpeg, lifetime.Token));
+        }
+        if (entry.CanExport)
+        {
+            if (ImGui.MenuItem($"补导出 {string.Join("、", formats.Select(GenericSequence.FormatName))}", "", false, idle)) StartReexport(entry, formats, overwrite: false);
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip("用原始数据再导出，格式在「设置」里选。已有的文件会先问你。");
+            if (stillFolder != entry.Folder && ImGui.MenuItem("导出静态图…", "", false, idle)) ToggleStill(entry.Index, entry.Folder);
+        }
+        if (entry.Interrupted == null && ImGui.MenuItem(soundCounts.ContainsKey(entry.Folder) ? "重做音效" : "补音效", "", false, idle)) StartSounds([entry]);
+        if (ImGui.MenuItem("复制名字")) ImGui.SetClipboardText(entry.Name);
+        ImGui.EndPopup();
+    }
+
+    // The effect a take was made of, by name; the one in the same group first.
+    private EffectPreset? PresetOf(GenericSequence.ExportEntry entry) => entry.PresetName is { Length: > 0 } name && presetLibrary is { } library
+        ? library.Presets.Where(p => p.Name == name).OrderByDescending(p => RecordingLabel.Clean(p.Group, RecordingLabel.MaxGroup, PresetLibrary.DefaultGroup) == entry.Group).FirstOrDefault()
+        : null;
 
     private void DrawThumbnail(string? picture)
     {

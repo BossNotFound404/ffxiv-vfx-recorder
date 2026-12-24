@@ -47,12 +47,17 @@ public sealed partial class Plugin
         return model == null ? actor.Position : (Vector3)model->Position;
     }
 
-    // The studio's floor is at zero. Elsewhere the scene is asked; no answer means no notice.
-    private static unsafe float? FloorBelow(Vector3 place)
+    private static unsafe bool StandsInStudio()
     {
         var world = LayoutWorld.Instance();
         var layout = world == null ? null : world->ActiveLayout;
-        if (layout != null && layout->TerritoryTypeId == StudioTerritory) return 0;
+        return layout != null && layout->TerritoryTypeId == StudioTerritory;
+    }
+
+    // The studio's floor is at zero. Elsewhere the scene is asked; no answer means no notice.
+    private static unsafe float? FloorBelow(Vector3 place)
+    {
+        if (StandsInStudio()) return 0;
         return BGCollisionModule.RaycastMaterialFilter(place + new Vector3(0, LookUp, 0), -Vector3.UnitY, out var hit, LookDown) ? hit.Point.Y : null;
     }
 }

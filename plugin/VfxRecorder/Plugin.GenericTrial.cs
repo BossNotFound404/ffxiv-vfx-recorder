@@ -78,7 +78,7 @@ public sealed partial class Plugin
     private bool DrawGenericTrial()
     {
         if (genericTrial is not { } trial) return false;
-        StepTitle(trial.Exporting ? 5 : 4, trial.Exporting ? "导出" : "录制");
+        StepTitle(trial.Exporting ? 4 : 3, trial.Exporting ? "导出" : "录制");
         if (trial.Exporting)
         {
             if (trial.ProgressFile is { } file && Environment.TickCount64 - trial.ProgressReadTicks > 250)
@@ -129,14 +129,14 @@ public sealed partial class Plugin
             {
                 genericPlan = null;
                 if (genericNotice.Length == 0) genericNotice = ShortBurstFailure(e);
-                StepTitle(3, "选择要录的绘制");
+                StepTitle(2, "选择要录的绘制");
                 WrappedPresetText(genericNotice);
                 return;
             }
             plan = genericPlan.Value;
         }
         var candidates = plan.Plan.Keys;
-        StepTitle(3, $"选择要录的绘制（已选 {genericChecked.Count} / {GenericSequence.MaxKeys}；{plan.Plan.CountText}）");
+        StepTitle(2, $"选择要录的绘制（已选 {genericChecked.Count} / {GenericSequence.MaxKeys}；{plan.Plan.CountText}）");
         WrappedPresetText("默认勾选所有完整混合的绘制，包括只在 1 张样本里出现的短暂部分。在实际场景中测试时，若其中混入了别的特效（例如他人技能），请取消勾选。" +
             "不混合或只写部分颜色通道的多半是特效灯光重新照亮的场景，默认不勾，勾上会把原地面带进图层。勾得越多，录制时显卡负担越重。");
         if (plan.Plan.DefaultOverflowNotice is { } overflow) WrappedPresetText(overflow);
@@ -170,7 +170,7 @@ public sealed partial class Plugin
             ImGui.TreePop();
         }
 
-        StepTitle(4, "录制");
+        StepTitle(3, "录制");
         ImGui.SetNextItemWidth(160);
         DrawSeconds("最长秒数");
         if (MemoryWarning() is { } warning) WrappedPresetText(warning);
@@ -181,6 +181,20 @@ public sealed partial class Plugin
         if (ImGui.Button($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
         ImGui.EndDisabled();
         ImGui.SameLine();
+        DrawPlayOnRecord();
+        if (shortcutSettings.PlayOnRecord && !CanPlay && editorSeen) ImGui.TextDisabled("没有可用的 VFXEditor：录制开始后请自己播放。");
+        DrawExportSummary();
+        ImGui.TextDisabled(ShortcutSummary());
+
+        if (genericOutput is { } output && output.RunId == receipt.RunId)
+        {
+            StepTitle(4, "导出完成");
+            DrawOutput(output);
+        }
+    }
+
+    private void DrawPlayOnRecord()
+    {
         bool playOnRecord = shortcutSettings.PlayOnRecord;
         if (ImGui.Checkbox("开始录制后自动播放一次", ref playOnRecord))
         {
@@ -188,39 +202,34 @@ public sealed partial class Plugin
             pi.SavePluginConfig(shortcutSettings);
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("录制真正开始时，让 VFXEditor 按步骤 1 的播放位置播放一次，开头不会漏掉。\n已经在循环播放时不再另放。需要 VFXEditor；用快捷键开始也一样。");
-        if (shortcutSettings.PlayOnRecord && !CanPlay && editorSeen) ImGui.TextDisabled("没有可用的 VFXEditor：录制开始后请自己播放。");
-        DrawExportOptions();
-        // S7b: the settings live under 「更多操作」 so they can be set before verifying.
-        ImGui.TextDisabled(ShortcutSummary());
+            ImGui.SetTooltip("录制真正开始时，让 VFXEditor 按上面选的播放位置播放一次，开头不会漏掉。\n已经在循环播放时不再另放。需要 VFXEditor；用快捷键开始也一样。");
+    }
 
-        if (genericOutput is { } output && output.RunId == receipt.RunId)
+    private void DrawOutput(GenericOutput output)
+    {
+        string check = output.Mismatch.Length == 0 ? "灰底自检全部通过。"
+            : $"灰底自检有 {output.Mismatch.Length} 帧不符合相乘 + 相加模型（见 sequence.json 的 affineMismatchSourceFrames）。";
+        string size = output.ImageBytes > 0 ? $"共 {GenericSequence.Megabytes(output.ImageBytes)}，" : "";
+        string formats = string.Join("、", output.Formats.Select(GenericSequence.FormatName));
+        WrappedPresetText($"已导出 {output.Frames} 帧相乘、相加图层（{formats}），{size}用时 {output.Seconds:0} 秒。{check}{output.RawNote}");
+        if (output.VideoNote is { Length: > 0 } note) WrappedPresetText(note);
+        WrappedPresetText("素材：" + Path.GetFileName(output.Folder));
+        if (output.Preview is { } picture) DrawPreviewPicture(picture);
+        if (output.PreviewNote is { Length: > 0 } previewNote) WrappedPresetText(previewNote);
+        if (output.Shot is { Length: > 0 } shot) WrappedPresetText("拍摄记录：" + shot);
+        if (output.Sound is { Length: > 0 } sound) WrappedPresetText("音效：" + sound);
+        WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。" +
+            "其他剪辑软件：把 03-video 里的 multiply 设为「正片叠底」、add 设为「相加」叠在画面上（见导入说明.txt）。");
+        if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
+        ImGui.SameLine();
+        if (ImGui.SmallButton("复制导入脚本路径")) ImGui.SetClipboardText(Path.Combine(output.Folder, GenericSequence.Importer));
+        ImGui.SameLine();
+        if (ImGui.SmallButton("在素材库中查看")) ShowInLibrary(output.Folder);
+        if (output.RawKept || stillFolder == output.Folder)
         {
-            StepTitle(5, "导出完成");
-            string check = output.Mismatch.Length == 0 ? "灰底自检全部通过。"
-                : $"灰底自检有 {output.Mismatch.Length} 帧不符合相乘 + 相加模型（见 sequence.json 的 affineMismatchSourceFrames）。";
-            string size = output.ImageBytes > 0 ? $"共 {GenericSequence.Megabytes(output.ImageBytes)}，" : "";
-            string formats = string.Join("、", output.Formats.Select(GenericSequence.FormatName));
-            WrappedPresetText($"已导出 {output.Frames} 帧相乘、相加图层（{formats}），{size}用时 {output.Seconds:0} 秒。{check}{output.RawNote}");
-            if (output.VideoNote is { Length: > 0 } note) WrappedPresetText(note);
-            WrappedPresetText("素材：" + Path.GetFileName(output.Folder));
-            if (output.Preview is { } picture) DrawPreviewPicture(picture);
-            if (output.PreviewNote is { Length: > 0 } previewNote) WrappedPresetText(previewNote);
-            if (output.Shot is { Length: > 0 } shot) WrappedPresetText("拍摄记录：" + shot);
-            if (output.Sound is { Length: > 0 } sound) WrappedPresetText("音效：" + sound);
-            WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。" +
-                "其他剪辑软件：把 03-video 里的 multiply 设为「正片叠底」、add 设为「相加」叠在画面上（见导入说明.txt）。");
-            if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
             ImGui.SameLine();
-            if (ImGui.SmallButton("复制导入脚本路径")) ImGui.SetClipboardText(Path.Combine(output.Folder, GenericSequence.Importer));
-            ImGui.SameLine();
-            if (ImGui.SmallButton("在素材库中查看")) ShowInLibrary(output.Folder);
-            if (output.RawKept || stillFolder == output.Folder)
-            {
-                ImGui.SameLine();
-                DrawStillButton(output.Index, output.Folder, "Latest");
-                DrawStill(output.Folder);
-            }
+            DrawStillButton(output.Index, output.Folder, "Latest");
+            DrawStill(output.Folder);
         }
     }
 
@@ -297,7 +306,6 @@ public sealed partial class Plugin
 
     private void DrawExportOptions()
     {
-        if (!ImGui.TreeNode("导出设置###genericExport")) return;
         bool changed = false;
         bool h264 = shortcutSettings.ExportH264, prores = shortcutSettings.ExportProRes, exr = shortcutSettings.ExportExr;
         bool half = shortcutSettings.ExrHalf, coverage = shortcutSettings.ExportCoverage;
@@ -325,7 +333,6 @@ public sealed partial class Plugin
             changed = true;
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
-        changed |= DrawReferenceOptions();
         if (h264 || prores) DrawFfmpegSetting();
         int raw = Math.Clamp(shortcutSettings.RawAfterExport, 0, 2);
         ImGui.TextUnformatted("导出成功后，原始数据：");
@@ -344,7 +351,6 @@ public sealed partial class Plugin
             shortcutSettings.RawAfterExport = raw;
             pi.SavePluginConfig(shortcutSettings);
         }
-        ImGui.TreePop();
     }
 
     private void DrawFfmpegSetting()
@@ -355,30 +361,44 @@ public sealed partial class Plugin
         {
             shortcutSettings.FfmpegPath = path;
             pi.SavePluginConfig(shortcutSettings);
-            ffmpegNotice = "";
+            (ffmpegNotice, ffmpegFound) = ("", null);
         }
         ImGui.SameLine();
         ImGui.BeginDisabled(ffmpegCheck is { IsCompleted: false });
         if (ImGui.SmallButton("检测"))
         {
-            var assembly = pi.AssemblyLocation;
-            string? chosen = shortcutSettings.FfmpegPath;
             ffmpegNotice = "正在检测……";
-            ffmpegCheck = Task.Run(() => GenericSequence.FindFfmpegAsync(assembly, chosen, lifetime.Token));
+            AskForFfmpeg();
         }
         ImGui.EndDisabled();
+        if (ffmpegNotice.Length > 0) WrappedPresetText(ffmpegNotice);
+        else WrappedPresetText("找不到 ffmpeg 时会跳过视频，改为导出 EXR。");
+    }
+
+    private bool ffmpegAsked;
+    private bool? ffmpegFound;
+
+    private void AskForFfmpeg()
+    {
+        ffmpegAsked = true;
+        var assembly = pi.AssemblyLocation;
+        string? chosen = shortcutSettings.FfmpegPath;
+        ffmpegCheck = Task.Run(() => GenericSequence.FindFfmpegAsync(assembly, chosen, lifetime.Token));
+    }
+
+    private void PollFfmpeg()
+    {
         if (ffmpegCheck is { IsCompleted: true } done)
         {
             try
             {
                 var info = done.GetAwaiter().GetResult();
+                ffmpegFound = info.Path != null;
                 ffmpegNotice = info.Path is { } found ? $"将使用：{found}（{info.Version}）" : info.Error ?? "没有找到 ffmpeg。";
             }
-            catch (Exception e) { ffmpegNotice = ShortBurstFailure(e); }
+            catch (Exception e) { (ffmpegNotice, ffmpegFound) = (ShortBurstFailure(e), null); }
             ffmpegCheck = null;
         }
-        if (ffmpegNotice.Length > 0) WrappedPresetText(ffmpegNotice);
-        else WrappedPresetText("找不到 ffmpeg 时会跳过视频，改为导出 EXR。");
     }
 
     private Task<GenericSequence.ExportEntry[]>? reexportScan;

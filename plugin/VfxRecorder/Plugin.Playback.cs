@@ -44,10 +44,6 @@ public sealed partial class Plugin
 
     private void DrawPlayback(EffectPreset preset, bool busy)
     {
-        if (ImGui.SmallButton("复制路径")) ImGui.SetClipboardText(preset.Parts is { } own ? string.Join("\n", own.Select(p => p.Path).Distinct()) : preset.Path);
-        ImGui.SameLine();
-        if (ImGui.SmallButton("打开 VFXEditor"))
-            playNotice = commands.ProcessCommand("/vfxedit") ? "" : "未找到 /vfxedit。请用 /xlplugins 安装或启用 VFXEditor。";
         var spawn = SpawnFor(preset);
         if (preset.IsSet) DrawSet(preset);
         else DrawPlace(preset, spawn, busy);
@@ -70,6 +66,11 @@ public sealed partial class Plugin
         ImGui.EndDisabled();
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("停止循环，并清掉 VFXEditor 里所有正在显示的预览，包括在编辑器里自己放的。");
+        ImGui.SameLine();
+        if (ImGui.SmallButton("复制路径")) ImGui.SetClipboardText(preset.Parts is { } own ? string.Join("\n", own.Select(p => p.Path).Distinct()) : preset.Path);
+        ImGui.SameLine();
+        if (ImGui.SmallButton("打开 VFXEditor"))
+            playNotice = commands.ProcessCommand("/vfxedit") ? "" : "未找到 /vfxedit。请用 /xlplugins 安装或启用 VFXEditor。";
         if (playError != null) WrappedPresetText(playError);
         else if (verificationRun is { Phase: VerifyPhase.Empty }) ImGui.TextDisabled("正在采空场，采完就能播放。");
         else if (Looping) ImGui.TextDisabled($"正在循环播放 · 由 VFXEditor {editorVersion} 播放，它的窗口不用打开");
@@ -160,6 +161,7 @@ public sealed partial class Plugin
             Environment.TickCount64 - playCheckedTicks > 500;
         if (!due) return;
         playCheckedTicks = Environment.TickCount64;
+        inStudio = client.IsLoggedIn && StandsInStudio();
         CheckFloor();
         var editor = Editor();
         if (verifyAfterStop is { } waiting && Environment.TickCount64 >= waiting.At)

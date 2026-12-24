@@ -182,6 +182,10 @@ internal static class BatchChecks
         queue = new BatchQueue(game, items = Items(2));
         Run(queue, game);
         Require(queue.Finished && items[0].Note == "预设没了" && items[1].Status == BatchStatus.Done, "开始时出错应跳过。");
+        // Finding an effect: every word somewhere, in any order and case.
+        var fire = new EffectPreset("vfx/omen/eff/a_x0m.avfx", "地面火圈", "P2 开场", "妖星乱舞");
+        Require(EffectSearch.Matches(fire, "") && EffectSearch.Matches(fire, "  ") && EffectSearch.Matches(fire, "火圈 p2") &&
+            EffectSearch.Matches(fire, "X0M") && EffectSearch.Matches(fire, "乱舞　火") && !EffectSearch.Matches(fire, "火圈 p3"), "搜索应匹配名字、备注、分组和路径里的每个词。");
         Console.WriteLine("Batch checks passed.");
     }
 

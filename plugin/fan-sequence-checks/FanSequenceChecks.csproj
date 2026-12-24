@@ -21,6 +21,7 @@
     <Compile Include="../VfxRecorder/Standin.cs" Link="Standin.cs" />
     <Compile Include="../VfxRecorder/ShotLog.cs" Link="ShotLog.cs" />
     <Compile Include="../VfxRecorder/BatchQueue.cs" Link="BatchQueue.cs" />
+    <Compile Include="../VfxRecorder/EffectSearch.cs" Link="EffectSearch.cs" />
     <Compile Include="../VfxRecorder/PreviewCamera.cs" Link="PreviewCamera.cs" />
     <Compile Include="../VfxRecorder/SceneSound.cs" Link="SceneSound.cs" />
     <Compile Include="../../tools/replay-list/ReplayFile.cs;../../tools/replay-list/PacketMap.cs;../../tools/replay-list/EffectList.cs;../../tools/replay-list/SceneStages.cs;../../tools/replay-list/PresetMaker.cs" LinkBase="ReplayList" />

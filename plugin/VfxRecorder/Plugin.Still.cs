@@ -29,25 +29,27 @@ public sealed partial class Plugin
     private void DrawStillButton(string index, string folder, string id)
     {
         ImGui.BeginDisabled(StillBusy || IsBusy());
-        if (ImGui.SmallButton((stillFolder == folder ? "收起静态图" : "导出静态图…") + "###still" + id))
-        {
-            bool close = stillFolder == folder;
-            stillClip = null;
-            stillFile = null;
-            stillNotice = "";
-            stillPreparing = null;
-            stillExporting = null;   // finished (the button is off while it runs): never shown for another recording (S8)
-            stillFolder = close ? null : folder;
-            if (!close)
-            {
-                stillIndex = index;
-                var assembly = pi.AssemblyLocation;
-                var cancel = lifetime.Token;
-                stillPreparing = Task.Run(() => RecordingReview.PrepareAsync(assembly, index,
-                    Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(index))), false, cancel), cancel);
-            }
-        }
+        if (ImGui.SmallButton((stillFolder == folder ? "收起静态图" : "导出静态图…") + "###still" + id)) ToggleStill(index, folder);
         ImGui.EndDisabled();
+    }
+
+    private void ToggleStill(string index, string folder)
+    {
+        bool close = stillFolder == folder;
+        stillClip = null;
+        stillFile = null;
+        stillNotice = "";
+        stillPreparing = null;
+        stillExporting = null;   // finished (the button is off while it runs): never shown for another recording (S8)
+        stillFolder = close ? null : folder;
+        if (!close)
+        {
+            stillIndex = index;
+            var assembly = pi.AssemblyLocation;
+            var cancel = lifetime.Token;
+            stillPreparing = Task.Run(() => RecordingReview.PrepareAsync(assembly, index,
+                Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(index))), false, cancel), cancel);
+        }
     }
 
     private void DrawStill(string folder)

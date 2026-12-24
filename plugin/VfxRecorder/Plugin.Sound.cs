@@ -120,10 +120,4 @@ public sealed partial class Plugin
             ImGui.SetTooltip("从游戏文件里读出特效的声音，放进素材文件夹的 04-audio，不用重录，不改画面。第一次要多等几秒。");
         if (soundNotice.Length > 0) WrappedPresetText(soundNotice);
     }
-
-    private void DrawSoundButton(GenericSequence.ExportEntry entry)
-    {
-        ImGui.SameLine();
-        if (ImGui.SmallButton(soundCounts.ContainsKey(entry.Folder) ? "重做音效###sound" : "补音效###sound")) StartSounds([entry]);
-    }
 }

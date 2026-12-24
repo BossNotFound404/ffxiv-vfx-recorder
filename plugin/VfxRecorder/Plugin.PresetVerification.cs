@@ -65,7 +65,7 @@ public sealed partial class Plugin
 
     private void DrawPresetVerification(EffectPreset selected)
     {
-        StepTitle(2, "游戏内验证");
+        StepTitle(1, "游戏内验证");
         if (DrawBurstTrial()) return;
         if (DrawGenericTrial()) return;
         if (verificationRun is { } run)
@@ -122,12 +122,6 @@ public sealed partial class Plugin
     {
         ImGui.Separator();
         if (!ImGui.TreeNode("高级 / 诊断###verifyAdvanced")) return;
-        bool pixel = shortcutSettings.PixelChecks;
-        if (ImGui.Checkbox("验证时做单笔像素检查、冻结与模板诊断（较慢，旧诊断）", ref pixel))
-        {
-            shortcutSettings.PixelChecks = pixel;
-            pi.SavePluginConfig(shortcutSettings);
-        }
         if (current?.Last is { } last)
         {
             string method = last.Algorithm == PresetDrawComparison.LegacySchema ? " · 旧版绘制状态报告" : "";

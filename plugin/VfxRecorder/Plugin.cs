@@ -143,23 +143,22 @@ public sealed partial class Plugin : IDalamudPlugin
         NoteViewport();
         savedDialogs.Draw();
         if (!open) return;
-        ImGui.SetNextWindowSize(new System.Numerics.Vector2(560, 520), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new System.Numerics.Vector2(620, 720), ImGuiCond.FirstUseEver);
         bool visible = ImGui.Begin($"VFX Recorder {DisplayVersion} / 特效录制###VfxRecorderMain", ref open);
         // S10: recording, and the library of what was recorded.
         bool tabs = visible && ImGui.BeginTabBar("###vfxRecorderTabs");
-        if (tabs && ImGui.BeginTabItem("录制###recordTab"))
+        if (visible) CheckNeeds();
+        bool toRecord = selectRecordTab;
+        selectRecordTab = false;
+        if (tabs && ImGui.BeginTabItem("录制###recordTab", toRecord ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
         {
-            ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.8f, 1f, 1f), "步骤 1 · 选择特效");
-            if (BatchActive) WrappedPresetText("正在批量录制，进度和停止按钮在「批量录制」标签页。");
-            else DrawPresetPicker();
+            DrawRecordPage();
             if ((verificationRun != null || genericTrial != null) && Environment.TickCount64 - shortcutNoticeTicks > 8000)
                 shortcutNotice = "";
             if (shortcutNotice.Length > 0) WrappedPresetText(shortcutNotice);
             if (StudioFault is { } fault && fault != shortcutNotice) WrappedPresetText(fault);
-            // Every preset takes the generic path (S6h); the blue fan and the tower used to skip it.
-            if (!BatchActive && pickedPreset is { } candidate) DrawPresetVerification(candidate);
             // 0.6: the blue-fan / tower specific recorders predate generic recording. Hidden since S7
-            // unless asked for below; opening an earlier recording still reports its progress here.
+            // unless asked for in the settings; opening an earlier recording still reports its progress here.
             bool active = job != null || result != null || status.Length != 0;
             if (!shortcutSettings.ShowLegacyRecorder) { if (active) DrawResult(); }
             else if (SelectedPresetCanRecord || active)
@@ -177,10 +176,15 @@ public sealed partial class Plugin : IDalamudPlugin
             DrawReview();
             ImGui.EndDisabled();
             ImGui.Separator();
-            if (ImGui.TreeNode("更多操作"))
+            if (ImGui.TreeNode("更多操作（分析特效文件、整理早期录制）###moreActions"))
             {
-                WrappedPresetText("以前的录制、补导出和压缩原始数据都在「素材库」标签页。");
-                ImGui.Separator();
+                if (pickedPreset is { IsSet: false } analysed)
+                {
+                    ImGui.BeginDisabled(IsBusy());
+                    DrawPresetTextures(analysed);
+                    ImGui.EndDisabled();
+                    ImGui.Separator();
+                }
                 if (!IsBusy()) DrawSavedRecording();
                 DrawSavedDrawReview();
                 if (job == null && result is { } last)
@@ -199,32 +203,12 @@ public sealed partial class Plugin : IDalamudPlugin
                     }
                 }
                 DrawRendererFrame();
-                ImGui.Separator();
-                if (ImGui.TreeNode("快捷键与命令###moreShortcut"))
-                {
-                    DrawShortcutSettings();
-                    ImGui.TreePop();
-                }
-                ImGui.Separator();
-                bool legacyRecorder = shortcutSettings.ShowLegacyRecorder;
-                if (ImGui.Checkbox("显示旧的专用录制（蓝扇 / 分摊塔）", ref legacyRecorder))
-                {
-                    shortcutSettings.ShowLegacyRecorder = legacyRecorder;
-                    pi.SavePluginConfig(shortcutSettings);
-                }
-                if (legacyRecorder)
-                    WrappedPresetText("旧流程不用验证，分摊塔最长可录 15 秒，但只录预先登记的绘制，蓝扇会缺扇尖的光晕。");
                 ImGui.TreePop();
             }
             ImGui.EndTabItem();
         }
         if (tabs)
         {
-            if (ImGui.BeginTabItem("从录像添加###replayTab"))
-            {
-                DrawReplay();
-                ImGui.EndTabItem();
-            }
             if (ImGui.BeginTabItem("批量录制###batchTab", selectBatchTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
             {
                 DrawBatch();
@@ -235,7 +219,17 @@ public sealed partial class Plugin : IDalamudPlugin
                 DrawLibrary();
                 ImGui.EndTabItem();
             }
-            selectLibraryTab = selectBatchTab = false;
+            if (ImGui.BeginTabItem("从录像添加###replayTab", selectReplayTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+            {
+                DrawReplay();
+                ImGui.EndTabItem();
+            }
+            if (ImGui.BeginTabItem("设置###settingsTab", selectSettingsTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+            {
+                DrawSettings();
+                ImGui.EndTabItem();
+            }
+            selectLibraryTab = selectBatchTab = selectReplayTab = selectSettingsTab = false;
             ImGui.EndTabBar();
         }
         ImGui.End();
