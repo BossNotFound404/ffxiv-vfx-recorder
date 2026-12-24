@@ -58,6 +58,11 @@ THE SOFTWARE.
 The managed plugin references the user's Dalamud API 15 assemblies.
 https://github.com/goatcorp/Dalamud
 
+The plugin and tools/replay-list read the user's own game files with Lumina and
+Lumina.Excel. The plugin uses the copies that Dalamud supplies; neither library
+is included in this repository.
+https://github.com/NotAdam/Lumina
+
 The optional Python-based Windows exporters have their own notices, including
 the licenses shipped with the runtime and binary wheels. See each exporter's
 _internal/licenses and *.dist-info/licenses, and the supplementary notices
