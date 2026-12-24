@@ -50,6 +50,17 @@ internal static class PreviewCameraChecks
             var view = View(eye, 0.3f, -1.559f, 0.27f, up, 0.7f);
             var place = player with { Y = player.Y + view.Lift(player.Y) };
             Require(view.Ground == 100 && place == up && Vector3.Distance(view.Position(place, 0.7f), eye) < 1e-3f, "应回到试播时的高度。");
+            // R9d: what hangs on the character takes the character along; what lies in the scene does not.
+            var height = new BatchHeight(20);
+            Require(height.For(view, true) == (20, 80) && height.For(view, false) == (100, 0) && height.For(null, false) == (20, 0) &&
+                height.For(view with { Ground = null }, false) == (20, 0), "特效和角色的高度分配错误。");
+            Require(!height.Away(20), "没有调过不应放回。");
+            height.Put(100);
+            Require(height.Away(100) && !height.Away(50) && height.For(null, false) == (20, 0), "只应放回自己调过的高度。");
+            height.Continue(100);
+            Require(height.Home == 20 && height.Away(100), "只在水平方向挪动时，仍应放回开始时的高度。");
+            height.Continue(50);
+            Require(height.Home == 50 && !height.Away(50) && height.For(view, false) == (100, 0), "用户改了高度后，应以现在的为准。");
             Require(view.Lift(100.01f) == 0 && view.Lift(150) == -50 && (view with { Ground = null }).Lift(0) == 0, "高度相同或没有记过时不应移动。");
             Require(!view.SameAs(view with { Ground = 0 }) && view.SameAs(view with { Taken = default }) && (view with { Ground = null }).Valid && !(view with { Ground = float.NaN }).Valid, "高度变了应重新记。");
         }

@@ -86,6 +86,35 @@ internal sealed record CameraView(bool Free, float[] Offset, float DirH, float D
         (Ground is not { } g || float.IsFinite(g) && Math.Abs(g) < 10_000);
 }
 
+// R9d: how high the character stands during a batch. What lies in the scene is put at its height by itself;
+// what hangs on the character needs the character there.
+internal sealed class BatchHeight(float home)
+{
+    private const float Same = 0.05f;
+
+    internal float Home { get; private set; } = home;      // where the user left the character
+    internal float Stand { get; private set; } = home;     // where the batch has put it
+
+    // The character's height for the next effect, and how far above that the effect goes.
+    internal (float Stand, float Lift) For(CameraView? view, bool canLift)
+    {
+        float lift = view?.Lift(Home) ?? 0;
+        return canLift ? (Home, lift) : (Home + lift, 0);
+    }
+
+    internal void Put(float height) => Stand = height;
+
+    // The user goes on from where the character is now. At the height of the batch it was only moved sideways.
+    internal void Continue(float height)
+    {
+        if (Math.Abs(height - Stand) > Same) Home = height;
+        Stand = height;
+    }
+
+    // Whether to put it back at the end: only what the batch itself has moved.
+    internal bool Away(float height) => Math.Abs(Stand - Home) > Same && Math.Abs(height - Stand) <= Same;
+}
+
 internal readonly record struct CameraPose(Vector3 Position, float DirH, float DirV, float FoV)
 {
     // What the picture was drawn with. Row vectors, as in the game.
