@@ -50,6 +50,10 @@ internal static class PreviewCameraChecks
             var view = View(eye, 0.3f, -1.559f, 0.27f, up, 0.7f);
             var place = player with { Y = player.Y + view.Lift(player.Y) };
             Require(view.Ground == 100 && place == up && Vector3.Distance(view.Position(place, 0.7f), eye) < 1e-3f, "应回到试播时的高度。");
+            // R9e: the whole place is kept, and moving sideways with the same view is something new to keep.
+            Require(view.Place is [3, 100, -7] && Math.Abs(view.Facing!.Value - 0.7f) < 1e-6f && !view.SameAs(view with { Place = [9, 100, -7] }) &&
+                !view.SameAs(view with { Facing = 0.9f }) && !view.SameAs(view with { Place = null }) && (view with { Place = null, Facing = null }).Valid &&
+                !(view with { Place = [1, 2] }).Valid && !(view with { Place = [1, float.NaN, 2] }).Valid, "完整坐标没有正确记下。");
             // R9d: what hangs on the character takes the character along; what lies in the scene does not.
             var height = new BatchHeight(20);
             Require(height.For(view, true) == (20, 80) && height.For(view, false) == (100, 0) && height.For(null, false) == (20, 0) &&
@@ -218,6 +222,7 @@ internal static class PreviewCameraChecks
         store.Set("b.avfx", At(75));
         store.Set("a.avfx", null);
         store = new PreviewCameras(folder);
+        Require(store.Of("b.avfx")!.Place is { Length: 3 } && store.Of("b.avfx")!.Facing != null, "完整坐标应能存取。");
         Require(store.Of("a.avfx") == null && store.Of("b.avfx") is { } kept && kept.SameAs(At(75)) && kept.Ground == 0 && kept.Points.Length == 5 && !File.Exists(file + ".tmp"), "重新读取后应一致。");
         // Views from before R3k have no height.
         var older = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!;
