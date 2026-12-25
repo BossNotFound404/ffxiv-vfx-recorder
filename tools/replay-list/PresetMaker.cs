@@ -120,8 +120,8 @@ internal static partial class PresetMaker
     internal static (double? Size, double? Width) SizeOf(int shape, int range, int width, MarkerInfo marker) => shape switch
     {
         1 or 2 or 3 or 5 or 7 or 10 or 13 when EffectSize.Valid(range) is { } r => marker.HasWidth ? EffectSize.Valid(2 * r) is { } w ? (r, w) : (null, null) : (r, null),
-        4 or 12 when marker.HasWidth && EffectSize.Valid(range) is { } r && EffectSize.Valid(width) is { } w => (r, w),
-        _ => (null, null),   // a cross is put together by the game, a charge is as long as the way to its target
+        4 or 11 or 12 when marker.HasWidth && EffectSize.Valid(range) is { } r && EffectSize.Valid(width) is { } w => (r, w),
+        _ => (null, null),   // a charge is as long as the way to its target
     };
 
     private static string Describe(int shape, int range, int width) => shape is 4 or 8 or 11 or 12 ? $"{range} × {width} 米" : range > 0 ? $"{range} 米" : "";

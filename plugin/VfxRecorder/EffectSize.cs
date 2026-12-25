@@ -36,6 +36,8 @@ internal readonly record struct MarkerHeight(bool Held, int Limit = 0)
 internal sealed record MarkerInfo(MarkerShape Shape, Reach[] Usual, MarkerHeight Height)
 {
     internal bool HasWidth => Shape != MarkerShape.Round;
+    // The file of a cross is one bar, which the game puts down twice, the second time a quarter turned.
+    internal float[] Turns => Shape == MarkerShape.Cross ? [0, MathF.PI / 2] : [0];
 }
 
 internal static class EffectSize
@@ -48,8 +50,11 @@ internal static class EffectSize
 
     internal static double? Valid(double? size) => size is { } s && double.IsFinite(s) && s is >= Least and <= Most ? Math.Round(s, 2) : null;
 
-    // What the actions enlarge a marker to, the usual one first. Nothing is suggested for a cross, whose file
-    // is a single bar the game puts together, nor from a charge (8), which is as long as the way to its target.
+    // The shape of an action, unless the row of its marker (Omen.Type) has one of its own, as in the game.
+    internal static int ShapeOf(int marker, int action) => marker != 0 ? marker : action;
+
+    // What the actions enlarge a marker to, the usual one first. The bars of a cross are as long as its range on
+    // either side. Nothing is suggested from a charge (8), which is as long as the way to its target.
     internal static MarkerInfo Read(IEnumerable<(int Range, int Shape, int Width)> uses, MarkerHeight height)
     {
         var list = uses.Where(u => Valid(u.Range) != null).ToList();
@@ -59,6 +64,7 @@ internal static class EffectSize
         {
             MarkerShape.Round when round * 2 >= list.Count => list.Where(u => IsRound(u.Shape)).Select(u => (u.Range, Width: 0)),
             MarkerShape.Line => list.Where(u => u.Shape is 4 or 12 && Valid(u.Width) != null).Select(u => (u.Range, u.Width)),
+            MarkerShape.Cross => list.Where(u => u.Shape == 11 && Valid(u.Width) != null).Select(u => (u.Range, u.Width)),
             _ => [],
         };
         return new(shape, fitting.GroupBy(u => u).Select(g => new Reach(g.Key.Range, g.Key.Width, g.Count()))

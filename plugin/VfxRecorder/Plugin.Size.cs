@@ -24,7 +24,7 @@ public sealed partial class Plugin
             {
                 found = new(MarkerShape.Round, [], new(true));
                 omenUses ??= presetData.GetExcelSheet<GameAction>().Where(a => a.Omen.RowId != 0).GroupBy(a => a.Omen.RowId)
-                    .ToDictionary(g => g.Key, g => g.Select(a => ((int)a.EffectRange, (int)a.CastType, (int)a.XAxisModifier)).ToArray());
+                    .ToDictionary(g => g.Key, g => g.Select(a => ((int)a.EffectRange, EffectSize.ShapeOf(a.Omen.ValueNullable?.Type ?? 0, a.CastType), (int)a.XAxisModifier)).ToArray());
                 var omens = presetData.GetExcelSheet<Omen>();
                 found = EffectSize.Read(rows.SelectMany(r => omenUses.GetValueOrDefault(r) ?? []), 
                     MarkerHeight.Of(rows.Select(r => (HeightOf(omens.GetRow(r)), omenUses.GetValueOrDefault(r)?.Length ?? 0))));
@@ -60,7 +60,7 @@ public sealed partial class Plugin
             if (DrawNumber("宽（米）", now.Width!.Value, 1, ref widthDraft) is { } across) SetSize(preset, now.Size, across, preset.Height);
         }
         var usual = marker?.Usual ?? [];
-        foreach (var reach in usual.Take(wide ? 5 : 6))
+        foreach (var reach in usual.Take(6))
         {
             if (!wide || reach != usual[0]) ImGui.SameLine();
             if (ImGui.SmallButton(wide ? $"{reach.Range} × {reach.Width} 米###reach{reach.Range}x{reach.Width}" : $"{reach.Range} 米###reach{reach.Range}"))
@@ -71,7 +71,7 @@ public sealed partial class Plugin
         if (!wide || usual.Length > 0) ImGui.SameLine();
         ImGui.TextDisabled(preset.Size != null && (!wide || preset.Width != null) ? "已记在预设里" : usual.Length > 0 ? "推荐：最常见的范围" :
             marker == null ? "原始大小" : wide ? "没有可推荐的长宽，请自己填" : "没有查到技能范围");
-        if (marker?.Shape == MarkerShape.Cross) ImGui.TextDisabled("十字提示的文件里只有一条，这里播放的也只有一条。");
+        if (marker?.Shape == MarkerShape.Cross) ImGui.TextDisabled(canArrange ? "十字由两条拼成，会一起放出来。长度从中心往外算。" : "十字由两条拼成，这个版本的 VFXEditor 只能放出一条。");
 
         ImGui.BeginDisabled(busy || editorSeen && !canResize);
         if (DrawNumber("高度倍率", now.Height, 0.5f, ref heightDraft) is { } high) SetSize(preset, now.Size, now.Width, high);

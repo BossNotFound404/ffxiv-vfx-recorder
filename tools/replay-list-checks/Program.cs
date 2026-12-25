@@ -90,7 +90,8 @@ Check(refused, "不是录像的文件被拒绝");
 var round = new MarkerInfo(MarkerShape.Round, [], new(true)); var line = new MarkerInfo(MarkerShape.Line, [], new(true));
 Check(PresetMaker.SizeOf(13, 40, 0, round) == (40, null) && PresetMaker.SizeOf(12, 60, 80, line) == (60, 80), "扇形用半径，直线用长和宽");
 Check(EffectSize.For(line, 6, PresetMaker.SizeOf(2, 6, 0, line).Width, null).Scale is { X: 6, Z: 6 }, "直线提示被圆形技能使用时仍是圆的");
-Check(PresetMaker.SizeOf(11, 40, 10, line) == (null, null) && PresetMaker.SizeOf(8, 40, 10, line) == (null, null) && PresetMaker.SizeOf(12, 40, 10, round) == (null, null), "得不出的大小留空");
+Check(PresetMaker.SizeOf(11, 40, 6, new(MarkerShape.Cross, [], new(true))) == (40, 6), "十字用技能的长和宽");
+Check(PresetMaker.SizeOf(8, 40, 10, line) == (null, null) && PresetMaker.SizeOf(12, 40, 10, round) == (null, null), "得不出的大小留空");
 Effect Made2(string path, string kind, params (uint Id, string Name, int Shape, int Range, int Width, int Count)[] skills)
 {
     var e = new Effect(path, kind);

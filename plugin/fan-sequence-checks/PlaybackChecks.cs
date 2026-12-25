@@ -96,7 +96,12 @@ internal static class PlaybackChecks
         Require(round is { Shape: MarkerShape.Round, Usual: [{ Range: 3, Actions: 3 }, { Range: 5, Actions: 2 }] }, "应按使用次数排列技能范围。");
         var line = EffectSize.Read([(40, 12, 6), (40, 4, 6), (40, 12, 10), (9, 8, 4), (5, 2, 0), (30, 12, 0)], new(true));
         Require(line is { Shape: MarkerShape.Line, Usual: [{ Range: 40, Width: 6, Actions: 2 }, { Range: 40, Width: 10 }] }, "直线应推荐长和宽，不计冲锋和没有宽度的。");
-        Require(EffectSize.Read([(40, 11, 6)], new(true)) is { Shape: MarkerShape.Cross, Usual.Length: 0 } && EffectSize.Read([], new(false)) is { Shape: MarkerShape.Round, Usual.Length: 0, Height.Held: false }, "十字和没有技能的提示不应有推荐。");
+        var cross = EffectSize.Read([(40, 11, 6), (40, 11, 6), (20, 11, 5), (5, 1, 0)], new(true));
+        Require(cross is { Shape: MarkerShape.Cross, Usual: [{ Range: 40, Width: 6, Actions: 2 }, { Range: 20, Width: 5 }], Turns: [0, MathF.PI / 2] } && line.Turns is [0], "十字应推荐长和宽，放两条，第二条转 90 度。");
+        Require(EffectSize.For(cross, null, null, null).Scale == new EffectScale(3, 5.4, 40), "长 40 宽 6 的十字应为 3 / 5.4 / 40。");
+        Require(EffectSize.Read([(5, 2, 0), (6, 1, 0), (8, 6, 0), (8, 6, 0), (8, 6, 0), (40, 11, 6)], new(true)) is { Shape: MarkerShape.Round, Usual.Length: 0 }, "形状混杂的圆形提示不应拿到十字的长宽。");
+        Require(EffectSize.ShapeOf(0, 11) == 11 && EffectSize.ShapeOf(2, 11) == 2, "提示自己写了形状时，应以它为准。");
+        Require(EffectSize.Read([], new(false)) is { Shape: MarkerShape.Round, Usual.Length: 0, Height.Held: false }, "没有技能的提示不应有推荐。");
         Require(EffectSize.For(EffectSize.Read([(80, 12, 5)], new(false)), null, null, null).Scale == new EffectScale(2.5, 2.5, 80), "土魔剑不锁高度，应为 2.5 / 2.5 / 80。");
         Require(EffectSize.For(line, 1, null, null) == new EffectDimensions(40, 6, 5.4), "只有长度的旧直线预设应改用推荐值。");
         Require(EffectSize.For(line, 20, 4, 3).Scale == new EffectScale(2, 3, 20), "填过的长宽高应照用。");

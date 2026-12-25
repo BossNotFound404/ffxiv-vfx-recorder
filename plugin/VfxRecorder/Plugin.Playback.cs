@@ -404,20 +404,26 @@ public sealed partial class Plugin
             }
         }
         else editor.Play(path, spawn);
-        var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
-        if (added.Count == 0)
-            throw new InvalidOperationException(spawn == PresetSpawn.Target
-                ? "没有播放出来。「目标」需要先选中一个目标。"
-                : "没有播放出来。请确认角色已经载入，路径在游戏里存在。");
         lastSpawns.Clear();
-        foreach (var s in added)
+        // The bars of a cross come in the same frame, so that they start together.
+        foreach (float turn in spawn == PresetSpawn.Ground && editor.CanArrange && MarkerOf(path) is { } shape ? shape.Turns : [0])
         {
-            ownSpawns.Add(s.Key);
-            lastSpawns.Add(s.Key);
-            if (spawn == PresetSpawn.Ground && BatchActive && batchLift != 0 && verificationObjects.LocalPlayer is { } player)
-                editor.Arrange(s.Key, PlaceOf(player.Position), player.Rotation, size);
-            else if (spawn == PresetSpawn.Ground && size != EffectScale.One) editor.Resize(s.Key, size);
-            OpenFade(editor, s.Key, path);
+            if (turn != 0) editor.Play(path, spawn);
+            var added = editor.Spawned().Where(s => !before.Contains(s.Key)).ToList();
+            if (added.Count == 0)
+                throw new InvalidOperationException(spawn == PresetSpawn.Target
+                    ? "没有播放出来。「目标」需要先选中一个目标。"
+                    : turn != 0 ? "十字只放出了一条。请点「停止」，再播放一次。" : "没有播放出来。请确认角色已经载入，路径在游戏里存在。");
+            foreach (var s in added)
+            {
+                before.Add(s.Key);
+                ownSpawns.Add(s.Key);
+                lastSpawns.Add(s.Key);
+                if (spawn == PresetSpawn.Ground && (turn != 0 || BatchActive && batchLift != 0) && verificationObjects.LocalPlayer is { } player)
+                    editor.Arrange(s.Key, PlaceOf(player.Position), player.Rotation + turn, size);
+                else if (spawn == PresetSpawn.Ground && size != EffectScale.One) editor.Resize(s.Key, size);
+                OpenFade(editor, s.Key, path);
+            }
         }
         playNotice = "";
         // It worked this way: the preset keeps it, also when it is shared.

@@ -55,7 +55,7 @@ internal sealed partial class GameTables : IGameTables, IDisposable
         if (actionSheet.GetRowOrDefault(id) is not { } a) return actions[id] = null;
         static string? In(string folder, string? name) => string.IsNullOrEmpty(name) ? null : $"{folder}{name}.avfx";
         var start = a.AnimationStart.ValueNullable;
-        return actions[id] = new(id, a.Name.ExtractText(), a.Cast100ms / 10.0, a.CastType, a.EffectRange, a.XAxisModifier,
+        return actions[id] = new(id, a.Name.ExtractText(), a.Cast100ms / 10.0, EffectSize.ShapeOf(a.Omen.ValueNullable?.Type ?? 0, a.CastType), a.EffectRange, a.XAxisModifier,
             In("vfx/omen/eff/", a.Omen.ValueNullable?.Path.ExtractText()),
             In("vfx/common/eff/", a.VFX.ValueNullable?.VFX.ValueNullable?.Location.ExtractText()),
             In("vfx/common/eff/", start?.VFX.ValueNullable?.Location.ExtractText()),
@@ -80,7 +80,7 @@ internal sealed partial class GameTables : IGameTables, IDisposable
     public MarkerInfo? Marker(string path)
     {
         omens ??= game.GetExcelSheet<Omen>()!.Where(o => !o.Path.IsEmpty).ToLookup(o => $"vfx/omen/eff/{o.Path.ExtractText()}.avfx".ToLowerInvariant());
-        omenUses ??= actionSheet.Where(a => a.Omen.RowId != 0).ToLookup(a => a.Omen.RowId, a => ((int)a.EffectRange, (int)a.CastType, (int)a.XAxisModifier));
+        omenUses ??= actionSheet.Where(a => a.Omen.RowId != 0).ToLookup(a => a.Omen.RowId, a => ((int)a.EffectRange, EffectSize.ShapeOf(a.Omen.ValueNullable?.Type ?? 0, a.CastType), (int)a.XAxisModifier));
         var rows = omens[path].ToList();
         return rows.Count == 0 ? null : EffectSize.Read(rows.SelectMany(r => omenUses[r.RowId]), 
             MarkerHeight.Of(rows.Select(r => (new MarkerHeight(r.RestrictYScale, r.ExcelPage.ReadInt8(r.RowOffset + 9)), omenUses[r.RowId].Count()))));

@@ -211,7 +211,8 @@ public sealed partial class Plugin
             if (path != null)
             {
                 var token = lifetime.Token;
-                verificationLookup = Task.Run(() => LoadVerifyTargetAsync(path, token), token);
+                bool cross = MarkerOf(path)?.Turns.Length > 1;
+                verificationLookup = Task.Run(() => LoadVerifyTargetAsync(path, cross, token), token);
             }
         }
 
@@ -273,7 +274,7 @@ public sealed partial class Plugin
         return true;
     }
 
-    private async Task<VerifyTarget> LoadVerifyTargetAsync(string path, CancellationToken token)
+    private async Task<VerifyTarget> LoadVerifyTargetAsync(string path, bool cross, CancellationToken token)
     {
         async Task<string> HashOf(string file) => Convert.ToHexString(SHA256.HashData((await presetData.GetFileAsync<FileResource>(file, token).ConfigureAwait(false)
             ?? throw new InvalidDataException("本地游戏中找不到该 AVFX，请检查预设路径。")).Data));
@@ -286,6 +287,8 @@ public sealed partial class Plugin
             sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(all.ToString())));
         }
         else sha = await HashOf(path).ConfigureAwait(false);
+        // Verified as a single bar before: that does not count for the two played now.
+        if (cross) sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sha + "\ncross")));
         string gameDir = Path.GetDirectoryName(Environment.ProcessPath)!;
         string build = Encoding.UTF8.GetString(FanSequenceBridge.ReadFile(Path.Combine(gameDir, "ffxivgame.ver"), 512)).Trim('\uFEFF', '\r', '\n', ' ');
         if (build.Length is 0 or > 80 || build.Any(char.IsControl))
