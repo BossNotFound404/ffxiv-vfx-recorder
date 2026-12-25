@@ -15,8 +15,8 @@
 
 | 版本 | 在哪里 | 状态 |
 |---|---|---|
-| **0.7.0** | `main` 分支 · [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) | 稳定版，已发布 |
-| **0.8.0** | [`dev/0.8.0` 分支](https://github.com/BossNotFound404/ffxiv-vfx-recorder/tree/dev/0.8.0) | 候选版，功能已经做完，作者在国服和国际服实测过 |
+| **0.8.0** | `main` 分支 · [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) | 稳定版，作者在国服实测过；国际服只测过较早的开发版 |
+| 0.7.0 | [v0.7.0](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases/tag/v0.7.0) | 上一个稳定版 |
 
 0.8.0 能做什么：
 
@@ -45,7 +45,7 @@
 
 ### 安装
 
-1. 拿到插件包和 `Native` 采集扩展包，两个要用同一版。稳定版在 [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases)；0.8.0 还没有放上去，可以向作者要测试包，或者用 `tools/build_release.py` 从源码构建（需要 .NET、MSVC 和 Python，见[开发与贡献](CONTRIBUTING.md)）。
+1. 拿到插件包和 `Native` 采集扩展包，两个要用同一版。在 [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) 下载，或者用 `tools/build_release.py` 从源码构建（需要 .NET、MSVC 和 Python，见[开发与贡献](CONTRIBUTING.md)）。
 2. 插件包完整解压到一个固定的文件夹。在游戏里输入 `/xlsettings`，打开「实验性 › 开发插件位置」，添加里面的 `VfxRecorder.dll`，然后在 `/xlplugins` 里启用。
 3. **退出游戏**，把 `FFxivGreenScreenDrawProbe.addon64` 放到 ReShade 所在的游戏目录。
 4. 先建一个文件夹用来保存录制的原始数据，放在空间充足的硬盘上。把扩展包里的 `GreenScreenDrawProbe.lab.ini.example` 改名为 `GreenScreenDrawProbe.lab.ini` 放在扩展旁边，在 `ReportDirectory=` 后面填上这个文件夹的完整路径。
