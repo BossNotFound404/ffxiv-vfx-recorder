@@ -335,7 +335,8 @@ def pack(index, callback=None, workers=None, interrupt_after=None):
     raw_bytes = 0
     if archive.exists():
         entries = _verify_archive(index, archive, names, index_sha, callback)
-        removed = _remove_originals(index, names)
+        # Reference pictures that were cleaned out of the archive and put back by hand are only in their files.
+        removed = _remove_originals(index, [item for item in names if item[0] in entries])
         return {"archive": archive.name, "frames": len(names), "resumed": True, "removedOriginals": removed,
                 "rawBytes": sum(e["bytes"] for e in entries.values()), "archiveBytes": archive.stat().st_size,
                 "seconds": round(time.perf_counter() - started, 3)}

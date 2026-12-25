@@ -42,7 +42,7 @@ public sealed partial class Plugin
     // Framework thread, every frame of the take.
     private void SampleShot()
     {
-        if (genericTrial is not { Recording: true, Exporting: false, Shot: { } shot } trial) return;
+        if (genericTrial is not { Recording: true, Writing: false, Exporting: false, Shot: { } shot } trial) return;
         try
         {
             if (verificationObjects.LocalPlayer is not { } player || ReadCamera() is not { } camera) return;

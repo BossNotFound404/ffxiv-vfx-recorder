@@ -245,6 +245,13 @@ internal static class GenericSequenceChecks
         Require(RecordingLabel.LibraryProblem(@"D:\素材", captures) == null && RecordingLabel.LibraryProblem(Path.Combine(captures, "素材库"), captures) == null, "能用的位置被拒绝了。");
         foreach (string bad in new[] { @"D:\", "D:", "素材", @"\\nas\x", @"D:\50%", @"D:\" + new string('a', 130), captures, captures.ToUpperInvariant() + "\\" })
             Require(RecordingLabel.LibraryProblem(bad, captures) != null, "不能用的位置没有被拒绝：" + bad);
+        // An export is no place for others: deleting it would take them along.
+        string export = Path.Combine(directory, "chosen", "take");
+        Directory.CreateDirectory(Path.Combine(export, "02-add"));
+        File.WriteAllText(Path.Combine(export, "sequence.json"), "{}");
+        foreach (string bad in new[] { export, Path.Combine(export, "02-add"), Path.Combine(export, "new", "deeper") })
+            Require(RecordingLabel.LibraryProblem(bad, captures)?.Contains("一条录制") == true, "素材文件夹不应能当素材库：" + bad);
+        Require(RecordingLabel.LibraryProblem(Path.Combine(directory, "chosen"), captures) == null, "装着素材的文件夹应能当素材库。");
         RecordingLabel.RequireWritable(chosen);
         Require(Directory.Exists(chosen) && !Directory.EnumerateFileSystemEntries(chosen).Any(), "检查写入后留下了文件。");
         File.WriteAllText(Path.Combine(directory, "a-file"), "");
@@ -267,6 +274,16 @@ internal static class GenericSequenceChecks
         Require(GenericSequence.RemovalText("{\"schema\":\"vfx-recorder-removal-v1\",\"removed\":0,\"bytes\":0,\"failed\":1,\"errors\":[\"塔：正被使用\"]}") ==
             "有 1 次没有删除：塔：正被使用。", "删除失败没有说明。");
         Expect(() => GenericSequence.RemovalText("{}"), "版本不一致");
+        // What was listed goes along, so that a folder that has changed hands is not deleted.
+        var listed = GenericSequence.ParseExports(System.Text.Encoding.UTF8.GetBytes("{\"exports\":[" + Row("a\"1", "甲", null, "", ",\"token\":\"t-1\"") + "," + Row("a2", "甲", null, "") + "]}"));
+        using var sent = System.Text.Json.JsonDocument.Parse(GenericSequence.RemovalList(listed));
+        Require(sent.RootElement.EnumerateArray().Select(t => (t.GetProperty("folder").GetString(), t.GetProperty("token").GetString())).SequenceEqual(
+            [(@"D:\甲\a""1", "t-1"), (@"D:\甲\a2", null)]), "删除时没有带上录制编号。");
+        // Checked in full, and nothing there is not complete.
+        string States(string exr, string h264) => Row("v", "甲", null, "", ",\"formatStates\":{\"exr\":{\"state\":\"" + exr + "\",\"detail\":\"缺少 1 个文件\"},\"h264\":{\"state\":\"" + h264 + "\",\"detail\":\"\"}}")
+            .Replace("\"formats\":[]", exr == "verified" ? "\"formats\":[\"exr\"]" : "\"formats\":[]");
+        string Verified(string exr, string h264) => GenericSequence.ParseExports(System.Text.Encoding.UTF8.GetBytes("{\"exports\":[" + States(exr, h264) + "]}"))[0].VerifiedText;
+        Require(Verified("verified", "missing") == "所列格式完整。" && Verified("missing", "missing").Contains("没有找到") && Verified("damaged", "missing").Contains("缺少 1 个文件"), "核验结果的说法不对。");
     }
 
     // 0.8.0 (S7): the still tool's arguments and its result line.

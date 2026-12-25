@@ -75,7 +75,8 @@ def verification_frames(folder, now=None):
 
 def _recordings(folder):
     for index in sorted(folder.glob("draws-*.json")):
-        if CAPTURE.fullmatch(index.name)["rest"]:
+        match = CAPTURE.fullmatch(index.name)
+        if match is None or match["rest"]:
             continue
         archive = raw_pack.pack_path(index)
         yield index, archive if archive.exists() else None

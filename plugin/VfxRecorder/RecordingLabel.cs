@@ -44,6 +44,9 @@ internal sealed record RecordingLabel(string Name, string Group, EffectPreset Pr
         if (folder.Length > MaxRoot) return "这个路径太长了，请选离盘符近一点的文件夹。";
         if (captureFolder != null && string.Equals(folder, Path.TrimEndingDirectorySeparator(Path.GetFullPath(captureFolder)), StringComparison.OrdinalIgnoreCase))
             return "这里放的是原始数据，请另选一个文件夹，或点「恢复默认」。";
+        // Deleting that take would take along whatever was recorded into it.
+        for (string? at = folder; at != null; at = Path.GetDirectoryName(at))
+            if (File.Exists(Path.Combine(at, "sequence.json"))) return $"「{Path.GetFileName(at)}」是一条录制的素材文件夹，请另选一个。";
         return null;
     }
 

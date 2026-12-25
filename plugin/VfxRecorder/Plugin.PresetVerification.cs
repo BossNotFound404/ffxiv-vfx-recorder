@@ -58,7 +58,8 @@ public sealed partial class Plugin
     private string? verificationStartPath;
     private int verificationRefresh;
     private bool VerificationBusy => verificationRun != null || Volatile.Read(ref verificationStartPath) != null ||
-        burstTrial != null || Volatile.Read(ref burstRequested) != null || genericTrial != null || compactTask != null;
+        burstTrial != null || Volatile.Read(ref burstRequested) != null || genericTrial != null || compactTask != null ||
+        verifyAfterStop != null;   // about to start: a take now would be waited for in vain
     private bool VerificationUsingScene => verificationRun is { Phase: not VerifyPhase.Analyze } ||
         Volatile.Read(ref verificationStartPath) != null || burstTrial is { Exporting: false } || Volatile.Read(ref burstRequested) != null ||
         genericTrial is { Exporting: false };
@@ -105,7 +106,7 @@ public sealed partial class Plugin
         bool ready = current != null && current.Path == selected.Path;
         if (ready && current!.CacheNotice.Length > 0) WrappedPresetText(current.CacheNotice);
         if (verificationLookupPath == selected.Path && verificationNotice.Length > 0) WrappedPresetText(verificationNotice);
-        ImGui.BeginDisabled(!ready || !CanBegin() || verifyAfterStop != null);
+        ImGui.BeginDisabled(!ready || !CanBegin());
         if (ImGui.Button(ready && current!.Last != null ? "重新验证（采 3 份空场）" : "开始验证（采 3 份空场）"))
             StartVerification(selected.Path);
         ImGui.EndDisabled();

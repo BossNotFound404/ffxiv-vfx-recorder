@@ -29,6 +29,7 @@ internal interface IBatchHost
 {
     long Now { get; }                       // milliseconds
     bool Idle { get; }                      // nothing of an earlier step is still running
+    bool Recorded { get; }                  // the take is complete and only being written to the disk
     string? SceneProblem();                 // the camera, the place or the character is not what it was at the start
     string? SpaceProblem();                 // no room for another recording
     void Begin(BatchStep step, BatchItem item);
@@ -50,7 +51,7 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
 
     private long since;
     private int failures;
-    private bool settling;
+    private bool settling, abandoned;
 
     internal IReadOnlyList<BatchItem> Items => items;
     internal BatchStep Step { get; private set; }
@@ -58,11 +59,14 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
     internal string? Paused { get; private set; }
     internal bool Stopping { get; private set; }
     internal bool Finished { get; private set; }
-    // Exporting needs neither the scene nor the camera, but the next effect does.
-    internal bool NeedsScene => !Finished && Paused == null && (Step != BatchStep.Export || !Stopping && items.Any(i => i.Status == BatchStatus.Waiting));
+    // From here on it needs neither the scene nor the camera, but the next effect does.
+    private bool Recorded => Step == BatchStep.Export || Step == BatchStep.Record && host.Recorded;
+    internal bool NeedsScene => !Finished && Paused == null && (!Recorded || !Stopping && items.Any(i => i.Status == BatchStatus.Waiting));
 
-    // What is already recorded is still exported.
+    // What is already recorded is still written and exported.
     internal void Stop() => Stopping = true;
+    // Unless the take itself is not wanted.
+    internal void Abandon() => Stopping = abandoned = true;
 
     internal void Resume()
     {
@@ -83,11 +87,8 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
             if (settling) return;
         }
         if (Current == null) { Next(); return; }
-        if (Step != BatchStep.Export)
-        {
-            if (Stopping) { Leave(BatchStatus.Waiting, "已停止，还没有录。"); return; }
-            if (host.SceneProblem() is { } moved) { Interrupt(moved); return; }
-        }
+        if (Stopping && (!Recorded || abandoned && Step == BatchStep.Record)) { Leave(BatchStatus.Waiting, "已停止，还没有录。"); return; }
+        if (!Recorded && host.SceneProblem() is { } moved) { Interrupt(moved); return; }
         var poll = host.Poll(Step, Current);
         if (poll.Scene is { } scene) Interrupt(scene);
         else if (poll.Error is { } error) Fail(error);

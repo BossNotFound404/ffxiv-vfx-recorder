@@ -103,7 +103,7 @@ public sealed partial class Plugin
             WrappedPresetText($"{phase}……录制已结束，可以移动镜头。");
             return true;
         }
-        if (trial.Writing) WrappedPresetText($"{trial.WritingNote}。{WritingHint}");
+        if (trial.Writing) WrappedPresetText($"{trial.WritingNote}。{WritingHint}录制已结束，可以移动镜头。");
         else if (trial.Recording)
         {
             float limit = trial.Frames / 60f, elapsed = (float)trial.Clock.Elapsed.TotalSeconds;
@@ -411,7 +411,8 @@ public sealed partial class Plugin
     private GenericSequence.ExportEntry[] reexportEntries = [];
     private Task<string>? reexportTask;
     private GenericSequence.ExportEntry? reexportRunning;
-    private string? reexportConfirm;
+    private (string Folder, string[] Formats)? reexportConfirm;   // what the question was about
+    private string[] reexportFormats = [];
     private string reexportNotice = "";
     private GenericSequence.Progress? reexportProgress;
     private long reexportReadTicks;
@@ -420,6 +421,7 @@ public sealed partial class Plugin
 
     private void ScanExports()
     {
+        EndRemoval();   // the ticks were for what was listed then
         // Without the capture add-on there is no capture folder. An exception here would
         // end this plugin's drawing until it is reloaded (S9).
         if (CaptureFolder(out string folder, out string problem))
@@ -442,7 +444,7 @@ public sealed partial class Plugin
         string? ffmpeg = shortcutSettings.FfmpegPath;
         reexportConfirm = null;
         reexportNotice = "";
-        reexportRunning = entry;
+        (reexportRunning, reexportFormats) = (entry, formats);
         reexportProgress = null;
         reexportTask = Task.Run(() => GenericSequence.ReexportAsync(assembly, entry, formats, half, ffmpeg, overwrite, lifetime.Token));
     }

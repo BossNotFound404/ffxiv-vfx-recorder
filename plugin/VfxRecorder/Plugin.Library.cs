@@ -57,7 +57,7 @@ public sealed partial class Plugin
                 reexportNotice = task.GetAwaiter().GetResult();
                 ScanExports(); // shows the new formats
             }
-            catch (GenericSequence.FormatsExistException e) { reexportNotice = e.Message; reexportConfirm = reexportRunning?.Folder; }
+            catch (GenericSequence.FormatsExistException e) { reexportNotice = e.Message; reexportConfirm = reexportRunning is { } asked ? (asked.Folder, reexportFormats) : null; }
             catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : "补导出未完成。" + ShortBurstFailure(e); }
             reexportTask = null;
             reexportProgress = null;
@@ -65,7 +65,7 @@ public sealed partial class Plugin
         if (reexportScan is { IsCompleted: true } scan)
         {
             reexportScan = null;
-            try { reexportEntries = scan.GetAwaiter().GetResult(); if (reexportEntries.Length == 0) reexportNotice = "采集目录里还没有通用录制的导出。"; }
+            try { reexportEntries = scan.GetAwaiter().GetResult(); if (reexportEntries.Length == 0 && reexportNotice.Length == 0) reexportNotice = "采集目录里还没有通用录制的导出。"; }
             catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : ShortBurstFailure(e); }
         }
         if (verifyTask is { IsCompleted: true } verified)
@@ -76,7 +76,7 @@ public sealed partial class Plugin
                 reexportEntries = reexportEntries.Select(e => e.Folder == updated.Folder
                     ? updated with { Group = e.Group, Preview = e.Preview, Seconds = e.Seconds, PresetName = e.PresetName, Shot = e.Shot, Modified = e.Modified }
                     : e).ToArray();
-                reexportNotice = $"{updated.Name}：核验完成。" + (updated.DamagedText ?? "所列格式完整。");
+                reexportNotice = $"{updated.Name}：核验完成。" + updated.VerifiedText;
             }
             catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : "核验未完成。" + ShortBurstFailure(e); }
             verifyTask = null;
@@ -192,10 +192,10 @@ public sealed partial class Plugin
             DrawLibraryMenu(entry, formats, idle);
             if (removal == Removal.None && removalAsked && removalTicks.Contains(entry.Folder)) DrawRemovalQuestion(busy);
             if (stillFolder == entry.Folder) { ImGui.SameLine(); DrawStillButton(entry.Index, entry.Folder, entry.Folder); }
-            if (entry.CanExport && reexportConfirm == entry.Folder)
+            if (entry.CanExport && reexportConfirm is { } confirm && confirm.Folder == entry.Folder)
             {
                 ImGui.BeginDisabled(!idle);
-                if (ImGui.SmallButton("确认覆盖并导出")) StartReexport(entry, formats, overwrite: true);
+                if (ImGui.SmallButton($"确认覆盖并导出 {string.Join("、", confirm.Formats.Select(GenericSequence.FormatName))}")) StartReexport(entry, confirm.Formats, overwrite: true);
                 ImGui.EndDisabled();
                 ImGui.SameLine();
                 if (ImGui.SmallButton("取消")) { reexportConfirm = null; reexportNotice = ""; }

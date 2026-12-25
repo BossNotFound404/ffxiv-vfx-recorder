@@ -7,13 +7,14 @@ internal static class BatchChecks
     {
         internal long Clock;
         internal string? Scene, Space;
-        internal bool Stuck;
+        internal bool Stuck, Written;
         internal readonly List<string> Log = [];
         internal Func<BatchStep, BatchItem, BatchPoll> Answer = (_, _) => BatchPoll.Finished;
         internal Action<BatchStep, BatchItem> OnBegin = (_, _) => { };
         private bool working;
         public long Now => Clock;
         public bool Idle => !working && !Stuck;
+        public bool Recorded => Written;
         public string? SceneProblem() => Scene;
         public string? SpaceProblem() => Space;
         public void Begin(BatchStep step, BatchItem item)
@@ -149,6 +150,54 @@ internal static class BatchChecks
             Require(queue.Finished && items[0].Status == (step == BatchStep.Export ? BatchStatus.Done : BatchStatus.Waiting) &&
                 items[1].Status == BatchStatus.Waiting && !game.Log.Contains("Select:e2"), "停止不对：" + step);
         }
+
+        // Once a take is complete and only being written, neither the camera nor stopping costs it (found by the review before the release).
+        foreach (bool stop in new[] { false, true })
+        {
+            game = new Game();
+            queue = new BatchQueue(game, items = Items(2));
+            int writes = 0;
+            bool needed = true;
+            game.Answer = (step, _) =>
+            {
+                game.Written = step == BatchStep.Record && ++writes < 5;
+                if (!game.Written) return BatchPoll.Finished;
+                if (stop) queue.Stop(); else game.Scene = "动了";
+                needed = queue.NeedsScene;
+                return BatchPoll.Waiting;
+            };
+            Run(queue, game);
+            Require(items[0].Status == BatchStatus.Done && items[1].Status == BatchStatus.Waiting && game.Log.Count(l => l == "Record:e1") == 1 &&
+                !game.Log.Any(l => l.StartsWith("abort")) && (stop ? queue.Finished && !needed : queue.Paused == "动了" && needed), "写进硬盘时动镜头或停止，不应丢掉已录完的：" + (stop ? "停止" : "动镜头"));
+        }
+        // Giving one take up is something else: gone while it is written, as before; what is being exported is finished.
+        foreach (bool writing in new[] { true, false })
+        {
+            game = new Game();
+            queue = new BatchQueue(game, items = Items(1));
+            int polls = 0;
+            game.Answer = (step, _) =>
+            {
+                if (step != (writing ? BatchStep.Record : BatchStep.Export)) return BatchPoll.Finished;
+                game.Written = writing;
+                queue.Abandon();
+                return polls++ < 3 ? BatchPoll.Waiting : BatchPoll.Finished;
+            };
+            Run(queue, game);
+            Require(queue.Finished && items[0].Status == (writing ? BatchStatus.Waiting : BatchStatus.Done) && game.Log.Contains("abort:Record") == writing, "放弃这次录制不对：" + (writing ? "写硬盘" : "导出"));
+        }
+        // Not shown after all: played again only from where it was tried.
+        game = new Game();
+        queue = new BatchQueue(game, items = Items(1));
+        game.Answer = (step, _) =>
+        {
+            if (step != BatchStep.Record || game.Log.Count(l => l == "Record:e1") > 1) return BatchPoll.Finished;
+            if (game.Written) { game.Written = false; return BatchPoll.Redo; }
+            (game.Written, game.Scene) = (true, "动了");
+            return BatchPoll.Waiting;
+        };
+        Run(queue, game);
+        Require(queue.Paused == "动了" && items[0].Status == BatchStatus.Waiting, "重录前应检查机位。");
 
         // A take that fills the picture is written to a slow disk for minutes, as long as the recorder itself waits for it.
         long begun = 0;

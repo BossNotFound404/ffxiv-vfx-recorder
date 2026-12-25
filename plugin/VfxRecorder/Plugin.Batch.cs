@@ -154,7 +154,8 @@ public sealed partial class Plugin
         private Guid? verifiedBefore;
         private int plays, replays, retakes;
         private long at;
-        private bool started, cut, aimed;
+        private bool started, ended, cut, aimed;
+        private GenericOutput? earlier;
         private CameraAim? aim;
         private long aimLogged;
         private int aimSamples;
@@ -167,6 +168,8 @@ public sealed partial class Plugin
 
         public bool Idle => !plugin.WorkBusy() && plugin.verifyAfterStop == null && plugin.verificationLookup == null && plugin.playRequest == null &&
             plugin.autoPlay == null && Volatile.Read(ref plugin.genericStart) == 0;
+
+        public bool Recorded => plugin.genericTrial is { Writing: true } or { Exporting: true };
 
         private bool ScreenClear => plugin.playRequest == null && !plugin.Looping && plugin.ownSpawns.Count == 0;
 
@@ -209,7 +212,7 @@ public sealed partial class Plugin
                 case BatchStep.Select:
                     var library = plugin.presetLibrary ?? throw new InvalidOperationException("预设库没有打开。");
                     var preset = library.Presets.FirstOrDefault(p => p.Path == item.Path) ?? throw new InvalidOperationException("预设库里已经没有这个预设。");
-                    (stopped, cut, started, aimed) = (null, false, false, false);
+                    (stopped, cut, started, ended, aimed) = (null, false, false, false, false);
                     replays = retakes = 0;
                     Stand(item);
                     library.Select(preset.Path);
@@ -235,7 +238,8 @@ public sealed partial class Plugin
                     break;
                 case BatchStep.Record:
                     floor = plugin.FloorWarning(plugin.pickedPreset!)?.TrimEnd('。');
-                    (stopped, cut, started) = (null, false, false);
+                    (stopped, cut, started, ended) = (null, false, false, false);
+                    earlier = plugin.genericOutput;
                     StopPlayback();
                     break;
             }
@@ -383,16 +387,20 @@ public sealed partial class Plugin
             }
             if (Volatile.Read(ref plugin.genericStart) != 0) return BatchPoll.Waiting;
             if (plugin.genericTrial is not { } trial)
-                return stopped == null && plugin.genericNotShown
+                // The game stood still for the whole export: it is done already.
+                return plugin.genericOutput is { } output && !ReferenceEquals(output, earlier) ? BatchPoll.Finished
+                    : stopped == null && plugin.genericNotShown
                     // The samples showed what to record, and that does not change between plays: only the take again.
                     ? Again(item, "recording", ref retakes) ? BatchPoll.Redo : BatchPoll.Failed($"验证时有，但连录 {BatchShowTries} 次都没有录到它。请稍后再录。")
                     : BatchPoll.Failed(stopped ?? (plugin.genericNotice.Length > 0 ? plugin.genericNotice : "录制没有开始。"));
-            if (trial.Exporting)
+            if (Recorded && !ended)
             {
-                cut = plugin.ownSpawns.Count > 0;
+                // Now, not when it has been written: by then the effect is gone in any case.
+                ended = true;
+                cut = plugin.ownSpawns.Count > 0 && !trial.SaveRequested;   // stopped by hand: as long as was wanted
                 StopPlayback();
-                return BatchPoll.Finished;
             }
+            if (trial.Exporting) return BatchPoll.Finished;
             if (stopped == null && trial.Recording && !plugin.autoPlayed && trial.Clock.ElapsedMilliseconds > BatchPlayWaitMs)
             {
                 stopped = "录制时没有播放出来。" + plugin.playNotice;
@@ -600,6 +608,8 @@ public sealed partial class Plugin
     // Where it is, and what can be done about it.
     private void DrawBatchStep(BatchQueue queue, string stop)
     {
+        bool one = ReferenceEquals(queue, oneTake);
+        Action halt = one ? queue.Abandon : queue.Stop;
         if (queue.Paused is { } paused)
         {
             ImGui.PushStyleColor(ImGuiCol.Text, Attention);
@@ -611,7 +621,7 @@ public sealed partial class Plugin
             if (ImGui.Button(batchAims ? "用现在的站位继续" : "用现在的机位继续")) batchAction = () => { batchScene = ReadBatchScene(); batchHeight?.Continue(batchScene.Position.Y); queue.Resume(); };
             if (ImGui.IsItemHovered()) ImGui.SetTooltip(batchAims ? "角色挪了地方时用这个，机位会跟着角色走。" : "后面的特效都用现在的机位录，和前面录好的大小、位置会不一致。");
             ImGui.SameLine();
-            if (ImGui.Button(stop)) batchAction = queue.Stop;
+            if (ImGui.Button(stop)) batchAction = halt;
         }
         else
         {
@@ -624,11 +634,11 @@ public sealed partial class Plugin
             string? writing = queue.Step == BatchStep.Record && genericTrial is { Writing: true } written ? written.WritingNote : null;
             WrappedPresetText(queue.Current is { } current ? $"{current.Name}：{writing ?? BatchStepLabel(queue.Step) + detail}" : "正在准备下一个……");
             if (writing != null) WrappedPresetText(WritingHint);
-            WrappedPresetText(queue.NeedsScene ? "请不要动镜头和角色。" : "剩下的只是导出，可以移动镜头。");
+            WrappedPresetText(queue.NeedsScene ? "请不要动镜头和角色。" : "剩下的只是保存和导出，可以移动镜头。");
             ImGui.BeginDisabled(queue.Stopping);
-            if (ImGui.Button(queue.Stopping ? "正在停止……###batchStop" : stop + "###batchStop")) batchAction = queue.Stop;
+            if (ImGui.Button(queue.Stopping ? "正在停止……###batchStop" : stop + "###batchStop")) batchAction = halt;
             ImGui.EndDisabled();
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("正在录的会放弃；已经录完、正在导出的会导出完。之前录好的都保留。");
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(one ? "这次录的不要了。已经在导出的话会导出完，可以在素材库里删。" : "正在录的会放弃；已经录完的会保存并导出完。之前录好的都保留。");
         }
     }
 

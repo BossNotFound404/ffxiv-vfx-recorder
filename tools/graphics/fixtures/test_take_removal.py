@@ -1,5 +1,6 @@
 """Deleting takes and a library somewhere else. The recycle bin itself is stood in for."""
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -10,6 +11,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import export_fan_ae as tool  # noqa: E402
+import raw_pack  # noqa: E402
 import recording_name as names  # noqa: E402
 import take_removal  # noqa: E402
 import test_s9  # noqa: E402
@@ -40,18 +42,24 @@ class RemovalTests(unittest.TestCase):
         for rest in LEFT:
             (self.root / (name + rest)).write_bytes(b"x" * 10)
         (self.root / "draws-4-1-shot-5-review").mkdir()
-        (self.root / "draws-4-1-shot-5-review" / "a.png").write_bytes(b"x")
+        (self.root / "draws-4-1-shot-5-review" / "review-scrub-1-0f.png").write_bytes(b"x")
         self.others = [self.root / n for n in ("draws-4-1-shot-55.json", "draws-4-1-shot-55.json.fanpack", "draws-14-1-shot-5.json", "notes.txt")]
         for path in self.others:
             path.write_bytes(b"other")
 
-    def remove(self, folders, recycle=None, problem=None, library=None):
+    def seen(self, library=None):
+        """What the plugin sends back for each take it has listed."""
+        return {row["folder"]: {"folder": row["folder"], "token": row["token"]} for row in tool.scan_exports(self.root, library)["exports"]}
+
+    def remove(self, folders, recycle=None, problem=None, library=None, seen=None):
         def away(paths):
             for path in paths:
                 shutil.rmtree(path) if path.is_dir() else path.unlink()
         with mock.patch.object(take_removal, "recycle", recycle or away), \
                 mock.patch.object(take_removal, "bin_problem", lambda *_: problem):
-            return take_removal.remove(tool.scan_exports(self.root, library)["exports"], folders, log=lambda *_: None)
+            seen = seen or self.seen(library)
+            return take_removal.remove(tool.scan_exports(self.root, library)["exports"],
+                                       [seen.get(str(f), {"folder": str(f), "token": None}) for f in folders], self.root, log=lambda *_: None)
 
     def files(self):
         return {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
@@ -147,6 +155,114 @@ class RemovalTests(unittest.TestCase):
                 return real(path)
             with mock.patch.object(Path, "iterdir", iterdir):
                 self.assertEqual(len(tool.scan_exports(self.root, place)["exports"]), 1)
+
+    # Found by the review before the release: each of these deleted what it should not have.
+    def another(self, folder, token):
+        """A copy of the export in ``folder`` that belongs to another recording."""
+        shutil.copytree(self.out, folder)
+        manifest = json.loads((folder / "sequence.json").read_bytes())
+        manifest.update(requestToken=token, nativeIndexFile="draws-4-1-shot-6.json", nativeIndexSha256="0" * 64)
+        (folder / "sequence.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_a_folder_that_now_holds_another_take_is_kept(self):
+        self.take()
+        seen, kept = self.seen(), self.out.with_name("kept")
+        self.out.rename(kept)
+        self.out, wanted = kept, self.out
+        self.another(wanted, "another-take")
+        before = self.files()
+        result = self.remove([wanted], seen=seen)
+        self.assertEqual((result["removed"], result["failed"]), (0, 1))
+        self.assertIn("另一条", result["errors"][0])
+        self.assertEqual(self.files(), before)
+
+    def test_a_take_with_others_inside_is_kept(self):
+        self.take()
+        self.another(self.out / "group" / "inner", "inner-take")
+        before = self.files()
+        result = self.remove([self.out], library=self.out)
+        self.assertEqual((result["removed"], result["failed"]), (0, 1))
+        self.assertIn("里面还有别的录制", result["errors"][0])
+        self.assertEqual(self.files(), before)
+
+    def test_only_the_raw_data_in_the_capture_folder_goes(self):
+        self.take()
+        with tempfile.TemporaryDirectory() as place:
+            moved = Path(place) / "Library" / "group" / self.out.name
+            shutil.copytree(self.out, moved)
+            shutil.rmtree(self.out)
+            copies = [Path(shutil.copy2(p, place)) for p in self.root.glob("draws-4-1-shot-5.json*")]
+            row = tool.scan_exports(self.root, moved.parents[1])["exports"][0]
+            result = self.remove([moved], library=moved.parents[1])
+            self.assertEqual((result["removed"], result["bytes"]), (1, row["bytes"]))
+            self.assertTrue(copies and all(p.is_file() for p in copies))
+        self.assertEqual(list(self.root.glob("draws-4-1-shot-5[.-]*")), [])
+
+    def test_raw_data_that_cannot_be_told_apart_stays(self):
+        self.take()
+        self.index.unlink()
+        for marker in (None, "{broken", "[]"):
+            if marker:
+                Path(str(self.index) + ".raw-deleted.json").write_text(marker, encoding="utf-8")
+            before = self.files()
+            self.assertIn("对不上", self.remove([self.out])["errors"][0])
+            self.assertEqual(self.files(), before)
+        for path in self.root.glob("draws-4-1-shot-5[.-]*"):
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        self.assertEqual(self.remove([self.out])["removed"], 1)   # nothing left that could be another's
+
+    def test_files_of_the_users_own_stay(self):
+        self.take()
+        review = self.root / "draws-4-1-shot-5-review"
+        mine = [self.root / (self.index.name + rest) for rest in (".我的备份.zip", ".bak", ".frame-0.mp4", ".swapchain.rgba8.png")] + [review / "工程.aep"]
+        for path in mine:
+            path.write_bytes(b"mine")
+        self.assertEqual(self.remove([self.out])["removed"], 1)
+        self.assertEqual({p for p in self.root.glob("draws-4-1-shot-5[.-]*")}, {*mine[:-1], review})
+        self.assertEqual(list(review.iterdir()), [mine[-1]])
+
+    def test_every_kind_of_file_the_recorder_writes_is_its_own(self):
+        for rest in ("", ".arm", ".ready.json", ".recording.json", ".waiting.json", ".trigger.json", ".closed", ".label.json", ".label.json.tmp",
+                     ".shot.json", ".fanpack", ".fanpack.partial", ".raw-deleted.json", ".progress.json", ".swapchain.rgba16f", ".part.4242",
+                     ".frame-12.fanop", ".frame-0.fanref", ".frame-0.fanstage", ".frame-0.fanop.partial", ".frame-3.json", ".frame-3.json.rt0tiles",
+                     ".draw-422.before.rgba16f", ".draw-422.after.rgba16f", ".draw-422.post.d24s8", ".draw-422.packet", ".draw-422.stencil.packet"):
+            self.assertTrue(take_removal.OWN.fullmatch(rest), rest)
+
+    def test_nothing_goes_while_another_program_works_on_it(self):
+        self.take()
+        locks = [self.out.with_name(f".{self.out.name}.reexport.lock"), Path(str(self.index) + ".raw-lock")]
+        before = self.files()
+        for lock in locks:
+            with raw_pack.exclusive(lock, "x"):
+                result = self.remove([self.out])
+                self.assertEqual((result["removed"], result["failed"]), (0, 1))
+                self.assertIn("另一个程序", result["errors"][0])
+        self.assertEqual(self.files(), before)
+        held = []
+
+        def recycle(paths):
+            for lock in locks:
+                with self.assertRaises(raw_pack.RawDataBusy), raw_pack.exclusive(lock, "x"):
+                    pass
+            held.append(paths)
+        self.remove([self.out], recycle=recycle)
+        self.assertTrue(held)
+        self.assertFalse(any(lock.exists() for lock in locks))
+
+    def test_a_capture_folder_that_cannot_be_read_keeps_all(self):
+        self.take()
+        rows, seen, before, real = tool.scan_exports(self.root)["exports"], self.seen(), self.files(), os.scandir
+
+        def scandir(path="."):
+            if Path(path) == self.root:
+                raise PermissionError(5, "denied")
+            return real(path)
+        with mock.patch.object(os, "scandir", scandir), mock.patch.object(take_removal, "recycle", shutil.rmtree), \
+                mock.patch.object(take_removal, "bin_problem", lambda *_: None):
+            result = take_removal.remove(rows, [seen[str(self.out)]], self.root, log=lambda *_: None)
+        self.assertEqual((result["removed"], result["failed"]), (0, 1))
+        self.assertIn("采集目录", result["errors"][0])
+        self.assertEqual(self.files(), before)
 
 
 if __name__ == "__main__":

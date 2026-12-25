@@ -1,37 +1,46 @@
 """Deleting takes: the export and everything its recording left, into the recycle bin (0.8.0).
 
 Afterwards it is as if the take had never been recorded. Only what a scan of the library lists
-can be deleted. Nothing is deleted for good: what the recycle bin does not take stays where it is.
+can be deleted, and of the raw data only what the recorder itself wrote into the capture folder.
+Nothing is deleted for good: what the recycle bin does not take stays where it is.
 """
 import ctypes
 from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import re
 
+import raw_pack
 import recording_name
 import space
 
 MAX_PATH = 259   # the shell takes no longer ones
+# What the add-on, the plugin and these tools write next to a recording, after the name of its index.
+OWN = re.compile(r"(|\.(arm|closed|fanpack|(ready|recording|waiting|trigger|label|shot|raw-deleted|progress)\.json)"
+                 r"|\.swapchain\.[a-z0-9]+|\.frame-\d+\.(fanop|fanref|fanstage|json(\.rt0tiles)?)"
+                 r"|\.draw-\d+\.((before|after)\.[a-z0-9]+|post\.d24s8|((stencil|conditional)\.)?packet))"
+                 r"(\.(tmp|partial|part\.\d+))?")
+OWN_REVIEW = re.compile(r"review(-[a-z0-9-]+)?\.(json|png)")
 
 
 def leftovers(folder):
-    """{index name: [paths]} of what recordings left in a capture folder: index, frames, notes, reviews."""
+    """{index name: [paths]} of what recordings left in a capture folder: index, frames, notes, reviews.
+
+    A file of the user's own is not among them, whatever its name begins with."""
     found, reviews = {}, []
-    try:
-        entries = list(os.scandir(folder))
-    except OSError:
-        return {}
-    for entry in entries:
+    for entry in list(os.scandir(folder)):
         match = space.CAPTURE.fullmatch(entry.name)
-        if match and match["rest"][:1] in ("", ".") and entry.is_file(follow_symlinks=False):
+        if match and OWN.fullmatch(match["rest"]) and entry.is_file(follow_symlinks=False):
             found.setdefault(match["report"], []).append(Path(entry.path))
         elif entry.name.endswith("-review") and entry.is_dir(follow_symlinks=False):
             reviews.append(entry)
     for entry in reviews:
         report = entry.name.removesuffix("-review") + ".json"
         if report in found:
-            found[report].append(Path(entry.path))
+            inside = list(os.scandir(entry.path))
+            own = [Path(at.path) for at in inside if OWN_REVIEW.fullmatch(at.name) and at.is_file(follow_symlinks=False)]
+            found[report] += own if len(own) < len(inside) else [Path(entry.path)]
     return found
 
 
@@ -42,30 +51,34 @@ def size_of(path):
     return sum((Path(at) / name).stat().st_size for at, _, names in os.walk(path) for name in names)
 
 
-def add_sizes(rows):
+def add_sizes(rows, captures):
     """What deleting each row of a scan would move away, in bytes."""
-    known = {}
+    try:
+        raw = leftovers(captures)
+    except OSError:
+        raw = {}
     for row in rows:
         try:
-            row["bytes"] = sum(size_of(path) for path in _paths(row, known))
+            folder = Path(row["folder"])
+            row["bytes"] = sum(size_of(path) for path in [*([folder] if folder.is_dir() else []), *raw.get(_index_name(row), [])])
         except OSError:
             row["bytes"] = 0
 
 
-def _paths(row, known):
-    paths = [Path(row["folder"])] if Path(row["folder"]).is_dir() else []
-    if row["index"]:
-        index = Path(row["index"])
-        if index.parent not in known:
-            known[index.parent] = leftovers(index.parent)
-        paths += sorted(known[index.parent].get(index.name, []))
-    return paths
+def _index_name(row):
+    return Path(row["index"]).name
 
 
-def _is_its_recording(folder, index):
-    """Whether the raw data next to ``index`` is what this export was made from."""
+def _check(folder, token, index, raw):
+    """That ``folder`` still holds the take that was chosen, only that, and that ``raw`` is what it was made from."""
     report = json.loads((folder / "sequence.json").read_bytes())
-    return recording_name.index_hash(index) in (None, report.get("nativeIndexSha256"))
+    if report.get("requestToken") != token:
+        raise ValueError("这个文件夹里现在是另一条录制，请刷新后重新选择")
+    for at, _, names in os.walk(folder):
+        if Path(at) != folder and "sequence.json" in names:
+            raise ValueError(f"它里面还有别的录制，请先移出来：{Path(at).name}")
+    if raw and recording_name.index_hash(index) != report.get("nativeIndexSha256"):
+        raise ValueError(f"原始数据和这条素材对不上，请在资源管理器里处理：{index.name}")
 
 
 def _in_use(paths):
@@ -133,10 +146,13 @@ def recycle(paths):
         raise OSError(f"Windows 没有把它全部移到回收站（代码 {code}）" + (f"，还留着：{left[0]}" if left else ""))
 
 
-def remove(rows, folders, callback=None, log=print):
-    """Delete the takes in ``folders``; ``rows`` is a fresh scan. One that fails does not stop the rest."""
-    known, by_folder = {}, {os.path.normcase(row["folder"]): row for row in rows}
-    wanted = list(dict.fromkeys(os.path.normcase(str(folder)) for folder in folders))
+def remove(rows, takes, captures, callback=None, log=print):
+    """Delete ``takes``: the folder of each and the token it had when it was listed; ``rows`` is a fresh scan.
+
+    One that fails does not stop the rest.
+    """
+    by_folder = {os.path.normcase(row["folder"]): row for row in rows}
+    wanted = {os.path.normcase(take["folder"]): take["token"] for take in takes}
     result, gone = {"schema": "vfx-recorder-removal-v1", "removed": 0, "bytes": 0, "failed": 0, "errors": []}, set()
     for done, key in enumerate(wanted, 1):
         row = by_folder.get(key)
@@ -146,22 +162,28 @@ def remove(rows, folders, callback=None, log=print):
                 raise ValueError("素材库里已经没有它")
             if row["interrupted"] or row["manifest"] != "ok":
                 raise ValueError("上次补导出没有完成，请先处理")
-            folder, index = Path(row["folder"]), row["index"]
+            folder, index = Path(row["folder"]), Path(captures) / _index_name(row)
             if os.lstat(folder).st_file_attributes & 0x400:   # a reparse point
                 raise ValueError("它是一个链接，不是素材文件夹")
-            if not _is_its_recording(folder, Path(index)):
-                raise ValueError("原始数据和这条素材对不上")
-            shared = any(other["index"] == index and other is not row and place not in gone for place, other in by_folder.items())
-            paths = [folder] if shared else _paths(row, known)   # another export of the recording still needs it
-            size = sum(size_of(path) for path in paths)
-            if long := next((path for path in paths if len(str(path)) > MAX_PATH), None):
-                raise ValueError(f"路径太长，放不进回收站：{long}")
-            if used := _in_use(paths):
-                raise ValueError(f"有文件正被其他程序使用：{used.name}")
-            for root in {path.anchor for path in paths}:
-                if problem := bin_problem(root, size):
-                    raise ValueError(problem)
-            recycle(paths)
+            shared = any(_index_name(other) == index.name and other is not row and place not in gone for place, other in by_folder.items())
+            # Neither packed nor exported again by another program meanwhile.
+            with raw_pack.exclusive(folder.with_name(f".{folder.name}.reexport.lock"), "这条素材"), \
+                    raw_pack.exclusive(index.with_name(index.name + ".raw-lock"), "这次录制的原始数据"):
+                try:
+                    raw = sorted(leftovers(captures).get(index.name, []))
+                except OSError as error:
+                    raise ValueError(f"读不到采集目录里的原始数据：{error}") from None
+                _check(folder, wanted[key], index, raw)
+                paths = [folder] if shared else [folder, *raw]   # another export of the recording still needs it
+                size = sum(size_of(path) for path in paths)
+                if long := next((path for path in paths if len(str(path)) > MAX_PATH), None):
+                    raise ValueError(f"路径太长，放不进回收站：{long}")
+                if used := _in_use(paths):
+                    raise ValueError(f"有文件正被其他程序使用：{used.name}")
+                for root in {path.anchor for path in paths}:
+                    if problem := bin_problem(root, size):
+                        raise ValueError(problem)
+                recycle(paths)
         except (OSError, ValueError) as error:
             result["failed"] += 1
             if len(result["errors"]) < 5:

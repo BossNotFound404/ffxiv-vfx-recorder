@@ -387,6 +387,7 @@ internal static class GenericSequence
         internal string? Preview { get; init; }
         internal double? Seconds { get; init; }
         internal string? PresetName { get; init; }
+        internal string? Token { get; init; }  // which recording it is
         internal string? Shot { get; init; }   // M1: how it was shot, in metres
         internal long Modified { get; init; }
         internal string? Effect { get; init; }        // the preset's path
@@ -411,6 +412,8 @@ internal static class GenericSequence
             FormatName(f) + (StateOf(f)?.State == "verified" ? "（已核验）" : "（已发现文件）")));
         internal string? DamagedText => Damaged.Length == 0 ? null :
             "需要重新导出：" + string.Join("；", Damaged.Select(f => $"{FormatName(f)}（{StateOf(f)!.Detail}）"));
+        internal string VerifiedText => DamagedText ??
+            (Formats.Length > 0 ? "所列格式完整。" : "没有找到图层文件。" + (CanExport ? "可以用「补导出」重新生成。" : ""));
         internal string RawText => Raw switch
         {
             "raw" => "原始数据未压缩", "packed" => "原始数据已压缩", "deleted" => "原始数据已删除，无法重新导出",
@@ -445,18 +448,20 @@ internal static class GenericSequence
         .OrderBy(g => g[0].Group, StringComparer.CurrentCulture).ThenBy(g => g[0].Name, StringComparer.CurrentCulture).ToArray();
 
     // Deletes whole takes, raw data included, into the recycle bin. The tool checks each against a scan of its own.
-    internal static async Task<string> RemoveExportsAsync(FileInfo? assembly, string folder, string? library, IReadOnlyList<string> takes, CancellationToken cancellation)
+    internal static async Task<string> RemoveExportsAsync(FileInfo? assembly, string folder, string? library, IReadOnlyList<ExportEntry> takes, CancellationToken cancellation)
     {
         Require(takes.Count > 0, "没有选择要删除的素材。");
         string list = Path.Combine(Path.GetTempPath(), $"vfxrecorder-remove-{Guid.NewGuid():N}.json");
         try
         {
-            await File.WriteAllTextAsync(list, JsonSerializer.Serialize(takes), new UTF8Encoding(false), cancellation).ConfigureAwait(false);
+            await File.WriteAllTextAsync(list, RemovalList(takes), new UTF8Encoding(false), cancellation).ConfigureAwait(false);
             return RemovalText(LastLine(await RunFolderToolAsync(assembly, "删除素材", TimeSpan.FromHours(1), cancellation,
                 ["--remove-exports", folder, "--list", list, "--progress", CompactProgressPath(folder), .. LibraryArguments(library)]).ConfigureAwait(false), ""));
         }
         finally { TryDelete(list); TryDelete(CompactProgressPath(folder)); TryDelete(CompactProgressPath(folder) + ".tmp"); }
     }
+
+    internal static string RemovalList(IEnumerable<ExportEntry> takes) => JsonSerializer.Serialize(takes.Select(e => new { folder = e.Folder, token = e.Token }));
 
     internal static string RemovalText(string json)
     {
@@ -484,6 +489,7 @@ internal static class GenericSequence
             Seconds = e.TryGetProperty("seconds", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetDouble() : null,
             PresetName = ReadString(e, "presetName"),
             Shot = ReadString(e, "shot"),
+            Token = ReadString(e, "token"),
             Modified = e.TryGetProperty("modified", out var m) && m.ValueKind == JsonValueKind.Number ? m.GetInt64() : 0,
             Effect = ReadString(e, "effect"),
             RecordedAt = DateTimeOffset.TryParse(ReadString(e, "recordedAt"), System.Globalization.CultureInfo.InvariantCulture,
@@ -611,7 +617,7 @@ internal static class GenericSequence
         if (!manifest.TryGetProperty("rawArchive", out var raw) || raw.ValueKind != JsonValueKind.Object)
             return "原始数据保持未压缩。";
         if (ReadString(raw, "error") is { } error)
-            return (ReadString(raw, "action") == "delete" ? "原始数据没有全部删除（" : "原始数据压缩未完成，原文件保持不变（") +
+            return (ReadString(raw, "action") == "delete" ? "原始数据没有按设置删除（" : "原始数据压缩未完成，原文件保持不变（") +
                 (error.Length > 120 ? error[..119] + "…" : error) + "）。";
         if (raw.TryGetProperty("deleted", out var deleted) && deleted.ValueKind == JsonValueKind.True)
             return $"已按设置删除原始数据，释放 {Megabytes(Long(raw, "freedBytes"))}。这次录制无法再重新导出。";

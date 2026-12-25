@@ -296,7 +296,7 @@ public sealed partial class Plugin
             {
                 autoPlay = null;
                 // Asked for by a take that has been stopped or cancelled since: not played into the next thing.
-                if (!Looping && linkEnds == null && InWorld && genericTrial is { Recording: true, Exporting: false, SaveRequested: false } trial &&
+                if (!Looping && linkEnds == null && InWorld && genericTrial is { Recording: true, Writing: false, Exporting: false, SaveRequested: false } trial &&
                     ReferenceEquals(trial, automatic.Take) && !trial.Stop.IsCancellationRequested)
                 {
                     var play = automatic.Play;

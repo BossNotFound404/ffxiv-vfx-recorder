@@ -196,11 +196,21 @@ def export_paced(index, output, first=None, last=None, approved_review=None,
             if raw_action == "pack":
                 result["rawArchive"] = raw_pack.pack(index, progress)
             elif raw_action == "delete":
+                require_complete(output, result, formats, ffmpeg)
                 result["rawArchive"] = {"deleted": True, **raw_pack.delete_raw(index, result["nativeIndexSha256"])}
         except (OSError, ValueError) as error:
             result["rawArchive"] = {"action": raw_action, "error": str(error)}
         write_manifest(output, result)
     return result
+
+
+def require_complete(folder, report, formats, ffmpeg):
+    """Read an export back in full: once its raw data is gone it cannot be made again."""
+    json.loads((folder / "sequence.json").read_bytes())
+    for fmt in formats:
+        state, detail = export_integrity.check(folder, report, fmt, full=True, ffmpeg=ffmpeg)
+        if state != "verified":
+            raise ValueError(f"导出的文件没有通过核对，原始数据都留着：{detail or '文件不见了'}")
 
 
 def format_paths(fmt, report):
@@ -230,13 +240,13 @@ def keep_other_files(folder, staged, report, formats):
     """Copy whatever else lies in the layer folders into the staged ones, which replace them whole (S9b)."""
     if "exr" not in formats:
         return []   # videos are replaced file by file
-    own, kept = set(_expected(report, "exr")), []
+    own, kept = {os.path.normcase(rel) for rel in _expected(report, "exr")}, []   # Windows does not tell letter case apart
     for layer in format_paths("exr", report):
         for path in sorted((folder / layer).rglob("*")) if (folder / layer).is_dir() else []:
             rel = path.relative_to(folder).as_posix()
             if path.is_dir():
                 (staged / rel).mkdir(parents=True, exist_ok=True)
-            elif rel not in own:
+            elif os.path.normcase(rel) not in own:
                 (staged / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, staged / rel)
                 if export_integrity.sha256_file(path) != export_integrity.sha256_file(staged / rel):
@@ -296,6 +306,9 @@ def replace_items(folder, staged, items, required=(), keep=None):
     """
     if missing := [rel for rel in (*items, *required) if not (staged / rel).exists()]:
         raise FileNotFoundError(f"新生成的文件不见了，可能被安全软件隔离：{missing[0]}")
+    if strange := [rel for rel in items if os.path.lexists(folder / rel) and (folder / rel).is_dir() != (staged / rel).is_dir()]:
+        raise FileExistsError(f"目录里的「{strange[0]}」不是导出生成的，没有改动任何文件。请先把它移走或改名。")
+    sizes = {rel: (staged / rel).stat().st_size for rel in (*items, *required) if (staged / rel).is_file()}
     backup = folder.parent / f"{BACKUP_PREFIX}{folder.name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     backup.mkdir()
     journal = {"schema": "reexport-journal/1", "folder": folder.name, "items": list(items),
@@ -319,6 +332,8 @@ def replace_items(folder, staged, items, required=(), keep=None):
             move_with_retry(staged / rel, folder / rel)
             journal["installed"].append(rel)
             _write_journal(backup, journal)
+        if gone := [rel for rel, size in sizes.items() if not (folder / rel).is_file() or (folder / rel).stat().st_size != size]:
+            raise FileNotFoundError(f"换上的新文件不见了或不完整，可能被安全软件隔离：{gone[0]}")
         # R1: the commit mark is part of the transaction. If it cannot be
         # written, the new files are taken out again and the old ones restored,
         # so a reported failure always means "nothing changed".
@@ -375,6 +390,8 @@ def interrupted_reexports(capture_folder):
         try:
             journal = json.loads((child / "journal.json").read_bytes())
             name, state = journal.get("folder"), journal.get("state")
+            if not isinstance(name, str) and state not in FINISHED_JOURNAL_STATES:
+                raise ValueError("no folder")
         except (OSError, ValueError, AttributeError):
             # R9f: the old layers may be in there, so it counts. The folder's own name says what of.
             match = BACKUP_NAME.fullmatch(child.name)
@@ -425,7 +442,7 @@ def scan_exports(folder, library=None):
     rows = []
     for container, group in recording_name.export_containers(folder, library):   # S9: also the library and its groups
         rows += _scan_container(container, group, folder)
-    take_removal.add_sizes(rows)
+    take_removal.add_sizes(rows, folder)
     rows.sort(key=lambda row: row["modified"], reverse=True)
     return {"exports": rows}
 
@@ -447,6 +464,26 @@ def _shown(child, report):
             "shot": shot["summary"] if isinstance(shot, dict) and isinstance(shot.get("summary"), str) else None}
 
 
+def _export_row(child, group, captures, backups):
+    report = read_generic_export(child)
+    index = recording_name.find_index(child, report, captures)
+    try:
+        status = raw_status(index)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        status = "incomplete"
+    try:
+        states = export_integrity.check_all(child, report)
+    except OSError as exc:
+        states = {fmt: {"state": "damaged", "detail": f"无法读取：{exc}"} for fmt in video_layers.ALL_FORMATS}
+    return {"folder": str(child), "name": child.name, "index": str(index),
+            "frames": len(report.get("sourceFrames", [])),
+            "formats": [f for f, r in states.items() if r["state"] in ("found", "verified")],
+            "formatStates": states, "interrupted": (backups or [None])[0],
+            "interruptedBackups": backups, "manifest": "ok",
+            "token": report.get("requestToken"), "raw": status, "modified": int((child / "sequence.json").stat().st_mtime),
+            "group": group, **_shown(child, report)}
+
+
 def _scan_container(folder, group, captures):
     rows = []
     pending = interrupted_reexports(folder)
@@ -455,32 +492,17 @@ def _scan_container(folder, group, captures):
         if not child.is_dir() or child.name.startswith("."):
             continue
         try:
-            report = read_generic_export(child)
-        except (OSError, ValueError, json.JSONDecodeError):
-            report = None
-        if report is None:
+            row = _export_row(child, group, captures, pending.get(child.name, []))
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):   # one broken manifest does not hide the others
+            row = None
+        if row is None:
             # R2: a pending recovery is listed even when its manifest is gone or unreadable.
             if child.name in pending:
                 problem = "missing" if not (child / "sequence.json").is_file() else "unreadable"
                 rows.append({**pending_row(folder, child.name, pending[child.name], problem), "group": group})
                 listed.add(child.name)
             continue
-        index = recording_name.find_index(child, report, captures)
-        try:
-            status = raw_status(index)
-        except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError):
-            status = "incomplete"
-        try:
-            states = export_integrity.check_all(child, report)
-        except OSError as exc:
-            states = {fmt: {"state": "damaged", "detail": f"无法读取：{exc}"} for fmt in video_layers.ALL_FORMATS}
-        rows.append({"folder": str(child), "name": child.name, "index": str(index),
-                     "frames": len(report.get("sourceFrames", [])),
-                     "formats": [f for f, r in states.items() if r["state"] in ("found", "verified")],
-                     "formatStates": states, "interrupted": (pending.get(child.name) or [None])[0],
-                     "interruptedBackups": pending.get(child.name, []), "manifest": "ok",
-                     "raw": status, "modified": int((child / "sequence.json").stat().st_mtime),
-                     "group": group, **_shown(child, report)})
+        rows.append(row)
         listed.add(child.name)
     for name, backups in pending.items():
         if name not in listed:  # the export folder itself is gone
@@ -496,7 +518,7 @@ def pending_row(capture_folder, name, backups, problem):
         modified = 0
     return {"folder": str(Path(capture_folder) / name), "name": name, "index": "", "frames": None,
             "formats": [], "formatStates": {}, "interrupted": backups[0], "interruptedBackups": backups,
-            "manifest": problem, "raw": "unknown", "modified": modified, "next": pending_recovery_text(backups)}
+            "manifest": problem, "token": None, "raw": "unknown", "modified": modified, "next": pending_recovery_text(backups)}
 
 
 def verify_export(folder, ffmpeg_path=None):
@@ -646,7 +668,7 @@ def main():
     cli.add_argument("--ffmpeg", help="0.7: ffmpeg.exe path or folder (default: search PATH and common folders)")
     cli.add_argument("--overwrite", action="store_true", help="0.7: with --add-formats, regenerate formats that exist")
     cli.add_argument("--library", type=Path, help="0.8: with --scan-exports or --remove-exports, a library outside CAPTURE_DIR")
-    cli.add_argument("--list", type=Path, help="0.8: with --remove-exports, a JSON list of export folders")
+    cli.add_argument("--list", type=Path, help="0.8: with --remove-exports, a JSON list of {folder, token} as --scan-exports gave them")
     cli.add_argument("--json-out", type=Path, help="0.7: with --scan-exports, write the JSON here (stdout is size-limited)")
     cli.add_argument("--exr-precision", choices=("half", "full"), default="half")
     crop = cli.add_mutually_exclusive_group()
@@ -728,10 +750,11 @@ def main():
         return
     if args.remove_exports:
         try:
-            folders = json.loads(args.list.read_bytes()) if args.list else None
-            if not isinstance(folders, list) or not folders or not all(isinstance(f, str) and f for f in folders):
+            takes = json.loads(args.list.read_bytes()) if args.list else None
+            if not isinstance(takes, list) or not takes or \
+                    not all(isinstance(t, dict) and isinstance(t.get("folder"), str) and t["folder"] and "token" in t for t in takes):
                 raise ValueError("没有选择要删除的素材。")
-            print(json.dumps(take_removal.remove(scan_exports(args.remove_exports, args.library)["exports"], folders, progress),
+            print(json.dumps(take_removal.remove(scan_exports(args.remove_exports, args.library)["exports"], takes, args.remove_exports, progress),
                              ensure_ascii=False))
         except (OSError, ValueError) as exc:
             cli.exit(1, f"没有删除任何素材。{exc}\n")

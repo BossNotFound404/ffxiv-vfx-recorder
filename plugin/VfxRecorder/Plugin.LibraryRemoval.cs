@@ -113,10 +113,9 @@ public sealed partial class Plugin
 
     private void StartRemoval(GenericSequence.ExportEntry[] chosen)
     {
-        string[] folders = chosen.Select(e => e.Folder).ToArray();
         string library = shortcutSettings.LibraryFolder;
         reexportNotice = "";
-        StartFolderWork(false, (assembly, folder, stop) => GenericSequence.RemoveExportsAsync(assembly, folder, library, folders, stop));
+        StartFolderWork(false, (assembly, folder, stop) => GenericSequence.RemoveExportsAsync(assembly, folder, library, chosen, stop));
         if (compactTask == null) { (reexportNotice, compactNotice) = (compactNotice, ""); return; }
         compactRemoves = true;
         EndRemoval();
