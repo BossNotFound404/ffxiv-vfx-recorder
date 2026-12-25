@@ -18,6 +18,7 @@ from PIL import Image
 
 from pack_rt0_exr import write_rgb
 import export_integrity
+import frame_threads
 import raw_pack
 import recording_name
 from pack_terrain_fan import ASSET, ASSET_SHA256
@@ -27,6 +28,7 @@ import video_layers
 HEADER = struct.Struct("<8s6I")
 EDGE = 16
 TILE = np.dtype([("id", "<u4"), ("samples", "<f2", (EDGE, EDGE, 8))])
+NEUTRAL = (0, 0, 0, 0, 0, 0, 0, 15)   # a sample that leaves the picture as it is
 QPC_MAX = 2**63 - 1
 PRESENT_MAX = 2**32 - 1
 DEFAULT_IMPORTER = "导入全屏蓝扇.jsx"
@@ -465,6 +467,51 @@ def decode_samples(pixels, path):
     return pixels[..., :3], controls[..., 1:], transmission
 
 
+def decode_tiles(path, frame, w, h):
+    """decode_frame for the recorded tiles alone, (tile, EDGE, EDGE, ...); every other pixel is neutral."""
+    records, digest = read_tiles(path, frame, w, h)
+    ids, samples = records["id"], records["samples"]
+    tiles_x, tiles_y = math.ceil(w / EDGE), math.ceil(h / EDGE)
+    beyond = []   # the last tiles can reach out of the picture; what they hold there does not count
+    if w % EDGE:
+        beyond.append((ids % tiles_x == tiles_x - 1, np.s_[:, :, w % EDGE:]))
+    if h % EDGE:
+        beyond.append((ids // tiles_x == tiles_y - 1, np.s_[:, h % EDGE:]))
+    if beyond:
+        samples = samples.copy()
+        for last, outside in beyond:
+            part = samples[last]
+            part[outside] = NEUTRAL
+            samples[last] = part
+    return ids, *decode_samples(samples, path), digest
+
+
+def tile_picture(ids, tiles, neutral, w, h):
+    """A whole 16-bit RGB picture from its quantized tiles."""
+    tiles_x, tiles_y = math.ceil(w / EDGE), math.ceil(h / EDGE)
+    canvas = np.full((tiles_y * EDGE, tiles_x * EDGE, 3), neutral, "<u2")
+    canvas.reshape(tiles_y, EDGE, tiles_x, EDGE, 3).swapaxes(1, 2)[ids // tiles_x, ids % tiles_x] = tiles
+    return canvas[:h, :w].tobytes()
+
+
+def video_frame(path, frame, w, h, find_brightest):
+    """What a frame gives the videos and the search for the brightest one: the same bytes and numbers as from
+    decode_frame, without going over the empty part of the picture. Runs on several threads."""
+    ids, emission, gain, trans, digest = decode_tiles(path, frame, w, h)
+    emission = np.asarray(emission, np.float32)
+    layers = {name: (tile_picture(ids, video_layers.quantize(data), neutral, w, h), video_layers.out_of_range(data))
+              for name, data, neutral in (("multiply", gain, 65535), ("add", emission, 0))}
+    light = area = None
+    if find_brightest and frame["tileCount"]:
+        try:
+            light = BrightestFrame.light_of(emission)
+            if not light:
+                area = BrightestFrame.area_of(emission, gain, trans)
+        except MemoryError as error:
+            light = error   # ends the search, not the export
+    return digest, layers, light, area
+
+
 def cycle_bounds(frames, *, first_only=False):
     """Choose one run with measured neutral frames on both sides."""
     candidates = []
@@ -504,7 +551,12 @@ class BrightestFrame:
         self.light = -1.0
 
     @staticmethod
-    def _area(emission, gain, trans):
+    def light_of(emission):
+        # The samples are half floats, so this sum is exact and does not depend on their order.
+        return float(np.einsum("ij->j", np.maximum(emission, 0).reshape(-1, 3), dtype=np.float64) @ [0.2126, 0.7152, 0.0722])
+
+    @staticmethod
+    def area_of(emission, gain, trans):
         return int(np.count_nonzero(np.any(emission != 0, axis=-1) | np.any(gain != 1, axis=-1) | (trans != 1)))
 
     def add(self, frame, emission, gain, trans):
@@ -514,23 +566,42 @@ class BrightestFrame:
         shown = None
         try:
             shown = np.asarray(emission, np.float32)
-            light = float(np.einsum("ij->j", np.maximum(shown, 0).reshape(-1, 3), dtype=np.float64) @ [0.2126, 0.7152, 0.0722])
-            if light < self.light:
-                return shown
-            area = None
-            if light == self.light or not light:   # the area only decides between equally bright frames
-                area = self._area(emission, gain, trans)
-                if not area:
-                    return shown
-                if light == self.light:
-                    if self.area is None:
-                        self.area = self._area(*decode_frame(self.folder / self.frame["file"], self.frame, *self.size)[:3])
-                    if area <= self.area:
-                        return shown
-            self.light, self.area, self.frame, self.index = light, area, frame, frame["index"]
+            self._weigh(frame, self.light_of(shown), lambda: self.area_of(emission, gain, trans))
         except (MemoryError, OSError, ValueError) as error:
-            self.index, self.problem = None, f"无法比较各帧的亮度：{type(error).__name__} {error}"
+            self._give_up(error)
         return shown
+
+    def add_measured(self, frame, light, area):
+        """The same for a frame whose light is known; its area may be None as long as it is not needed."""
+        if self.problem:
+            return
+        try:
+            if isinstance(light, Exception):
+                raise light
+            self._weigh(frame, light, lambda: self._area_again(frame) if area is None else area)
+        except (MemoryError, OSError, ValueError) as error:
+            self._give_up(error)
+
+    def _give_up(self, error):
+        self.index, self.problem = None, f"无法比较各帧的亮度：{type(error).__name__} {error}"
+
+    def _area_again(self, frame):
+        return self.area_of(*decode_frame(self.folder / frame["file"], frame, *self.size)[:3])
+
+    def _weigh(self, frame, light, measure):
+        if light < self.light:
+            return
+        area = None
+        if light == self.light or not light:   # the area only decides between equally bright frames
+            area = measure()
+            if not area:
+                return
+            if light == self.light:
+                if self.area is None:
+                    self.area = self._area_again(self.frame)
+                if area <= self.area:
+                    return
+        self.light, self.area, self.frame, self.index = light, area, frame, frame["index"]
 
 
 def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
@@ -585,13 +656,29 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
         stored = 0
         writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage, name) if videos else None
         brightest = BrightestFrame(index.parent, w, h) if find_brightest and record["schema"] == GENERIC_SCHEMA else None
+        # Videos alone need only the recorded tiles; image sequences go over the whole picture.
+        by_tiles = writers is not None and not exr and not coverage
+        # Measured: 4.3 times the stored frame while it is worked on, then its two pictures.
+        ready = frame_threads.in_order(
+            lambda f: video_frame(index.parent / f["file"], f, w, h, brightest is not None), frames,
+            frame_threads.workers(5 * max(f["bytes"] for f in frames) + 12 * w * h)) if by_tiles else None
         try:
             for i, frame in enumerate(frames):
-                emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
+                if by_tiles:
+                    sha, layers, light, area = next(ready)
+                else:
+                    emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
                 sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
                 if record.get("samplingMode") == "paced_qpc":
                     sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
                 source_evidence.append(sample)
+                if by_tiles:
+                    if light is not None:
+                        brightest.add_measured(frame, light, area)
+                    writers.write_ready(layers, repeats[i])
+                    if progress:
+                        progress("export", i + 1, len(frames))
+                    continue
                 shown = None
                 if brightest and frame["tileCount"]:
                     # Single precision once: the video writers below need the same conversion.
@@ -619,6 +706,9 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
             if writers:
                 writers.abort()
             raise
+        finally:
+            if ready:
+                ready.close()
         if hashlib.sha256(index.read_bytes()).hexdigest() != index_hash:
             raise ValueError("The source index changed during export.")
         generic = record["schema"] == GENERIC_SCHEMA

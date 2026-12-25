@@ -27,7 +27,7 @@ R9f: packing, unpacking and deleting one recording exclude each other, also
 between programs (two game clients, or the plugin and a command line).
 """
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import lru_cache, wraps
 import hashlib
 import json
@@ -39,6 +39,8 @@ import shutil
 import struct
 import time
 import zlib
+
+import frame_threads
 
 MAGIC, END = b"FANPACK1", b"FANPKEND"
 TAIL = struct.Struct("<QQ8s")
@@ -272,6 +274,11 @@ def _progress(callback, phase, done, total):
         callback(phase, done, total)
 
 
+def _workers(names, most=frame_threads.MOST):
+    """Threads for compressing or checking: either takes up to four times the largest frame."""
+    return frame_threads.workers(4 * max((size for _, size in names), default=0), most)
+
+
 def _verify_archive(index, archive, names, index_sha, callback=None, phase="verify"):
     table = _read_table(archive)
     entries = {e["file"]: e for e in table["frames"]}
@@ -279,18 +286,24 @@ def _verify_archive(index, archive, names, index_sha, callback=None, phase="veri
         names = [(name, size) for name, size in names if not name.endswith(DIAGNOSTIC)]
     if table.get("index") != index.name or table.get("indexSha256") != index_sha or len(entries) != len(names):
         raise ValueError(f"The archive does not belong to this recording index: {archive.name}")
-    with archive.open("rb") as f:
-        for done, (name, size) in enumerate(names, 1):
-            entry = entries.get(name)
-            if entry is None or entry["bytes"] != size:
-                raise ValueError(f"The archive is missing frame {name}")
+
+    def check(item):
+        name, size = item
+        entry = entries.get(name)
+        if entry is None or entry["bytes"] != size:
+            raise ValueError(f"The archive is missing frame {name}")
+        with archive.open("rb") as f:
             f.seek(entry["offset"])
-            data = _decode(f.read(entry["length"]), size)
-            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
-                raise ValueError(f"Archived frame failed its checksum: {name}")
-            original = index.parent / name
-            if original.exists() and hashlib.sha256(original.read_bytes()).hexdigest() != entry["sha256"]:
-                raise ValueError(f"Archived frame differs from the original file: {name}")
+            blob = f.read(entry["length"])
+        if hashlib.sha256(_decode(blob, size)).hexdigest() != entry["sha256"]:
+            raise ValueError(f"Archived frame failed its checksum: {name}")
+        original = index.parent / name
+        if original.exists() and hashlib.sha256(original.read_bytes()).hexdigest() != entry["sha256"]:
+            raise ValueError(f"Archived frame differs from the original file: {name}")
+
+    # Closed before anything is renamed or deleted: no thread has a file open then.
+    with closing(frame_threads.in_order(check, names, _workers(names))) as checked:
+        for done, _ in enumerate(checked, 1):
             _progress(callback, phase, done, len(names))
     return entries
 
@@ -347,7 +360,7 @@ def pack(index, callback=None, workers=None, interrupt_after=None):
             raise ValueError(f"Frame {name} changed while compressing.")
         return name, size, hashlib.sha256(data).hexdigest(), _encode(data)
 
-    workers = workers or min(8, os.cpu_count() or 2)
+    workers = workers or _workers(names, 8)
     try:
         with partial.open("wb") as out, ThreadPoolExecutor(workers) as pool:
             out.write(MAGIC)

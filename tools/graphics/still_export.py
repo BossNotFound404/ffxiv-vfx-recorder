@@ -16,6 +16,7 @@ import tempfile
 import numpy as np
 from PIL import Image
 
+import frame_threads
 import recording_name
 
 # Range of background values (0-1, display) each choice is fitted to. The
@@ -26,6 +27,7 @@ SAMPLES = 9
 MARGIN = 2
 # Effect pixels solved at a time: a full 4K frame stays within a few hundred MiB (S8).
 CHUNK = 1 << 18
+CHUNK_BYTES = 200 << 20   # what solving one takes, measured
 
 
 def solve(gain, emission, low, high):
@@ -33,9 +35,12 @@ def solve(gain, emission, low, high):
     colour, opacity = np.zeros(gain.shape, np.float64), np.zeros(gain.shape[:2] + (1,), np.float64)
     active = np.any(gain != 1, axis=-1) | np.any(emission != 0, axis=-1)
     rows, cols = np.nonzero(active)
-    for start in range(0, len(rows), CHUNK):
-        at = rows[start:start + CHUNK], cols[start:start + CHUNK]
-        colour[at], opacity[at] = _solve_pixels(gain[at].astype(np.float64), emission[at].astype(np.float64), low, high)
+    chunks = [(rows[start:start + CHUNK], cols[start:start + CHUNK]) for start in range(0, len(rows), CHUNK)]
+    solved = frame_threads.in_order(
+        lambda at: _solve_pixels(gain[at].astype(np.float64), emission[at].astype(np.float64), low, high),
+        chunks, frame_threads.workers(CHUNK_BYTES))
+    for at, (c, o) in zip(chunks, solved, strict=True):
+        colour[at], opacity[at] = c, o
     return colour, opacity
 
 
