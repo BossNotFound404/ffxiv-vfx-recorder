@@ -60,7 +60,10 @@ internal static class TowerSequence
             throw new InvalidOperationException("当前采集扩展不支持等待分摊塔出现。请更新配套扩展，或选择「立即录一段」。");
         if (manualStop && (autoStart || !FanSequenceBridge.ReadFlag(notice, "towerManualStopSupported")))
             throw new InvalidOperationException("当前采集扩展不支持手动录制分摊塔。请更新配套扩展并重启游戏，或选择「立即录一段」。");
-        return request with { AutoStart = autoStart, RequestedFrames = count, ManualStop = manualStop };
+        return request with { AutoStart = autoStart, RequestedFrames = count, ManualStop = manualStop,
+            Reference = FanSequenceBridge.WantsReference(notice, manualStop),
+            Stage = FanSequenceBridge.WantsStage(notice, manualStop),
+            Continuous = FanSequenceBridge.WantsContinuous(notice, manualStop) };
     }
 
     internal static TowerRecording ReadCompleted(FanSequenceRequest request, int count)

@@ -16,6 +16,13 @@ internal sealed record FanSequenceRequest(FanProbeSession Session, int Shot, str
     bool Paced60 = false, bool AutoStart = false, int RequestedFrames = FanSequenceBridge.FrameCount, bool ManualStop = false)
 {
     internal string ArmPath => Report + ".arm";
+    // 0.8.0-dev: append ":ref" (manual takes on an extension that advertises referenceSupported).
+    internal bool Reference { get; init; }
+    // Diagnostic: also the experimental rule C stage window (":ref-stage").
+    internal bool Stage { get; init; }
+    // Diagnostic: every frame until the budget runs out (short takes), instead of sampling.
+    internal bool Continuous { get; init; }
+    internal string ReferenceSuffix => !Reference ? "" : (Stage ? ":ref-stage" : ":ref") + (Continuous ? "-burst" : "");
 }
 
 internal enum SequenceSignal { WaitingForEffect, Capturing }
@@ -40,6 +47,8 @@ internal static class FanSequenceBridge
     internal static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(3);
     internal static readonly TimeSpan CaptureTimeout = TimeSpan.FromSeconds(90);
     internal const int TriggerTimeoutMs = 120_000;
+    // From the first frame file on: 6 GB, the most the extension holds, took 72 seconds on a slow disk.
+    internal static readonly TimeSpan WriteTimeout = TimeSpan.FromMinutes(5);
     internal static readonly TimeSpan PollDelay = TimeSpan.FromMilliseconds(120);
 
     internal static FanProbeSession CurrentSession()
@@ -157,8 +166,47 @@ internal static class FanSequenceBridge
         if (!paced && notice.TryGetProperty("fanSequenceAlphaWitnessSupported", out var witness) &&
             witness.ValueKind == JsonValueKind.False)
             throw new InvalidOperationException("当前配置无法整理旧格式蓝扇。请补齐配套的全画幅整理工具，或在扩展设置中启用 DrawPacket 后重启游戏。");
-        return request with { Paced60 = paced, AutoStart = autoStart, ManualStop = manualStop, RequestedFrames = count };
+        return request with { Paced60 = paced, AutoStart = autoStart, ManualStop = manualStop, RequestedFrames = count,
+            Reference = WantsReference(notice, manualStop), Stage = WantsStage(notice, manualStop),
+            Continuous = WantsContinuous(notice, manualStop) };
     }
+
+    // 0.8.0-dev: set by the panel from the saved setting; read when a manual take is requested.
+    internal static volatile bool ReferenceRequested;
+
+    // S6e: the add-on runs with lab fault injection (GREEN_SCREEN_TEST_FAULTS=1 and a Test* key)
+    // or a lab limit on reference files. Takes from such a session are not normal recordings; the
+    // panel says so next to every record button. Set by ReadReady, which all recorders share (S6f).
+    internal static volatile bool TestFaultsActive;
+
+    internal static bool ReadTestFaults(JsonElement notice) =>
+        ReadFlag(notice, "testFaultsActive") || ReadInt(notice, "labReferenceDiskReserveGiB") > 0;
+
+    // For the panel, before anything is recorded. Reads files: call it off the drawing thread.
+    internal static void RefreshTestFaults()
+    {
+        try { _ = ReadReady(CurrentSession()); }
+        catch (Exception) { } // no usable extension or a take in progress: recording itself reports that
+    }
+
+    internal static bool WantsReference(JsonElement notice, bool manualStop) =>
+        manualStop && ReferenceRequested && ReadFlag(notice, "referenceSupported");
+
+    // Diagnostic only: the stage window is an experimental observation window, not a completeness check.
+    internal static volatile bool StageRequested;
+    internal const string StageMode = "stage_rule_c_experimental";
+
+    internal static bool WantsStage(JsonElement notice, bool manualStop) =>
+        WantsReference(notice, manualStop) && StageRequested &&
+        notice.TryGetProperty("referenceModes", out var modes) && modes.ValueKind == JsonValueKind.Array &&
+        modes.EnumerateArray().Any(m => m.ValueKind == JsonValueKind.String && m.GetString() == StageMode);
+
+    internal static volatile bool ContinuousRequested;
+
+    internal static bool WantsContinuous(JsonElement notice, bool manualStop) =>
+        WantsReference(notice, manualStop) && ContinuousRequested &&
+        notice.TryGetProperty("referenceSampling", out var modes) && modes.ValueKind == JsonValueKind.Array &&
+        modes.EnumerateArray().Any(m => m.ValueKind == JsonValueKind.String && m.GetString() == "continuous");
 
     internal static bool SupportsAutoStart(JsonElement notice, string capability) =>
         ReadFlag(notice, capability) && ReadInt(notice, "autoStartTimeoutMs") == TriggerTimeoutMs;
@@ -185,6 +233,7 @@ internal static class FanSequenceBridge
         string? token = ReadString(notice, "token");
         if (token == null || token.Length != 32 || !token.All(char.IsAsciiHexDigit))
             throw new InvalidDataException("采集扩展的本次令牌无效。");
+        TestFaultsActive = ReadTestFaults(notice);
         return (new(session, candidate.Value.Shot, token, report), notice.Clone());
     }
 
@@ -199,7 +248,8 @@ internal static class FanSequenceBridge
 
     internal static void PublishRequestFile(FanSequenceRequest request, string action, int count)
     {
-        WriteArmFile(request, FormattableString.Invariant($"{request.Token}:{action}:{count}"), false);
+        WriteArmFile(request, FormattableString.Invariant($"{request.Token}:{action}:{count}") +
+            (request.ManualStop ? request.ReferenceSuffix : ""), false);
     }
 
     internal static void WriteArmFile(FanSequenceRequest request, string command, bool replace)
@@ -230,11 +280,11 @@ internal static class FanSequenceBridge
     }
 
     internal static async Task AwaitReportFileAsync(FanSequenceRequest request, TimeSpan timeout, CancellationToken cancellation,
-        Action<SequenceSignal>? progress = null, Func<bool>? cancelRequested = null, Func<bool>? stopRequested = null)
+        Action<SequenceSignal>? progress = null, Func<bool>? cancelRequested = null, Func<bool>? stopRequested = null, Action? writing = null)
     {
         try
         {
-            await PollReportAsync(request, timeout, cancellation, progress, cancelRequested, stopRequested).ConfigureAwait(false);
+            await PollReportAsync(request, timeout, cancellation, progress, cancelRequested, stopRequested, writing).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when ((request.AutoStart || request.ManualStop) && cancellation.IsCancellationRequested)
         {
@@ -265,7 +315,7 @@ internal static class FanSequenceBridge
     }
 
     private static async Task PollReportAsync(FanSequenceRequest request, TimeSpan timeout, CancellationToken cancellation,
-        Action<SequenceSignal>? progress, Func<bool>? cancelRequested, Func<bool>? stopRequested)
+        Action<SequenceSignal>? progress, Func<bool>? cancelRequested, Func<bool>? stopRequested, Action? writing)
     {
         var wait = Stopwatch.StartNew();
         bool waiting = false, triggered = false, sentControl = false;
@@ -285,6 +335,14 @@ internal static class FanSequenceBridge
                     waiting = true;
                     progress?.Invoke(SequenceSignal.WaitingForEffect);
                 }
+            }
+            // The extension keeps the frames in memory and writes them once the take is over, or the memory is full.
+            if (writing != null && File.Exists(request.Report + ".frame-0.fanop"))
+            {
+                writing();
+                writing = null;
+                timeout = WriteTimeout;
+                wait.Restart();
             }
             if (request.ManualStop && !triggered && HasRecordingSignal(request))
             {

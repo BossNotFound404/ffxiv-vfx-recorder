@@ -9,6 +9,15 @@
     var LABELS = { exr: "EXR 序列（完整精度）", prores: "ProRes 4444 双视频", h264: "H.264 双视频" };
     var PREFERENCE = ["exr", "prores", "h264"];
     var notes = [], created = [], group = null;
+    // R3b: the game brightens the picture after the point these layers are taken from, by an amount that
+    // differs from place to place. Off unless chosen; faint effects are better without it.
+    var GAINS = [
+        { label: "关（素材原样）", gain: 1 },
+        { label: "×1.25（底图是明亮的地图）", gain: 1.25 },
+        { label: "×1.4（一般情况）", gain: 1.4 },
+        { label: "×1.6（底图是中灰棚）", gain: 1.6 }
+    ];
+    var TAKE = cfg.name ? cfg.name + " · " : "";   // S9: several imported takes stay apart in the project
 
     function available() {
         var list = [];
@@ -20,19 +29,28 @@
     }
 
     function choose(list) {
-        if (list.length === 1) return list[0];
-        var w = new Window("dialog", "选择导入的素材");
+        var w = new Window("dialog", "导入通用特效");
         w.orientation = "column"; w.alignChildren = "left";
-        w.add("statictext", undefined, "导出目录里有多种格式，请选择放入合成的一种：");
         var radios = [];
-        for (var i = 0; i < list.length; i++) radios.push(w.add("radiobutton", undefined, LABELS[list[i]]));
-        radios[0].value = true;
+        if (list.length > 1) {
+            var kinds = w.add("panel", undefined, "导出目录里有多种格式，选择放入合成的一种");
+            kinds.alignChildren = "left";
+            for (var i = 0; i < list.length; i++) radios.push(kinds.add("radiobutton", undefined, LABELS[list[i]]));
+            radios[0].value = true;
+        }
+        var panel = w.add("panel", undefined, "相加层提亮（特效看起来偏暗时使用）");
+        panel.alignChildren = "left";
+        var gains = [];
+        for (var g = 0; g < GAINS.length; g++) gains.push(panel.add("radiobutton", undefined, GAINS[g].label));
+        gains[0].value = true;
         var buttons = w.add("group");
         buttons.add("button", undefined, "确定", { name: "ok" });
         buttons.add("button", undefined, "取消", { name: "cancel" });
         if (w.show() !== 1) return null;
-        for (var j = 0; j < list.length; j++) if (radios[j].value) return list[j];
-        return list[0];
+        var result = { format: list[0], gain: 1 };
+        for (var j = 0; j < radios.length; j++) if (radios[j].value) result.format = list[j];
+        for (var h = 0; h < gains.length; h++) if (gains[h].value) result.gain = GAINS[h].gain;
+        return result;
     }
 
     // Working space None, no linearizing, no 1.0-gamma blending: the 0.7 research
@@ -166,10 +184,77 @@
         return solid;
     }
 
+    // Levels with a lower input white multiplies the layer. Found by its internal name, which is the same
+    // in every language, and read back: a wrong property must not pass for a brightened layer.
+    function brighten(layer, gain) {
+        if (gain === 1) return "";
+        var levels = null;
+        try {
+            levels = layer.property("ADBE Effect Parade").addProperty("ADBE Easy Levels2");
+            var white = levels.property("ADBE Easy Levels2-0004");
+            var target = white.value / gain;
+            white.setValue(target);
+            if (!(Math.abs(white.value - target) < 0.001 * Math.max(1, target))) throw Error("数值没有写入");
+            return "\n相加层已提亮 ×" + gain + "。换成你的画面后，可在 add 层的「色阶」里改「输入白色」，或删掉这个效果恢复原样。";
+        } catch (e) {
+            if (levels) { try { levels.remove(); } catch (ignored) {} }
+            notes.push("没能自动提亮相加层。请给 add 层手动加「色阶」，把「输入白色」设为 " + (1 / gain).toFixed(3) +
+                "（按 0–255 显示时为 " + Math.round(255 / gain) + "）。");
+            return "";
+        }
+    }
+
+    // R8: the recorder may have put the effect's sounds next to the layers. A sound that cannot be
+    // imported is told and leaves the picture as it is.
+    function soundList() {
+        var list = File(root.fsName + "/04-audio/音效.json");
+        if (!list.exists) return [];
+        var text = "";
+        list.encoding = "UTF-8";
+        if (!list.open("r")) throw Error("读不到音效清单。");
+        try { text = list.read(); } finally { list.close(); }
+        // This script has no JSON: only plain data gets as far as eval.
+        var bare = text.replace(/"(?:[^"\\]|\\.)*"/g, "").replace(/true|false|null/g, "");
+        if (/[^\s\d.,:{}\[\]eE+\-]/.test(bare)) throw Error("音效清单的内容不对。");
+        var data = eval("(" + text + ")");
+        if (data.schema !== "effect-audio/1") throw Error("音效清单的版本不认识。");
+        return data.sounds;
+    }
+    function addSounds(target) {
+        var list, added = 0, off = 0, cut = false, early = 0;
+        try { list = soundList(); } catch (e) { notes.push("音效没有导入。" + e.message); return ""; }
+        for (var i = 0; i < list.length; i++) {
+            var item = null;
+            try {
+                var file = File(root.fsName + "/04-audio/" + list[i].file);
+                if (!file.exists) throw Error("找不到文件");
+                item = project.importFile(new ImportOptions(file));
+                if (!item.hasAudio) throw Error("里面没有声音");
+                item.parentFolder = group;
+                var layer = target.layers.add(item);
+                created.push(item);
+                layer.name = "音效 " + (i + 1) + (list[i].later ? "（消失或变化时，已关）" : list[i].muted ? "（备选，已关）" : "");
+                layer.startTime = list[i].start;
+                if (list[i].muted) { layer.audioEnabled = false; off++; }
+                else if (list[i].start + list[i].seconds > target.duration + 0.1) cut = true;
+                if (!list[i].muted) early = Math.min(early, list[i].start);
+                layer.moveToEnd();
+                added++;
+            } catch (e1) {
+                if (item) { try { item.remove(); } catch (ignoredItem) {} }
+                notes.push("音效 " + (i + 1) + " 没有导入：" + e1.message);
+            }
+        }
+        if (early < -0.05) notes.push("有音效比画面早 " + (-early).toFixed(1) + " 秒开始，开头在合成里被截掉了。需要完整的声音时，请把全部图层一起往后移。");
+        if (cut) notes.push("有音效比画面长，超出的部分在合成末尾被截掉了。需要完整的声音时，请把合成拉长。");
+        return added ? "\n已放入 " + added + " 个音效" + (off ? "，其中 " + off + " 个是备选，默认关闭，可点图层前的喇叭打开试听" : "") + "。" : "";
+    }
+
     var formats = available();
     if (!formats.length) { alert("导出目录中没有可导入的素材。"); return; }
-    var chosen = choose(formats);
-    if (!chosen) return;
+    var choice = choose(formats);
+    if (!choice) return;
+    var chosen = choice.format, brightened = "", sounded = "";
 
     app.beginUndoGroup("导入通用特效");
     try {
@@ -183,7 +268,7 @@
                 notes.push("未切换工程色彩设置，特效会偏淡偏亮。");
             }
         }
-        group = project.items.addFolder("通用特效 · " + LABELS[chosen]);
+        group = project.items.addFolder((TAKE || "通用特效 · ") + LABELS[chosen]);
         var screenFps = cfg.previewFps || 60;
         var previewDuration = cfg.previewFrames / screenFps;
         var realtime;
@@ -194,10 +279,11 @@
             add.mainSource.conformFrameRate = screenFps;
             if (Math.abs(mult.duration * screenFps - cfg.previewFrames) > 0.5 || Math.abs(add.duration * screenFps - cfg.previewFrames) > 0.5)
                 throw Error("视频帧数与记录不符。");
-            realtime = comp("01 实速预览", previewDuration, screenFps);
+            realtime = comp(TAKE + "01 实速预览", previewDuration, screenFps);
             background(realtime);
             var m = realtime.layers.add(mult); m.name = "multiply（相乘）"; m.blendingMode = BlendingMode.MULTIPLY;
             var a = realtime.layers.add(add); a.name = "add（相加）"; a.blendingMode = BlendingMode.ADD;
+            brightened = brighten(a, choice.gain);
         } else {
             var seqFps = cfg.sourceFps || screenFps, count = cfg.times.length;
             var mx = importFile(cfg.exr.multiply, count > 1), ax = importFile(cfg.exr.add, count > 1);
@@ -210,11 +296,12 @@
             }
             if (count > 1 && (Math.round(mx.duration * seqFps) !== count || Math.round(ax.duration * seqFps) !== count))
                 throw Error("序列帧数不符。");
-            var edit = comp("02 逐帧核对与换底", count / seqFps, seqFps);
+            var edit = comp(TAKE + "02 逐帧核对与换底", count / seqFps, seqFps);
             background(edit);
             var em = edit.layers.add(mx); em.name = "multiply（相乘）"; em.blendingMode = BlendingMode.MULTIPLY;
             var ea = edit.layers.add(ax); ea.name = "add（相加）"; ea.blendingMode = BlendingMode.ADD;
-            realtime = comp("01 实速预览", previewDuration, screenFps);
+            brightened = brighten(ea, choice.gain);
+            realtime = comp(TAKE + "01 实速预览", previewDuration, screenFps);
             var layer = realtime.layers.add(edit);
             layer.name = "双击逐帧查看或换底";
             layer.timeRemapEnabled = true;
@@ -242,6 +329,7 @@
             for (var j = 1; j <= remap.numKeys; j++)
                 remap.setInterpolationTypeAtKey(j, KeyframeInterpolationType.HOLD, KeyframeInterpolationType.HOLD);
         }
+        sounded = addSounds(realtime);
         realtime.openInViewer();
     } catch (error) {
         for (var index = created.length - 1; index >= 0; index--) {
@@ -253,6 +341,6 @@
     } finally {
         app.endUndoGroup();
     }
-    alert("已导入「" + LABELS[chosen] + "」，打开了合成「01 实速预览」。把灰底换成你的画面即可。" +
+    alert("已导入「" + LABELS[chosen] + "」，打开了合成「" + TAKE + "01 实速预览」。把灰底换成你的画面即可。" + brightened + sounded +
         (notes.length ? "\n\n注意：\n" + notes.join("\n") : ""));
 })();

@@ -1,6 +1,6 @@
 """Encode the Multiply and Add layers as ordinary videos (0.7).
 
-Measured in the 0.7 colour research (see docs/通用录制-0.7.md): composited in
+Measured in the 0.7 colour research (see docs/开发记录/通用录制-0.7.md): composited in
 display values as  background * Multiply + Add,  two ordinary RGB videos are
 indistinguishable from the EXR layers in After Effects, Premiere and DaVinci.
 A single video with an alpha channel cannot carry pure emission (Add where
@@ -40,9 +40,11 @@ ALL_FORMATS = ("exr", "h264", "prores")
 VIDEO_FOLDER = "03-video"
 
 
-def video_paths(fmt):
+def video_paths(fmt, name=None):
+    """Relative paths of the two layers; S9 exports put the recording's name in front."""
     ext = VIDEO_FORMATS[fmt]["extension"]
-    return {"multiply": f"{VIDEO_FOLDER}/multiply.{ext}", "add": f"{VIDEO_FOLDER}/add.{ext}"}
+    prefix = f"{name}_" if name else ""
+    return {"multiply": f"{VIDEO_FOLDER}/{prefix}multiply.{ext}", "add": f"{VIDEO_FOLDER}/{prefix}add.{ext}"}
 
 
 def encode_command(ffmpeg, fmt, width, height, fps, output):
@@ -114,12 +116,28 @@ def find_ffmpeg(explicit=None):
     return None, "没有找到 ffmpeg。请在面板里填写 ffmpeg.exe 的位置。"
 
 
-def to_rgb48(values):
-    """Layer values (H, W, 3) -> little-endian 16-bit RGB bytes, clipped to [0, 1]."""
+def quantize(values):
+    """Layer values (..., 3) -> little-endian 16-bit RGB, clipped to [0, 1]."""
     data = np.clip(np.asarray(values, np.float32), 0.0, 1.0)  # always a new array
     data *= 65535.0
     data += 0.5
-    return data.astype("<u2").tobytes()
+    return data.astype("<u2")
+
+
+def to_rgb48(values):
+    """Layer values (H, W, 3) -> little-endian 16-bit RGB bytes, clipped to [0, 1]."""
+    return quantize(values).tobytes()
+
+
+def out_of_range(data):
+    """How many pixels (float32, (..., 3)) have a channel above 1, and how many one below 0."""
+    # Whole-array max/min are fast; per-pixel counts only when something is out of range.
+    above = below = 0
+    if data.size and data.max() > 1:
+        above = int(np.count_nonzero(np.maximum(np.maximum(data[..., 0], data[..., 1]), data[..., 2]) > 1))
+    if data.size and data.min() < 0:
+        below = int(np.count_nonzero(np.minimum(np.minimum(data[..., 0], data[..., 1]), data[..., 2]) < 0))
+    return above, below
 
 
 class LayerVideo:
@@ -166,6 +184,10 @@ class LayerVideo:
             self.process.wait(timeout=10)
         except subprocess.SubprocessError:
             pass
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
         self.log.close()
 
 
@@ -185,13 +207,13 @@ def count_frames(ffmpeg, path):
 class LayerVideos:
     """The Multiply/Add pair for every requested video format."""
 
-    def __init__(self, ffmpeg, formats, width, height, fps, folder):
-        self.ffmpeg, self.formats, self.folder = Path(ffmpeg), list(formats), Path(folder)
+    def __init__(self, ffmpeg, formats, width, height, fps, folder, name=None):
+        self.ffmpeg, self.formats, self.folder, self.name = Path(ffmpeg), list(formats), Path(folder), name
         self.writers = {}
         self.clipped = {"multiplyAbove1": 0, "multiplyBelow0": 0, "addAbove1": 0, "addBelow0": 0}
         try:
             for fmt in self.formats:
-                for layer, rel in video_paths(fmt).items():
+                for layer, rel in video_paths(fmt, name).items():
                     self.writers[(fmt, layer)] = LayerVideo(self.ffmpeg, fmt, width, height, fps, self.folder / rel)
         except Exception:
             self.abort()
@@ -200,20 +222,22 @@ class LayerVideos:
     def write(self, multiply, add, repeat):
         if repeat <= 0:
             return
-        payloads = {}
+        layers = {}
         for name, values in (("multiply", multiply), ("add", add)):
             # float32 once: numpy compares half floats without SIMD, which made 0.7.0-dev export slow.
-            # Whole-array max/min are fast; per-pixel counts only when something is out of range.
             data = np.asarray(values, np.float32)
-            if data.max() > 1:
-                self.clipped[name + "Above1"] += int(np.count_nonzero(
-                    np.maximum(np.maximum(data[..., 0], data[..., 1]), data[..., 2]) > 1))
-            if data.min() < 0:
-                self.clipped[name + "Below0"] += int(np.count_nonzero(
-                    np.minimum(np.minimum(data[..., 0], data[..., 1]), data[..., 2]) < 0))
-            payloads[name] = to_rgb48(data)
+            layers[name] = to_rgb48(data), out_of_range(data)
+        self.write_ready(layers, repeat)
+
+    def write_ready(self, layers, repeat):
+        """layers: name -> (16-bit picture, pixels out of range), prepared by the caller."""
+        if repeat <= 0:
+            return
+        for name, (_, (above, below)) in layers.items():
+            self.clipped[name + "Above1"] += above
+            self.clipped[name + "Below0"] += below
         for (fmt, layer), writer in self.writers.items():
-            writer.write(payloads[layer], repeat)
+            writer.write(layers[layer][0], repeat)
 
     def close(self, expected_frames):
         errors = []
@@ -226,7 +250,7 @@ class LayerVideos:
             raise ValueError("；".join(errors))
         summary = {}
         for fmt in self.formats:
-            files = video_paths(fmt)
+            files = video_paths(fmt, self.name)
             for layer, rel in files.items():
                 frames = count_frames(self.ffmpeg, self.folder / rel)
                 if frames != expected_frames:

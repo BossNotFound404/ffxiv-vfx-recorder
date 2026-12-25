@@ -58,14 +58,15 @@ public sealed partial class Plugin
     private string? verificationStartPath;
     private int verificationRefresh;
     private bool VerificationBusy => verificationRun != null || Volatile.Read(ref verificationStartPath) != null ||
-        burstTrial != null || Volatile.Read(ref burstRequested) != null || genericTrial != null || compactTask != null;
+        burstTrial != null || Volatile.Read(ref burstRequested) != null || genericTrial != null || compactTask != null ||
+        verifyAfterStop != null;   // about to start: a take now would be waited for in vain
     private bool VerificationUsingScene => verificationRun is { Phase: not VerifyPhase.Analyze } ||
         Volatile.Read(ref verificationStartPath) != null || burstTrial is { Exporting: false } || Volatile.Read(ref burstRequested) != null ||
         genericTrial is { Exporting: false };
 
     private void DrawPresetVerification(EffectPreset selected)
     {
-        StepTitle(2, "游戏内验证");
+        StepTitle(1, "游戏内验证");
         if (DrawBurstTrial()) return;
         if (DrawGenericTrial()) return;
         if (verificationRun is { } run)
@@ -74,7 +75,7 @@ public sealed partial class Plugin
             WrappedPresetText(run.StopReason.Length > 0 ? run.StopReason : phase switch
             {
                 VerifyPhase.Empty => $"正在采空场 {run.Samples}/{EmptySamples}。保持机位，先不要播放特效。",
-                VerifyPhase.AwaitPlayback => "空场已采好。请在 VFXEditor 循环播放当前预设，或准备连续触发。画面中央出现目标后点下方按钮，期间只播放这一项。最多等 2 分钟。",
+                VerifyPhase.AwaitPlayback => "空场已采好。点「循环播放并采样」，录制器会循环播放这个预设，出现后自动采样。也可以自己播放或连续触发，画面中央出现目标后点「已在播放，采样」。期间只播放这一项，最多等 2 分钟。",
                 VerifyPhase.Playing => $"正在采播放画面 {run.Samples}/{PlayingSamples}。保持机位，让目标持续可见；短特效请重复触发。",
                 VerifyPhase.Pixel => run.PixelChecks ? $"正在核对候选绘制的实际像素。请保持播放和机位。已开始 {run.Samples} 次单笔取样。"
                     : "正在比较空场与播放样本……",
@@ -86,21 +87,28 @@ public sealed partial class Plugin
             });
             int total = phase == VerifyPhase.Empty ? EmptySamples : phase == VerifyPhase.Playing ? PlayingSamples : 0;
             if (total > 0) ImGui.ProgressBar(Math.Clamp(run.Samples / (float)total, 0, 1), new System.Numerics.Vector2(-1, 0), $"{run.Samples}/{total}");
-            if (run.StopReason.Length == 0 && phase == VerifyPhase.AwaitPlayback &&
-                ImGui.Button("特效正在播放，采播放样本")) run.StartPlaying.TrySetResult();
+            if (run.StopReason.Length == 0 && phase == VerifyPhase.AwaitPlayback)
+            {
+                // S10: the recorder plays it and samples once it is on screen.
+                ImGui.BeginDisabled(!CanPlay || verifyPlaybackAt != 0);
+                if (ImGui.Button("循环播放并采样")) StartVerificationPlayback(selected);
+                ImGui.EndDisabled();
+                ImGui.SameLine();
+                if (ImGui.Button("已在播放，采样")) run.StartPlaying.TrySetResult();
+            }
             if (run.StopReason.Length == 0 && phase != VerifyPhase.Analyze && ImGui.Button("取消本次验证"))
                 Interlocked.Exchange(ref verificationCancel, 1);
             return;
         }
 
-        WrappedPresetText("固定机位，把目标放在画面中央，把录制器、VFXEditor 面板和鼠标移到边缘。先清空目标，点下方按钮采空场；然后按提示播放特效。");
+        WrappedPresetText("固定机位，让特效出现在画面中央，把录制器面板和鼠标移到边缘。点下方按钮先采空场（特效还在播放时会自动停掉），再按提示播放特效。");
         var current = verificationTarget;
         bool ready = current != null && current.Path == selected.Path;
         if (ready && current!.CacheNotice.Length > 0) WrappedPresetText(current.CacheNotice);
         if (verificationLookupPath == selected.Path && verificationNotice.Length > 0) WrappedPresetText(verificationNotice);
         ImGui.BeginDisabled(!ready || !CanBegin());
         if (ImGui.Button(ready && current!.Last != null ? "重新验证（采 3 份空场）" : "开始验证（采 3 份空场）"))
-            Interlocked.CompareExchange(ref verificationStartPath, selected.Path, null);
+            StartVerification(selected.Path);
         ImGui.EndDisabled();
         if (ready && current!.Last is { } last)
         {
@@ -115,12 +123,6 @@ public sealed partial class Plugin
     {
         ImGui.Separator();
         if (!ImGui.TreeNode("高级 / 诊断###verifyAdvanced")) return;
-        bool pixel = shortcutSettings.PixelChecks;
-        if (ImGui.Checkbox("验证时做单笔像素检查、冻结与模板诊断（较慢，旧诊断）", ref pixel))
-        {
-            shortcutSettings.PixelChecks = pixel;
-            pi.SavePluginConfig(shortcutSettings);
-        }
         if (current?.Last is { } last)
         {
             string method = last.Algorithm == PresetDrawComparison.LegacySchema ? " · 旧版绘制状态报告" : "";
@@ -151,7 +153,10 @@ public sealed partial class Plugin
         if (verificationRun is { } active)
         {
             if (Interlocked.Exchange(ref verificationCancel, 0) != 0)
-                StopVerification(active, "本次验证已取消。可以清空目标后重新采样。");
+                StopVerification(active, "本次验证已取消。可以重新开始采样。");
+            // S10: the samples are taken; the loop this verification started ends.
+            if (active.Phase is VerifyPhase.CheckScene or VerifyPhase.Analyze || active.Stop.IsCancellationRequested)
+                StopVerificationPlayback();
             try
             {
                 if (!active.Stop.IsCancellationRequested && active.Phase != VerifyPhase.Analyze)
@@ -188,9 +193,10 @@ public sealed partial class Plugin
             }
             active.Stop.Dispose();
             verificationRun = null;
+            StopVerificationPlayback();
         }
 
-        string? path = pickedPreset is { CaptureKind: PresetCaptureKind.Unverified } selected ? selected.Path : null;
+        string? path = pickedPreset?.Path;
         if (verificationLookup is { IsCompleted: true } done)
         {
             verificationLookup = null;
@@ -198,7 +204,7 @@ public sealed partial class Plugin
             catch (Exception ex) { verificationTarget = null; verificationNotice = VerifyFailure(ex); }
         }
         bool refresh = Interlocked.Exchange(ref verificationRefresh, 0) != 0;
-        if (verificationLookup == null && (path != verificationLookupPath || refresh) && (open || path == null))
+        if (verificationLookup == null && (path != verificationLookupPath || refresh) && (open || BatchActive || path == null))
         {
             verificationLookupPath = path;
             verificationTarget = null;
@@ -206,7 +212,8 @@ public sealed partial class Plugin
             if (path != null)
             {
                 var token = lifetime.Token;
-                verificationLookup = Task.Run(() => LoadVerifyTargetAsync(path, token), token);
+                bool cross = MarkerOf(path)?.Turns.Length > 1;
+                verificationLookup = Task.Run(() => LoadVerifyTargetAsync(path, cross, token), token);
             }
         }
 
@@ -214,7 +221,7 @@ public sealed partial class Plugin
         if (requested == null || requested != path || verificationTarget is not { } target || target.Path != requested) return;
         try
         {
-            if (!CanBegin()) throw new InvalidOperationException("请登录角色，等当前操作和切场完成，再采空场。");
+            if (WorkBusy() || !SceneReady()) throw new InvalidOperationException("请登录角色，等当前操作和切场完成，再采空场。");
             var run = new VerifyRun(target, ReadVerifyScene(), lifetime.Token) { PixelChecks = shortcutSettings.PixelChecks };
             burstOffer = null;
             verificationNotice = "";
@@ -243,7 +250,7 @@ public sealed partial class Plugin
     private VerifyScene ReadVerifyScene()
     {
         var player = verificationObjects.LocalPlayer ?? throw new InvalidOperationException("读取不到当前角色，请等登录完成。");
-        Vector3 center = player.Position + Vector3.UnitY;
+        Vector3 center = PlaceOf(player.Position) + Vector3.UnitY;
         var anchors = new List<CameraAnchor>();
         foreach (var offset in new[] { Vector3.Zero, Vector3.UnitX, -Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ, -Vector3.UnitZ })
         {
@@ -255,12 +262,12 @@ public sealed partial class Plugin
         return new(client.TerritoryType, client.MapId, client.Instance, client.IsGPosing, anchors.ToArray());
     }
 
-    private bool VerifySceneStillMatches(VerifyScene scene)
+    private bool VerifySceneStillMatches(VerifyScene scene, bool camera = true)
     {
         if (!client.IsLoggedIn || condition[ConditionFlag.BetweenAreas] || condition[ConditionFlag.BetweenAreas51] ||
             client.TerritoryType != scene.Territory || client.MapId != scene.Map || client.Instance != scene.Instance ||
             client.IsGPosing != scene.GPose || StudioTransitioning()) return false;
-        foreach (var anchor in scene.Anchors)
+        if (camera) foreach (var anchor in scene.Anchors)
         {
             if (!verificationGameGui.WorldToScreen(anchor.World, out var point, out _) ||
                 !(Vector2.DistanceSquared(point, anchor.Screen) <= 4)) return false;
@@ -268,11 +275,21 @@ public sealed partial class Plugin
         return true;
     }
 
-    private async Task<VerifyTarget> LoadVerifyTargetAsync(string path, CancellationToken token)
+    private async Task<VerifyTarget> LoadVerifyTargetAsync(string path, bool cross, CancellationToken token)
     {
-        var resource = await presetData.GetFileAsync<FileResource>(path, token).ConfigureAwait(false)
-            ?? throw new InvalidDataException("本地游戏中找不到该 AVFX，请检查预设路径。");
-        string sha = Convert.ToHexString(SHA256.HashData(resource.Data));
+        async Task<string> HashOf(string file) => Convert.ToHexString(SHA256.HashData((await presetData.GetFileAsync<FileResource>(file, token).ConfigureAwait(false)
+            ?? throw new InvalidDataException("本地游戏中找不到该 AVFX，请检查预设路径。")).Data));
+        string sha;
+        if (presetLibrary?.Presets.FirstOrDefault(p => p.Path == path)?.Parts is { } parts)
+        {
+            // Of a set: every file and where it stands, so that a changed set is verified again.
+            var all = new StringBuilder();
+            foreach (var part in parts) all.Append(await HashOf(part.Path).ConfigureAwait(false)).Append(JsonSerializer.Serialize(part)).Append('\n');
+            sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(all.ToString())));
+        }
+        else sha = await HashOf(path).ConfigureAwait(false);
+        // Verified as a single bar before: that does not count for the two played now.
+        if (cross) sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sha + "\ncross")));
         string gameDir = Path.GetDirectoryName(Environment.ProcessPath)!;
         string build = Encoding.UTF8.GetString(FanSequenceBridge.ReadFile(Path.Combine(gameDir, "ffxivgame.ver"), 512)).Trim('\uFEFF', '\r', '\n', ' ');
         if (build.Length is 0 or > 80 || build.Any(char.IsControl))

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../replay-list/ReplayFile.cs;../replay-list/PacketMap.cs;../replay-list/EffectList.cs;../replay-list/SceneStages.cs;../replay-list/PresetMaker.cs;../../plugin/VfxRecorder/PresetLibrary.cs;../../plugin/VfxRecorder/SpawnAdvice.cs;../../plugin/VfxRecorder/EffectSize.cs;../../plugin/VfxRecorder/ReplayPick.cs" />
+  </ItemGroup>
+</Project>

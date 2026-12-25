@@ -82,6 +82,8 @@ struct fan_operation_gpu {
     D3D11_TEXTURE2D_DESC depth_desc{};
     D3D11_DEPTH_STENCIL_VIEW_DESC depth_view_desc{};
     std::array<fan_operation_readback_slot, fan_operation_ring_size> ring;
+    // 0.8.0-dev: the plates are also read by the optional same-frame reference.
+    std::array<ComPtr<ID3D11ShaderResourceView>, 3> plate_views;
     unsigned width = 0, height = 0, tile_capacity = 0;
     uintptr_t source_id = 0;
 
@@ -118,7 +120,7 @@ struct fan_operation_gpu {
         texture.SampleDesc.Count = 1;
         texture.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         generic = generic_affine;
-        std::array<ComPtr<ID3D11ShaderResourceView>, 3> inputs;
+        auto &inputs = plate_views;
         for (size_t i = 0; i < (generic ? 3u : 2u); ++i) {
             ComPtr<ID3D11Texture2D> control;
             auto &view = i < controls.size() ? controls[i] : middle_control;

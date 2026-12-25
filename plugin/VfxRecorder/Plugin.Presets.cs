@@ -32,6 +32,7 @@ public sealed partial class Plugin
         try
         {
             var library = new PresetLibrary(pi.ConfigDirectory.FullName);
+            previewCameras = new PreviewCameras(pi.ConfigDirectory.FullName);
             presetLibrary = library;
             var saved = library.Presets.FirstOrDefault(p => p.Path == library.SelectedPath);
             SyncPresetSelection(library, saved?.Group ?? PresetLibrary.DefaultGroup);
@@ -98,145 +99,9 @@ public sealed partial class Plugin
         }
     }
 
-    private void DrawPresetPicker()
-    {
-        if (presetLibrary is not { } library)
-        {
-            WrappedPresetText(presetNotice);
-            return;
-        }
-
-        DrawPresetGroups(library);
-        DrawPresetChoices(library);
-        if (pickedPreset is { } selected) DrawPresetDetails(selected);
-        else WrappedPresetText("请在当前分组选择预设。空分组可通过「管理与分享」添加预设。");
-        if (ImGui.CollapsingHeader("管理与分享")) DrawPresetManagement(library);
-        DrawPresetForm(library);
-        if (library.LoadWarning.Length != 0) WrappedPresetText(library.LoadWarning);
-        if (presetNotice.Length != 0) WrappedPresetText(presetNotice);
-    }
-
-    private void DrawPresetGroups(PresetLibrary library)
-    {
-        ImGui.SetNextItemWidth(-ImGui.GetFrameHeight() * 3);
-        if (ImGui.BeginCombo("分组##preset-filter", VisiblePresetLabel(presetGroup)))
-        {
-            for (int index = 0; index < library.Groups.Count; index++)
-            {
-                string group = library.Groups[index];
-                bool current = group == presetGroup;
-                ImGui.PushID(index);
-                if (ImGui.Selectable(VisiblePresetLabel(group) + "###group", current))
-                {
-                    var target = library.Presets.FirstOrDefault(p => p.Group == group && p.Path == library.SelectedPath)
-                        ?? library.Presets.FirstOrDefault(p => p.Group == group);
-                    PickPreset(library, group, target);
-                }
-                if (current) ImGui.SetItemDefaultFocus();
-                ImGui.PopID();
-            }
-            ImGui.EndCombo();
-        }
-    }
-
-    private void DrawPresetChoices(PresetLibrary library)
-    {
-        string preview = pickedPreset == null ? "选择预设…" : PresetRowLabel(pickedPreset);
-        ImGui.SetNextItemWidth(-ImGui.GetFrameHeight() * 3);
-        float previewWidth = ImGui.CalcItemWidth() - ImGui.GetFrameHeight() - ImGui.GetStyle().FramePadding.X * 2;
-        if (ImGui.BeginCombo("预设##effect", preview))
-        {
-            bool any = false;
-            foreach (var item in library.Presets)
-            {
-                if (item.Group != presetGroup) continue;
-                any = true;
-                ImGui.PushID(item.Path);
-                bool current = item.Path == pickedPreset?.Path;
-                if (ImGui.Selectable(PresetRowLabel(item) + "###preset", current)) PickPreset(library, item.Group, item);
-                if (current) ImGui.SetItemDefaultFocus();
-                if (ImGui.IsItemHovered())
-                {
-                    ImGui.BeginTooltip();
-                    ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + ImGui.GetFontSize() * 30);
-                    if (item.Note.Length > 0) ImGui.TextUnformatted(item.Note);
-                    ImGui.TextUnformatted(item.Path);
-                    ImGui.PopTextWrapPos();
-                    ImGui.EndTooltip();
-                }
-                ImGui.PopID();
-            }
-            if (!any) ImGui.TextUnformatted("此分组尚无预设");
-            ImGui.EndCombo();
-        }
-        if (pickedPreset is { Note.Length: > 0 } currentPreset &&
-            (currentPreset.Note.Length > 48 || currentPreset.Note.Contains('\n') || ImGui.CalcTextSize(preview).X > previewWidth) &&
-            ImGui.TreeNode("完整备注"))
-        {
-            WrappedPresetText(currentPreset.Note);
-            ImGui.TreePop();
-        }
-    }
-
-    private void DrawPresetDetails(EffectPreset selected)
-    {
-        WrappedPresetText(selected.Path);
-        WrappedPresetText(selected.CaptureKind switch
-        {
-            PresetCaptureKind.Tower => "本机支持录制。固定机位，只播放一个 m0119 分摊塔地面预览。",
-            PresetCaptureKind.Fan => "本机支持录制。固定机位，让蓝扇从出现到消失都在画面里。",
-            _ => "待验证。可以在下面采样，检查播放时出现的绘制差异。",
-        });
-        DrawPresetTextures(selected);
-    }
-
-    private void DrawPresetManagement(PresetLibrary library)
-    {
-        if (ImGui.Button("添加预设")) OpenPresetForm(PresetAction.Add);
-        ImGui.SameLine();
-        ImGui.BeginDisabled(pickedPreset == null);
-        if (ImGui.Button("编辑预设")) OpenPresetForm(PresetAction.Edit);
-        ImGui.SameLine();
-        if (ImGui.Button("移除预设")) OpenPresetForm(PresetAction.Remove);
-        ImGui.EndDisabled();
-
-        if (ImGui.Button("新建分组")) OpenPresetForm(PresetAction.AddGroup);
-        ImGui.SameLine();
-        ImGui.BeginDisabled(presetGroup == PresetLibrary.DefaultGroup);
-        if (ImGui.Button("重命名分组")) OpenPresetForm(PresetAction.RenameGroup);
-        ImGui.SameLine();
-        if (ImGui.Button("删除分组")) OpenPresetForm(PresetAction.RemoveGroup);
-        ImGui.EndDisabled();
-
-        if (ImGui.Button("导入 JSON…")) ImportPresetPack(library);
-        ImGui.SameLine();
-        if (ImGui.Button("导出 JSON…")) ImGui.OpenPopup("preset-export-options");
-        if (ImGui.BeginPopup("preset-export-options"))
-        {
-            if (ImGui.MenuItem("导出选中预设", "", false, pickedPreset != null) && pickedPreset is { } item)
-                ExportPresetPack(library, [item.Path], [], "vfx-preset");
-            if (ImGui.MenuItem("导出当前分组"))
-                ExportPresetPack(library, library.Presets.Where(p => p.Group == presetGroup).Select(p => p.Path).ToArray(),
-                    [presetGroup], "vfx-preset-group");
-            if (ImGui.MenuItem("导出整个预设库"))
-                ExportPresetPack(library, library.Presets.Select(p => p.Path).ToArray(), library.Groups.ToArray(), "vfx-presets");
-            ImGui.EndPopup();
-        }
-    }
-
     // User names can contain ImGui's hidden-ID separator. Only escape it in
     // widget captions; the exact text is kept in the editor and the shared JSON.
     private static string VisiblePresetLabel(string text) => text.Contains("##") ? text.Replace("#", "＃") : text;
-
-    private static string PresetRowLabel(EffectPreset item)
-    {
-        if (item.Note.Length == 0) return VisiblePresetLabel(item.Name);
-        int newline = item.Note.IndexOf('\n');
-        int length = Math.Min(newline < 0 ? item.Note.Length : newline, 48);
-        if (length > 0 && char.IsHighSurrogate(item.Note[length - 1])) length--;
-        string brief = item.Note[..length] + (length < item.Note.Length ? "…" : "");
-        return VisiblePresetLabel($"{item.Name}　·　{brief}");
-    }
 
     private static void WrappedPresetText(string text)
     {

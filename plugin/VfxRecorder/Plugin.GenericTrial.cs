@@ -11,8 +11,8 @@ namespace VfxRecorder;
 // recording and the EXR/raw-data size options.
 public sealed partial class Plugin
 {
-    private sealed record GenericOutput(Guid RunId, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
-        string[] Formats, string? VideoNote);
+    private sealed record GenericOutput(Guid RunId, string Index, string Folder, int Frames, int[] Mismatch, long ImageBytes, double Seconds, string RawNote,
+        string[] Formats, string? VideoNote, bool RawKept, string? Preview, string? PreviewNote, string? Shot = null, string? Sound = null);
     private sealed class GenericTrial(Guid runId, FanProbeSession session, string[] keys, int frames, CancellationToken lifetimeToken)
     {
         internal readonly Guid RunId = runId;
@@ -22,26 +22,46 @@ public sealed partial class Plugin
         internal readonly CancellationTokenSource Stop = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
         internal readonly Stopwatch Clock = new();
         internal Task<GenericOutput> Work = null!;
-        internal volatile bool Recording, Exporting, SaveRequested;
+        internal volatile bool Recording, Writing, Exporting, SaveRequested;
+        internal TimeSpan Recorded;   // set before Writing
+        internal string WritingNote => FormattableString.Invariant($"录完了，正在写进硬盘 {(Clock.Elapsed - Recorded).TotalSeconds:0} 秒");
         internal volatile string? ProgressFile;
         internal GenericSequence.Progress? Progress;
         internal long ProgressReadTicks;
+        internal volatile ShotLog? Shot;   // M1
+        internal string EffectPath = "";
+        internal bool NeedsTarget;
     }
 
+    private const string WritingHint = "特效占的画面越大，写得越久，可能要一分钟以上。";
     private volatile GenericTrial? genericTrial;
     private volatile GenericOutput? genericOutput;
     private (Guid RunId, GenericSequence.Plan Plan)? genericPlan;
     private string genericNotice = "";
     private HashSet<string> genericChecked = [];
-    private float genericSeconds = GenericSequence.DefaultFrames / 60f;
+    private float genericSeconds
+    {
+        get => float.IsFinite(shortcutSettings.RecordSeconds) ? Math.Clamp(shortcutSettings.RecordSeconds, 1f, GenericSequence.MaxFrames / 60f) : GenericSequence.DefaultFrames / 60f;
+        set => shortcutSettings.RecordSeconds = value;
+    }
+
+    private void DrawSeconds(string label)
+    {
+        float seconds = genericSeconds;
+        if (ImGui.SliderFloat(label, ref seconds, 1f, GenericSequence.MaxFrames / 60f, "%.1f")) genericSeconds = seconds;
+        if (ImGui.IsItemDeactivatedAfterEdit()) pi.SavePluginConfig(shortcutSettings);
+    }
+
     private int genericStart, genericCancel;
+    private bool genericNotShown;   // the last take ended without the effect in it
 
     // 0.6.1: cropped EXR data windows import into AE with opaque black outside
     // the window (a black mask on the Multiply layer), so the panel always
     // writes full-frame layers. --no-crop stays the CLI default path as well.
     private GenericSequence.ExportOptions GenericExportOptions() => new(
         shortcutSettings.ExrHalf, false, shortcutSettings.ExportCoverage,
-        (GenericSequence.AfterExport)Math.Clamp(shortcutSettings.RawAfterExport, 0, 2), ChosenFormats(), shortcutSettings.FfmpegPath);
+        (GenericSequence.AfterExport)Math.Clamp(shortcutSettings.RawAfterExport, 0, 2), ChosenFormats(), shortcutSettings.FfmpegPath,
+        shortcutSettings.ExportPreview);
 
     private string[] ChosenFormats()
     {
@@ -54,14 +74,13 @@ public sealed partial class Plugin
 
     private static void StepTitle(int step, string title)
     {
-        ImGui.Separator();
-        ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.8f, 1f, 1f), $"步骤 {step} · {title}");
+        PanelLook.Section($"步骤 {step} · {title}");
     }
 
     private bool DrawGenericTrial()
     {
         if (genericTrial is not { } trial) return false;
-        StepTitle(trial.Exporting ? 5 : 4, trial.Exporting ? "导出" : "录制");
+        StepTitle(trial.Exporting ? 4 : 3, trial.Exporting ? "导出" : "录制");
         if (trial.Exporting)
         {
             if (trial.ProgressFile is { } file && Environment.TickCount64 - trial.ProgressReadTicks > 250)
@@ -74,6 +93,7 @@ public sealed partial class Plugin
             {
                 "export" => "正在整理图层并编码",
                 "video" => "正在核对视频",
+                "preview" => "正在生成预览图",
                 "compress" => "正在无损压缩原始数据",
                 "verify" => "正在逐帧核对压缩结果",
                 _ => "正在准备导出",
@@ -83,7 +103,8 @@ public sealed partial class Plugin
             WrappedPresetText($"{phase}……录制已结束，可以移动镜头。");
             return true;
         }
-        if (trial.Recording)
+        if (trial.Writing) WrappedPresetText($"{trial.WritingNote}。{WritingHint}录制已结束，可以移动镜头。");
+        else if (trial.Recording)
         {
             float limit = trial.Frames / 60f, elapsed = (float)trial.Clock.Elapsed.TotalSeconds;
             ImGui.ProgressBar(Math.Clamp(elapsed / limit, 0, 1), new System.Numerics.Vector2(-1, 0),
@@ -91,8 +112,11 @@ public sealed partial class Plugin
             WrappedPresetText(trial.SaveRequested ? "正在停止并保存……" : "正在录制。播放特效，录够后点「停止并保存」；到达最长秒数会自动停止。");
         }
         else WrappedPresetText("正在向采集扩展发送录制请求……");
-        if (trial.Recording && !trial.SaveRequested && ImGui.Button("停止并保存")) trial.SaveRequested = true;
-        ImGui.SameLine();
+        if (!trial.Writing)
+        {
+            if (trial.Recording && !trial.SaveRequested && PanelLook.Primary("停止并保存")) trial.SaveRequested = true;
+            ImGui.SameLine();
+        }
         if (ImGui.Button("取消录制")) Interlocked.Exchange(ref genericCancel, 1);
         return true;
     }
@@ -111,66 +135,183 @@ public sealed partial class Plugin
             {
                 genericPlan = null;
                 if (genericNotice.Length == 0) genericNotice = ShortBurstFailure(e);
-                StepTitle(3, "选择要录的绘制");
+                StepTitle(2, "选择要录的绘制");
                 WrappedPresetText(genericNotice);
                 return;
             }
             plan = genericPlan.Value;
         }
         var candidates = plan.Plan.Keys;
-        StepTitle(3, $"选择要录的绘制（已选 {genericChecked.Count} / 候选 {candidates.Length}）");
+        StepTitle(2, $"选择要录的绘制（已选 {genericChecked.Count} / {GenericSequence.MaxKeys}；{plan.Plan.CountText}）");
         WrappedPresetText("默认勾选所有完整混合的绘制，包括只在 1 张样本里出现的短暂部分。在实际场景中测试时，若其中混入了别的特效（例如他人技能），请取消勾选。" +
-            "不混合或只写部分颜色通道的多半是特效灯光重新照亮的场景，默认不勾，勾上会把原地面带进图层。最多 16 个。");
-        if (ImGui.TreeNode($"查看或修改候选（已选 {genericChecked.Count}）###genericKeys"))
+            "不混合或只写部分颜色通道的多半是特效灯光重新照亮的场景，默认不勾，勾上会把原地面带进图层。勾得越多，录制时显卡负担越重。");
+        if (plan.Plan.DefaultOverflowNotice is { } overflow) WrappedPresetText(overflow);
+        if (plan.Plan.LightNotice is { } lights) WrappedPresetText(lights);
+        if (ImGui.TreeNode($"查看或修改全部 {candidates.Length} 组候选（已选 {genericChecked.Count}）###genericKeys"))
         {
-            foreach (var key in candidates)
+            // 0.7.1: every candidate is listed; long lists scroll inside the panel.
+            bool scroll = candidates.Length > 20;
+            if (scroll) ImGui.BeginChild("##genericKeyList", new System.Numerics.Vector2(-1, ImGui.GetTextLineHeightWithSpacing() * 16), true, ImGuiWindowFlags.None);
+            foreach (var (title, group) in new[]
             {
-                bool on = genericChecked.Contains(key.Key);
-                ImGui.BeginDisabled(!on && genericChecked.Count >= GenericSequence.MaxKeys);
-                if (ImGui.Checkbox(key.Label + "###" + key.Key, ref on))
+                ("完整混合（默认勾选）", candidates.Where(k => k.Default).ToArray()),
+                ("其他（不混合或只写部分通道，默认不勾）", candidates.Where(k => !k.Default).ToArray()),
+            })
+            {
+                if (group.Length == 0) continue;
+                ImGui.TextDisabled($"{title}：{group.Length} 组");
+                foreach (var key in group)
                 {
-                    if (on) genericChecked.Add(key.Key); else genericChecked.Remove(key.Key);
+                    bool on = genericChecked.Contains(key.Key);
+                    ImGui.BeginDisabled(key.Light || !on && genericChecked.Count >= GenericSequence.MaxKeys);
+                    if (ImGui.Checkbox(key.Label + "###" + key.Key, ref on))
+                    {
+                        if (on) genericChecked.Add(key.Key); else genericChecked.Remove(key.Key);
+                    }
+                    ImGui.EndDisabled();
                 }
-                ImGui.EndDisabled();
             }
+            if (scroll) ImGui.EndChild();
             if (ImGui.SmallButton("恢复默认勾选")) genericChecked = plan.Plan.Defaults().ToHashSet();
             ImGui.TreePop();
         }
 
-        StepTitle(4, "录制");
+        StepTitle(3, "录制");
         ImGui.SetNextItemWidth(160);
-        ImGui.SliderFloat("最长秒数", ref genericSeconds, 1f, GenericSequence.MaxFrames / 60f, "%.1f");
+        DrawSeconds("最长秒数");
         if (MemoryWarning() is { } warning) WrappedPresetText(warning);
         string[] keys = candidates.Where(k => genericChecked.Contains(k.Key)).Select(k => k.Key).ToArray();
         if (genericNotice.Length > 0) WrappedPresetText(genericNotice);
+        DrawLabWarning();
         ImGui.BeginDisabled(keys.Length == 0 || !CanBegin());
-        if (ImGui.Button($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
+        if (PanelLook.Primary($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
         ImGui.EndDisabled();
-        DrawExportOptions();
+        ImGui.SameLine();
+        DrawPlayOnRecord();
+        if (shortcutSettings.PlayOnRecord && !CanPlay && editorSeen) ImGui.TextDisabled("现在不能自动播放：录制开始后请自己播放。");
+        DrawExportSummary();
+        ImGui.TextDisabled(ShortcutSummary());
 
         if (genericOutput is { } output && output.RunId == receipt.RunId)
         {
-            StepTitle(5, "导出完成");
-            string check = output.Mismatch.Length == 0 ? "灰底自检全部通过。"
-                : $"灰底自检有 {output.Mismatch.Length} 帧不符合相乘 + 相加模型（见 sequence.json 的 affineMismatchSourceFrames）。";
-            string size = output.ImageBytes > 0 ? $"共 {GenericSequence.Megabytes(output.ImageBytes)}，" : "";
-            string formats = string.Join("、", output.Formats.Select(GenericSequence.FormatName));
-            WrappedPresetText($"已导出 {output.Frames} 帧相乘、相加图层（{formats}），{size}用时 {output.Seconds:0} 秒。{check}{output.RawNote}");
-            if (output.VideoNote is { Length: > 0 } note) WrappedPresetText(note);
-            WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。" +
-                "其他剪辑软件：把 03-video 里的 multiply 设为「正片叠底」、add 设为「相加」叠在画面上（见导入说明.txt）。");
-            if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
-            ImGui.SameLine();
-            if (ImGui.SmallButton("复制导入脚本路径")) ImGui.SetClipboardText(Path.Combine(output.Folder, GenericSequence.Importer));
+            StepTitle(4, "导出完成");
+            DrawOutput(output);
         }
+    }
+
+    private void DrawPlayOnRecord()
+    {
+        bool playOnRecord = shortcutSettings.PlayOnRecord;
+        if (ImGui.Checkbox("开始录制后自动播放一次", ref playOnRecord))
+        {
+            shortcutSettings.PlayOnRecord = playOnRecord;
+            pi.SavePluginConfig(shortcutSettings);
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("录制真正开始时，按上面选的播放位置播放一次，开头不会漏掉。\n已经在循环播放时不再另放。用快捷键开始也一样。");
+    }
+
+    private void DrawOutput(GenericOutput output)
+    {
+        string check = output.Mismatch.Length == 0 ? "灰底自检全部通过。"
+            : $"灰底自检有 {output.Mismatch.Length} 帧不符合相乘 + 相加模型（见 sequence.json 的 affineMismatchSourceFrames）。";
+        string size = output.ImageBytes > 0 ? $"共 {GenericSequence.Megabytes(output.ImageBytes)}，" : "";
+        string formats = string.Join("、", output.Formats.Select(GenericSequence.FormatName));
+        WrappedPresetText($"已导出 {output.Frames} 帧相乘、相加图层（{formats}），{size}用时 {output.Seconds:0} 秒。{check}{output.RawNote}");
+        if (output.VideoNote is { Length: > 0 } note) WrappedPresetText(note);
+        WrappedPresetText("素材：" + Path.GetFileName(output.Folder));
+        if (output.Preview is { } picture) DrawPreviewPicture(picture);
+        if (output.PreviewNote is { Length: > 0 } previewNote) WrappedPresetText(previewNote);
+        if (output.Shot is { Length: > 0 } shot) WrappedPresetText("拍摄记录：" + shot);
+        if (output.Sound is { Length: > 0 } sound) WrappedPresetText("音效：" + sound);
+        WrappedPresetText($"下一步：在 AE 中选「文件 › 脚本 › 运行脚本文件」，运行导出目录里的「{GenericSequence.Importer}」。" +
+            "其他剪辑软件：把 03-video 里的 multiply 设为「正片叠底」、add 设为「相加」叠在画面上（见导入说明.txt）。");
+        if (ImGui.SmallButton("打开 AE 素材目录")) OpenDirectory(output.Folder);
+        ImGui.SameLine();
+        if (ImGui.SmallButton("复制导入脚本路径")) ImGui.SetClipboardText(Path.Combine(output.Folder, GenericSequence.Importer));
+        ImGui.SameLine();
+        if (ImGui.SmallButton("在素材库中查看")) ShowInLibrary(output.Folder);
+        if (output.RawKept || stillFolder == output.Folder)
+        {
+            ImGui.SameLine();
+            DrawStillButton(output.Index, output.Folder, "Latest");
+            DrawStill(output.Folder);
+        }
+    }
+
+    private void DrawPreviewPicture(string file)
+    {
+        if (reviewTextures.GetFromFile(file).TryGetWrap(out var texture, out var error))
+        {
+            float scale = Math.Min(Math.Min(ImGui.GetContentRegionAvail().X, 240f) / texture.Width, 160f / texture.Height);
+            ImGui.Image(texture.Handle, new System.Numerics.Vector2(texture.Width * scale, texture.Height * scale));
+        }
+        else if (error != null) ImGui.TextDisabled("无法显示预览图，可在素材目录里打开。");
     }
 
     private Task<GenericSequence.FfmpegInfo>? ffmpegCheck;
     private string ffmpegNotice = "";
 
+    // Same-frame reference (0.8.0-dev), read by all three manual recorders. Shown in the export
+    // settings of generic recordings and above the record button of the blue fan and the tower,
+    // whose own export has none of the other settings. The caller saves when this returns true.
+    private bool DrawReferenceOptions()
+    {
+        bool changed = false;
+        bool reference = shortcutSettings.ReferenceCapture;
+        if (ImGui.Checkbox("诊断：同时保存核对用参考画面（手动和批量都存，每条多占约 190 MB）", ref reference))
+        {
+            shortcutSettings.ReferenceCapture = reference;
+            FanSequenceBridge.ReferenceRequested = reference;
+            changed = true;
+        }
+        if (reference)
+        {
+            ImGui.Indent();
+            WrappedPresetText("只用来核对录得准不准，导出素材用不到，平时可以关掉。");
+            bool stage = shortcutSettings.ReferenceStageDiagnostic;
+            if (ImGui.Checkbox("诊断：另存实验性阶段窗口", ref stage))
+            {
+                shortcutSettings.ReferenceStageDiagnostic = stage;
+                FanSequenceBridge.StageRequested = stage;
+                changed = true;
+            }
+            if (stage) WrappedPresetText("阶段窗口含场景绘制，不代表特效录全；文件更大。");
+            bool continuous = shortcutSettings.ReferenceContinuousDiagnostic;
+            if (ImGui.Checkbox("诊断：参考逐帧尝试", ref continuous))
+            {
+                shortcutSettings.ReferenceContinuousDiagnostic = continuous;
+                FanSequenceBridge.ContinuousRequested = continuous;
+                changed = true;
+            }
+            if (continuous) WrappedPresetText("只适合几秒的短段，用来找一闪而过的辉光；预算不足时会出现缺口。");
+            else
+                WrappedPresetText("参考按时间抽样：开头最多连续保留约 0.5 秒（实际长度受参考预算影响），之后按间隔抽样；两次参考之间的变化无法核对。");
+            ImGui.Unindent();
+        }
+        return changed;
+    }
+
+    private long labCheckTicks = long.MinValue;
+    private Task? labCheck;
+
+    // Next to the record buttons of all three recorders. The ready marker is read in the
+    // background every few seconds, so the warning is there before the first recording.
+    private void DrawLabWarning()
+    {
+        long now = Environment.TickCount64;
+        if (labCheck is not { IsCompleted: false } && client.IsLoggedIn && !IsBusy() && now - 5000 > labCheckTicks)
+        {
+            labCheckTicks = now;
+            labCheck = Task.Run(FanSequenceBridge.RefreshTestFaults);
+        }
+        if (FanSequenceBridge.TestFaultsActive)
+            ImGui.TextColored(Attention,
+                "注意：采集扩展启用了实验室测试设置。\n这时录到的素材和参考不是正常录制，请勿用于成品。");
+    }
+
     private void DrawExportOptions()
     {
-        if (!ImGui.TreeNode("导出设置###genericExport")) return;
         bool changed = false;
         bool h264 = shortcutSettings.ExportH264, prores = shortcutSettings.ExportProRes, exr = shortcutSettings.ExportExr;
         bool half = shortcutSettings.ExrHalf, coverage = shortcutSettings.ExportCoverage;
@@ -184,6 +325,18 @@ public sealed partial class Plugin
             ImGui.Indent();
             changed |= ImGui.Checkbox("半精度 EXR（体积约为 32 位的 1/3，相乘层误差约 1/4000）", ref half);
             ImGui.Unindent();
+        }
+        bool preview = shortcutSettings.ExportPreview;
+        if (ImGui.Checkbox("生成预览图（最亮一帧的透明 PNG，多用几秒）", ref preview))
+        {
+            shortcutSettings.ExportPreview = preview;
+            changed = true;
+        }
+        bool sound = shortcutSettings.ExportSound;
+        if (ImGui.Checkbox("附带音效（从游戏文件里读出这个特效的声音，存成 WAV）", ref sound))
+        {
+            shortcutSettings.ExportSound = sound;
+            changed = true;
         }
         changed |= ImGui.Checkbox("另存遮挡预览 PNG（coverage，仅查看用）", ref coverage);
         if (h264 || prores) DrawFfmpegSetting();
@@ -204,7 +357,6 @@ public sealed partial class Plugin
             shortcutSettings.RawAfterExport = raw;
             pi.SavePluginConfig(shortcutSettings);
         }
-        ImGui.TreePop();
     }
 
     private void DrawFfmpegSetting()
@@ -215,108 +367,75 @@ public sealed partial class Plugin
         {
             shortcutSettings.FfmpegPath = path;
             pi.SavePluginConfig(shortcutSettings);
-            ffmpegNotice = "";
+            (ffmpegNotice, ffmpegFound) = ("", null);
         }
         ImGui.SameLine();
         ImGui.BeginDisabled(ffmpegCheck is { IsCompleted: false });
         if (ImGui.SmallButton("检测"))
         {
-            var assembly = pi.AssemblyLocation;
-            string? chosen = shortcutSettings.FfmpegPath;
             ffmpegNotice = "正在检测……";
-            ffmpegCheck = Task.Run(() => GenericSequence.FindFfmpegAsync(assembly, chosen, lifetime.Token));
+            AskForFfmpeg();
         }
         ImGui.EndDisabled();
+        if (ffmpegNotice.Length > 0) WrappedPresetText(ffmpegNotice);
+        else WrappedPresetText("找不到 ffmpeg 时会跳过视频，改为导出 EXR。");
+    }
+
+    private bool ffmpegAsked;
+    private bool? ffmpegFound;
+
+    private void AskForFfmpeg()
+    {
+        ffmpegAsked = true;
+        var assembly = pi.AssemblyLocation;
+        string? chosen = shortcutSettings.FfmpegPath;
+        ffmpegCheck = Task.Run(() => GenericSequence.FindFfmpegAsync(assembly, chosen, lifetime.Token));
+    }
+
+    private void PollFfmpeg()
+    {
         if (ffmpegCheck is { IsCompleted: true } done)
         {
             try
             {
                 var info = done.GetAwaiter().GetResult();
+                ffmpegFound = info.Path != null;
                 ffmpegNotice = info.Path is { } found ? $"将使用：{found}（{info.Version}）" : info.Error ?? "没有找到 ffmpeg。";
             }
-            catch (Exception e) { ffmpegNotice = ShortBurstFailure(e); }
+            catch (Exception e) { (ffmpegNotice, ffmpegFound) = (ShortBurstFailure(e), null); }
             ffmpegCheck = null;
         }
-        if (ffmpegNotice.Length > 0) WrappedPresetText(ffmpegNotice);
-        else WrappedPresetText("找不到 ffmpeg 时会跳过视频，改为导出 EXR。");
     }
 
     private Task<GenericSequence.ExportEntry[]>? reexportScan;
     private GenericSequence.ExportEntry[] reexportEntries = [];
     private Task<string>? reexportTask;
     private GenericSequence.ExportEntry? reexportRunning;
-    private string? reexportConfirm;
+    private (string Folder, string[] Formats)? reexportConfirm;   // what the question was about
+    private string[] reexportFormats = [];
     private string reexportNotice = "";
     private GenericSequence.Progress? reexportProgress;
     private long reexportReadTicks;
+    private Task<GenericSequence.ExportEntry>? verifyTask;
+    private string? verifyFolder;
 
-    // 0.7: export the currently selected formats again from the raw data of earlier recordings.
-    private void DrawReexport()
+    private void ScanExports()
     {
-        ImGui.Separator();
-        ImGui.TextUnformatted("重新导出旧录制");
-        if (reexportTask is { } task)
-        {
-            if (!task.IsCompleted)
-            {
-                if (reexportRunning is { } running && Environment.TickCount64 - reexportReadTicks > 250)
-                {
-                    reexportReadTicks = Environment.TickCount64;
-                    reexportProgress = GenericSequence.ReadProgress(GenericSequence.ReexportProgressPath(running)) ?? reexportProgress;
-                }
-                var p = reexportProgress;
-                ImGui.ProgressBar(p is { Total: > 0 } ? Math.Clamp(p.Done / (float)p.Total, 0, 1) : 0, new System.Numerics.Vector2(-1, 0),
-                    p is { Total: > 0 } ? $"{p.Done}/{p.Total}" : "");
-                WrappedPresetText($"正在重新导出 {reexportRunning?.Name}……");
-                return;
-            }
-            try
-            {
-                reexportNotice = task.GetAwaiter().GetResult();
-                reexportScan = null; // rescan to show the new formats
-                reexportEntries = [];
-            }
-            catch (GenericSequence.FormatsExistException e) { reexportNotice = e.Message; reexportConfirm = reexportRunning?.Folder; }
-            catch (Exception e) { reexportNotice = lifetime.IsCancellationRequested ? "" : "重新导出未完成。" + ShortBurstFailure(e); }
-            reexportTask = null;
-            reexportProgress = null;
-        }
-        string[] formats = ChosenFormats();
-        WrappedPresetText($"用原始数据为以前的通用录制补充导出：{string.Join("、", formats.Select(GenericSequence.FormatName))}" +
-            "（在上方「导出设置」中选择格式）。新文件放进原导出目录，已有的格式不会被覆盖，除非确认。");
-        if (reexportNotice.Length > 0) WrappedPresetText(reexportNotice);
-        bool busy = IsBusy() || genericTrial != null || compactTask != null;
-        ImGui.BeginDisabled(busy || reexportScan is { IsCompleted: false });
-        if (ImGui.SmallButton(reexportEntries.Length == 0 ? "列出以前的录制" : "刷新列表"))
+        EndRemoval();   // the ticks were for what was listed then
+        // Without the capture add-on there is no capture folder. An exception here would
+        // end this plugin's drawing until it is reloaded (S9).
+        if (CaptureFolder(out string folder, out string problem))
         {
             var assembly = pi.AssemblyLocation;
-            string folder = FanSequenceBridge.CurrentSession().Directory;
-            reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token));
+            string library = shortcutSettings.LibraryFolder;
+            libraryAway = library.Length > 0 && !Directory.Exists(library);
+            reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token, library));
         }
-        ImGui.EndDisabled();
-        if (reexportScan is { IsCompleted: true } scan && reexportEntries.Length == 0)
-        {
-            try { reexportEntries = scan.GetAwaiter().GetResult(); if (reexportEntries.Length == 0) reexportNotice = "采集目录里没有通用录制的导出。"; }
-            catch (Exception e) { reexportNotice = ShortBurstFailure(e); reexportScan = null; }
-        }
-        ImGui.BeginDisabled(busy);
-        foreach (var entry in reexportEntries.Take(30))
-        {
-            string have = entry.Formats.Length > 0 ? string.Join("、", entry.Formats.Select(GenericSequence.FormatName)) : "无完整格式";
-            ImGui.TextUnformatted($"{entry.Name} · {entry.Frames} 帧 · 已有：{have} · {entry.RawText}");
-            if (!entry.CanExport) continue;
-            ImGui.SameLine();
-            bool confirm = reexportConfirm == entry.Folder;
-            if (ImGui.SmallButton((confirm ? "确认覆盖并导出" : "导出所选格式") + "###re" + entry.Folder))
-                StartReexport(entry, formats, overwrite: confirm);
-            if (confirm)
-            {
-                ImGui.SameLine();
-                if (ImGui.SmallButton("取消###reCancel" + entry.Folder)) { reexportConfirm = null; reexportNotice = ""; }
-            }
-        }
-        ImGui.EndDisabled();
+        else reexportNotice = problem;
     }
+
+    private bool LatestOutputShown => genericOutput is { } output && pickedPreset?.Path is { } path && verificationTarget is { Last: { } last } target &&
+        target.Path == path && last.RunId == output.RunId && verificationRun == null && genericTrial == null;
 
     private void StartReexport(GenericSequence.ExportEntry entry, string[] formats, bool overwrite)
     {
@@ -325,7 +444,7 @@ public sealed partial class Plugin
         string? ffmpeg = shortcutSettings.FfmpegPath;
         reexportConfirm = null;
         reexportNotice = "";
-        reexportRunning = entry;
+        (reexportRunning, reexportFormats) = (entry, formats);
         reexportProgress = null;
         reexportTask = Task.Run(() => GenericSequence.ReexportAsync(assembly, entry, formats, half, ffmpeg, overwrite, lifetime.Token));
     }
@@ -361,77 +480,27 @@ public sealed partial class Plugin
     private static string GenericFailure(Exception e)
     {
         string message = ShortBurstFailure(e);
+        // The GPU fell behind the redraws: the extension stops instead of saving a take with holes (M2g).
+        if (message.Contains("operation_staging_queue_exhausted", StringComparison.Ordinal))
+            return "显卡来不及处理，录制中途停下了，这次没有录成。请少勾几组绘制，或把画面拉远、让特效在画面里小一点，再录一次。";
         return message.Contains("operation_insufficient_memory_reserve", StringComparison.Ordinal)
             ? "可用内存不足，采集扩展没有开始录制。请关闭 After Effects 等占用大量内存的程序后再录。"
             : message;
     }
 
-    private Task<string>? compactTask;
-    private string compactNotice = "";
-    private bool compactConfirm;
-    private string? compactFolder;
-    private GenericSequence.Progress? compactProgress;
-    private long compactReadTicks;
-
-    // 0.6: archive raw frames of recordings made before 0.6 (lossless, resumable, reversible).
-    private void DrawCompactRecordings()
+    private static bool CaptureFolder(out string folder, out string problem)
     {
-        ImGui.Separator();
-        ImGui.TextUnformatted("整理旧录制");
-        if (compactTask is { } task)
-        {
-            if (!task.IsCompleted)
-            {
-                if (compactFolder is { } folder && Environment.TickCount64 - compactReadTicks > 250)
-                {
-                    compactReadTicks = Environment.TickCount64;
-                    compactProgress = GenericSequence.ReadProgress(GenericSequence.CompactProgressPath(folder)) ?? compactProgress;
-                }
-                var p = compactProgress;
-                ImGui.ProgressBar(p is { Total: > 0 } ? Math.Clamp(p.Done / (float)p.Total, 0, 1) : 0, new System.Numerics.Vector2(-1, 0),
-                    p is { Total: > 0 } ? $"录制 {p.Phase.Split(' ')[0]} · {p.Done}/{p.Total}" : "");
-                WrappedPresetText("正在无损压缩旧录制的原始数据。可以中途关闭游戏，下次会从中断处继续，不会丢失数据。");
-                return;
-            }
-        }
-        WrappedPresetText("把采集目录里已有录制的原始帧无损压缩（约为原来的 30%），之后仍可重新导出。" +
-            "每次录制先完整写入并逐帧核对，通过后才删除原文件；中途中断不会丢数据。");
-        if (compactNotice.Length > 0) WrappedPresetText(compactNotice);
-        ImGui.BeginDisabled(IsBusy());
-        if (!compactConfirm)
-        {
-            if (ImGui.SmallButton("压缩旧录制的原始数据……")) compactConfirm = true;
-        }
-        else
-        {
-            if (ImGui.SmallButton("确认开始压缩"))
-            {
-                compactConfirm = false;
-                compactNotice = "";
-                var folder = FanSequenceBridge.CurrentSession().Directory;
-                compactFolder = folder;
-                var assembly = pi.AssemblyLocation;
-                compactTask = Task.Run(() => GenericSequence.CompactFolderAsync(assembly, folder, lifetime.Token));
-            }
-            ImGui.SameLine();
-            if (ImGui.SmallButton("取消")) compactConfirm = false;
-        }
-        ImGui.EndDisabled();
+        try { (folder, problem) = (FanSequenceBridge.CurrentSession().Directory, ""); return true; }
+        catch (Exception e) { (folder, problem) = ("", ShortBurstFailure(e)); return false; }
     }
+
+    // Folder work that must not overlap a recording or another export (S8, astra I05).
+    private bool FolderWorkBusy => soundTask is { IsCompleted: false } || reexportTask is { IsCompleted: false } || verifyTask is { IsCompleted: false } ||
+        compactTask is { IsCompleted: false };
 
     private bool UpdateGenericTrial()
     {
-        if (compactTask is { IsCompleted: true } compacted)
-        {
-            try { compactNotice = compacted.GetAwaiter().GetResult(); }
-            catch (Exception e)
-            {
-                compactNotice = lifetime.IsCancellationRequested ? "" : ShortBurstFailure(e);
-                if (!lifetime.IsCancellationRequested) log.Warning(e, "Raw compaction failed");
-            }
-            compactTask = null;
-            compactProgress = null;
-        }
+        FinishFolderWork();
         if (genericTrial is { } trial)
         {
             if (Interlocked.Exchange(ref genericCancel, 0) != 0 && !trial.Stop.IsCancellationRequested) trial.Stop.Cancel();
@@ -440,6 +509,11 @@ public sealed partial class Plugin
             {
                 genericOutput = trial.Work.GetAwaiter().GetResult();
                 genericNotice = "";
+            }
+            catch (GenericSequence.NotShownException e)
+            {
+                genericNotShown = true;
+                genericNotice = e.Message;
             }
             catch (Exception e)
             {
@@ -453,30 +527,52 @@ public sealed partial class Plugin
         if (Interlocked.Exchange(ref genericStart, 0) == 0) return false;
         try
         {
+            // The request is checked again where it is carried out: the preset, plan
+            // or panel state may have changed since the key press (S8, astra I04).
+            if (GenericStartProblem(BatchActive) is { } problem) throw new InvalidOperationException(problem);
             var target = verificationTarget ?? throw new InvalidOperationException("请先完成一次验证。");
             var receipt = target.Last ?? throw new InvalidOperationException("请先完成一次验证。");
-            if (genericPlan is not { } plan || plan.RunId != receipt.RunId || !CanBegin())
+            if (genericPlan is not { } plan || plan.RunId != receipt.RunId)
                 throw new InvalidOperationException("验证结果已变化，请重新打开预设。");
             if (FanSequenceBridge.CurrentSession() != target.Session)
-                throw new InvalidOperationException("当前游戏进程或采集目录已改变，请在本次登录中重新验证。");
+                throw new InvalidOperationException("当前游戏进程或采集目录已改变，请在本次游戏启动后重新验证。");
             string[] keys = plan.Plan.Keys.Where(k => genericChecked.Contains(k.Key)).Select(k => k.Key)
                 .Take(GenericSequence.MaxKeys).ToArray();
             if (keys.Length == 0) throw new InvalidOperationException("请至少勾选一个候选标识。");
             int frames = Math.Clamp((int)MathF.Round(genericSeconds * 60), 2, GenericSequence.MaxFrames);
             var next = new GenericTrial(receipt.RunId, target.Session, keys, frames, lifetime.Token);
+            var preset = pickedPreset!;   // checked by GenericStartProblem: the plan belongs to it
             var assembly = pi.AssemblyLocation;
             var options = GenericExportOptions();
+            bool withSound = shortcutSettings.ExportSound;
+            string library = RecordingLabel.LibraryFolder(next.Session.Directory, shortcutSettings.LibraryFolder);
+            // S10: decided now; played on the framework thread once the add-on has the request.
+            PlayRequest? play = (shortcutSettings.PlayOnRecord || BatchActive) && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset), ScaleFor(preset), preset.Parts) : null;
+            next.EffectPath = preset.Path;
+            next.NeedsTarget = SpawnFor(preset) is PresetSpawn.Target or PresetSpawn.Link;
+            next.Shot = BeginShot(preset, target.AssetSha256, target.GameBuild);
             next.Work = Task.Run(async () =>
             {
+                RecordingLabel.RequireWritable(library);
+                var label = RecordingLabel.Create(library, preset, target.GameBuild, DateTimeOffset.Now);
                 var take = await GenericSequence.RecordAsync(next.Session, next.Keys, next.Frames, next.Stop.Token,
-                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; }).ConfigureAwait(false);
+                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = new(play, next); },
+                    () => { next.Recorded = next.Clock.Elapsed; next.Writing = true; }, label).ConfigureAwait(false);
+                GenericSequence.RequireShown(take);
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;
+                try { next.Shot?.Write(take.Index, take.Request.Token); }
+                catch (Exception error) { log.Warning(error, "Could not save how the take was shot"); }
                 var result = await GenericSequence.ExportAsync(assembly, take, options, next.Stop.Token).ConfigureAwait(false);
-                return new GenericOutput(next.RunId, result.Folder, take.Frames, take.AffineMismatchFrames,
-                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote);
+                string? sound = withSound ? AddSounds(result.Folder, preset, next.Stop.Token) : null;
+                // What this export actually left, not what the setting says now (S8, astra I05).
+                bool rawKept = File.Exists(take.Index) && !File.Exists(take.Index + ".raw-deleted.json");
+                return new GenericOutput(next.RunId, take.Index, result.Folder, take.Frames, take.AffineMismatchFrames,
+                    result.ImageBytes, result.Seconds, result.RawNote, result.Formats, result.VideoNote, rawKept, result.Preview, result.PreviewNote, result.Shot, sound);
             });
             genericNotice = "";
+            genericNotShown = false;
+            Interlocked.Exchange(ref genericCancel, 0);   // meant for an earlier take
             genericTrial = next;
             return true;
         }

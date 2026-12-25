@@ -4,7 +4,6 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
-using Dalamud.Plugin.Ipc.Exceptions;
 using Dalamud.Plugin.Services;
 using RoundTableStudio;
 
@@ -19,9 +18,13 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly IFramework framework;
     private readonly IPluginLog log;
     private readonly IDataManager presetData;
+    private readonly ITargetManager targets;
     private readonly ICallGateProvider<bool> busyProvider;
     private readonly ICallGateProvider<bool> sceneProvider;
     private readonly ICallGateSubscriber<bool> studioTransition;
+    private readonly ICallGateSubscriber<(bool On, System.Numerics.Vector3 Place)> studioFreeCamera;
+    private readonly ICallGateSubscriber<System.Numerics.Vector3, bool> studioMoveCamera;
+    private readonly ICallGateSubscriber<float, bool> studioCharacterHeight;
     private readonly CancellationTokenSource lifetime = new();
     private bool open;
     private bool selectTower;
@@ -59,7 +62,7 @@ public sealed partial class Plugin : IDalamudPlugin
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IClientState client, ICondition condition,
         IFramework framework, IPluginLog log, IKeyState keys, ITextureProvider textures, IDataManager presetData,
-        IGameGui gameGui, IObjectTable objects)
+        IGameGui gameGui, IObjectTable objects, ITargetManager targets, ISigScanner scanner, IGameInteropProvider interop)
     {
         this.pi = pi;
         this.commands = commands;
@@ -70,21 +73,30 @@ public sealed partial class Plugin : IDalamudPlugin
         this.presetData = presetData;
         verificationGameGui = gameGui;
         verificationObjects = objects;
+        this.targets = targets;
         InitializePresets();
         this.keys = keys;
         this.reviewTextures = textures;
         shortcutSettings = pi.GetPluginConfig() as RecorderShortcutSettings ?? new RecorderShortcutSettings();
+        PrepareOwnPlayback(scanner, interop);
+        FanSequenceBridge.ReferenceRequested = shortcutSettings.ReferenceCapture;
+        FanSequenceBridge.StageRequested = shortcutSettings.ReferenceStageDiagnostic;
+        FanSequenceBridge.ContinuousRequested = shortcutSettings.ReferenceContinuousDiagnostic;
         studioTransition = pi.GetIpcSubscriber<bool>("RoundTableStudio.IsTransitioning");
+        studioFreeCamera = pi.GetIpcSubscriber<(bool, System.Numerics.Vector3)>("RoundTableStudio.FreeCamera");
+        studioMoveCamera = pi.GetIpcSubscriber<System.Numerics.Vector3, bool>("RoundTableStudio.MoveFreeCamera");
+        studioCharacterHeight = pi.GetIpcSubscriber<float, bool>("RoundTableStudio.SetCharacterHeight");
         busyProvider = pi.GetIpcProvider<bool>("VfxRecorder.IsBusy");
         busyProvider.RegisterFunc(IsBusy);
         sceneProvider = pi.GetIpcProvider<bool>("VfxRecorder.IsUsingScene");
         sceneProvider.RegisterFunc(IsUsingScene);
         commands.AddHandler("/vfxrec", new CommandInfo((_, args) => HandleCommand(args))
         {
-            HelpMessage = "打开特效录制面板。start [fan|tower] 手动开始，stop 停止并保存，toggle 切换录制。"
+            HelpMessage = "打开特效录制面板。start 用已验证的绘制开始录制，stop 停止并保存，toggle 切换录制。"
         });
         pi.UiBuilder.Draw += Draw;
         pi.UiBuilder.OpenMainUi += Show;
+        RegisterStandin();
         framework.Update += Update;
     }
 
@@ -93,41 +105,75 @@ public sealed partial class Plugin : IDalamudPlugin
     private static readonly string DisplayVersion =
         typeof(Plugin).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "";
 
-    private bool IsBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null;
+    // A batch is busy between its steps too; the steps themselves ask for WorkBusy (R3).
+    private bool IsBusy() => WorkBusy() || BatchActive;
 
-    private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene;
+    private bool WorkBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null || StillBusy ||
+        FolderWorkBusy;
 
+    private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene || batch is { NeedsScene: true };
+
+    // Absent (not installed, or too old for this question) means free. A studio that is there but
+    // cannot answer counts as busy: it may be moving the character right now (S9).
+    private string? StudioFault { get; set; }
     private bool StudioTransitioning()
     {
-        if (!studioTransition.HasFunction) return false;
-        try { return studioTransition.InvokeFunc(); }
-        catch (IpcNotReadyError) { return false; }
+        if (!studioTransition.HasFunction) { StudioFault = null; return false; }
+        try
+        {
+            bool moving = studioTransition.InvokeFunc();
+            StudioFault = null;
+            return moving;
+        }
+        catch (Exception e)
+        {
+            if (StudioFault == null) log.Warning(e, "The studio plugin did not answer");
+            StudioFault = "绿幕插件没有正常响应，为避免录到切换中的画面，暂不开始录制。请稍后再试，或在插件列表里重新加载绿幕。";
+            return true;
+        }
     }
 
-    private bool CanBegin() => !IsBusy() && client.IsLoggedIn &&
+    private bool CanBegin() => !IsBusy() && SceneReady();
+
+    private bool SceneReady() => client.IsLoggedIn &&
         !condition[ConditionFlag.BetweenAreas] && !condition[ConditionFlag.BetweenAreas51] && !StudioTransitioning();
 
     private void Draw()
     {
-        PollShortcut();
+        NoteTyping();
+        NoteViewport();
         savedDialogs.Draw();
         if (!open) return;
-        ImGui.SetNextWindowSize(new System.Numerics.Vector2(560, 520), ImGuiCond.FirstUseEver);
+        PanelLook.Push();
+        try { DrawWindow(); }
+        finally { PanelLook.Pop(); }
+    }
+
+    private void DrawWindow()
+    {
+        ImGui.SetNextWindowSize(new System.Numerics.Vector2(620, 720), ImGuiCond.FirstUseEver);
         bool visible = ImGui.Begin($"VFX Recorder {DisplayVersion} / 特效录制###VfxRecorderMain", ref open);
-        if (visible)
+        // S10: recording, and the library of what was recorded.
+        bool tabs = visible && ImGui.BeginTabBar("###vfxRecorderTabs");
+        if (visible) CheckNeeds();
+        bool toRecord = selectRecordTab;
+        selectRecordTab = false;
+        if (tabs && ImGui.BeginTabItem("录制###recordTab", toRecord ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
         {
-            ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.8f, 1f, 1f), "步骤 1 · 选择特效");
-            ImGui.BeginDisabled(IsBusy());
-            DrawPresetPicker();
-            ImGui.EndDisabled();
-            if (pickedPreset is { CaptureKind: PresetCaptureKind.Unverified } candidate) DrawPresetVerification(candidate);
-            // 0.6: the blue-fan / tower specific recorders predate generic recording.
-            bool legacy = SelectedPresetCanRecord || job != null || result != null;
-            if (legacy)
+            DrawRecordPage();
+            if ((verificationRun != null || genericTrial != null) && Environment.TickCount64 - shortcutNoticeTicks > 8000)
+                shortcutNotice = "";
+            if (shortcutNotice.Length > 0) WrappedPresetText(shortcutNotice);
+            if (StudioFault is { } fault && fault != shortcutNotice) WrappedPresetText(fault);
+            // 0.6: the blue-fan / tower specific recorders predate generic recording. Hidden since S7
+            // unless asked for in the settings; opening an earlier recording still reports its progress here.
+            bool active = job != null || result != null || status.Length != 0;
+            if (!shortcutSettings.ShowLegacyRecorder) { if (active) DrawResult(); }
+            else if (SelectedPresetCanRecord || active)
             {
                 ImGui.Separator();
                 if (job != null) ImGui.SetNextItemOpen(true);
-                if (ImGui.TreeNode("专用录制（蓝扇 / 分摊塔，旧流程）###legacyCapture"))
+                if (ImGui.TreeNode("专用录制（蓝扇 / 分摊塔，旧流程，备选）###legacyCapture"))
                 {
                     if (SelectedPresetCanRecord && job == null) DrawCaptureControls();
                     DrawResult();
@@ -138,11 +184,15 @@ public sealed partial class Plugin : IDalamudPlugin
             DrawReview();
             ImGui.EndDisabled();
             ImGui.Separator();
-            if (ImGui.TreeNode("更多操作"))
+            if (ImGui.TreeNode("更多操作（分析特效文件、整理早期录制）###moreActions"))
             {
-                DrawCompactRecordings();
-                DrawReexport();
-                ImGui.Separator();
+                if (pickedPreset is { IsSet: false } analysed)
+                {
+                    ImGui.BeginDisabled(IsBusy());
+                    DrawPresetTextures(analysed);
+                    ImGui.EndDisabled();
+                    ImGui.Separator();
+                }
                 if (!IsBusy()) DrawSavedRecording();
                 DrawSavedDrawReview();
                 if (job == null && result is { } last)
@@ -163,6 +213,32 @@ public sealed partial class Plugin : IDalamudPlugin
                 DrawRendererFrame();
                 ImGui.TreePop();
             }
+            ImGui.EndTabItem();
+        }
+        if (tabs)
+        {
+            if (ImGui.BeginTabItem("批量录制###batchTab", selectBatchTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+            {
+                DrawBatch();
+                ImGui.EndTabItem();
+            }
+            if (ImGui.BeginTabItem("素材库###libraryTab", selectLibraryTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+            {
+                DrawLibrary();
+                ImGui.EndTabItem();
+            }
+            if (ImGui.BeginTabItem("从录像添加###replayTab", selectReplayTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+            {
+                DrawReplay();
+                ImGui.EndTabItem();
+            }
+            if (ImGui.BeginTabItem("设置###settingsTab", selectSettingsTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None))
+            {
+                DrawSettings();
+                ImGui.EndTabItem();
+            }
+            selectLibraryTab = selectBatchTab = selectReplayTab = selectSettingsTab = false;
+            ImGui.EndTabBar();
         }
         ImGui.End();
     }
@@ -170,6 +246,9 @@ public sealed partial class Plugin : IDalamudPlugin
     private void DrawCaptureControls()
     {
         ImGui.Separator();
+        // The fixed recorder selects known textures only; S6 found the glow at the fan's tip missing.
+        WrappedPresetText(selectTower ? "不用验证就能录，但只录预先登记的绘制。一般请用上面的通用录制。"
+            : "不用验证就能录，但只录预先登记的绘制：实测缺少扇尖的紫色光晕。一般请用上面的通用录制。");
         ImGui.BeginDisabled(IsBusy());
         ImGui.TextUnformatted("录制方式");
         if (ImGui.RadioButton("手动开始 / 停止", captureMode == CaptureMode.Manual)) captureMode = CaptureMode.Manual;
@@ -183,14 +262,16 @@ public sealed partial class Plugin : IDalamudPlugin
         if (captureMode == CaptureMode.Manual)
         {
             ImGui.TextWrapped($"看到「正在录制」后播放特效，播完点「停止并保存」。上限 {count} 帧（约 {count / 60} 秒），录满后进入回看。");
-            DrawShortcutSettings();
         }
         else ImGui.TextWrapped(captureMode == CaptureMode.Automatic
             ? $"先保持空场，看到「等待特效」后触发。识别到特效后{duration}。最多等 2 分钟。"
             : $"发出请求后立即触发特效。采集扩展收到请求后{duration}。");
         if (captureMode == CaptureMode.Fixed && !selectTower)
             ImGui.TextWrapped("旧版中央取样模式录 240 个连续游戏画面，时长随游戏帧率变化。");
+        // References are recorded in manual takes only.
+        if (captureMode == CaptureMode.Manual && DrawReferenceOptions()) pi.SavePluginConfig(shortcutSettings);
         bool canBegin = CanBegin();
+        DrawLabWarning();
         ImGui.BeginDisabled(!canBegin);
         if (ImGui.Button(captureMode == CaptureMode.Automatic ? "准备录制" : "开始录制")) BeginCapture(selectTower, count);
         ImGui.EndDisabled();
@@ -226,7 +307,7 @@ public sealed partial class Plugin : IDalamudPlugin
             ImGui.Separator();
             ImGui.TextWrapped(active.StopRequested && active.UsingScene ? "已请求停止，正在等采集扩展保存原始帧。" :
                 active.CancelRequested && active.UsingScene ? "已请求取消，正在等采集扩展结束本次录制。" : active.Notice);
-            if (active.ManualStop && active.UsingScene && !active.StopRequested && !active.CancelRequested && ImGui.Button("停止并保存"))
+            if (active.ManualStop && active.UsingScene && !active.StopRequested && !active.CancelRequested && PanelLook.Primary("停止并保存"))
                 active.StopRequested = true;
             if (active.CanCancel && active.UsingScene && !active.StopRequested && !active.CancelRequested && ImGui.Button("取消本次录制"))
                 active.CancelRequested = true;
@@ -353,11 +434,17 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void Update(IFramework _)
     {
+        PollShortcut();
         UpdatePresetVerification();
         PollRendererFrame();
         UpdateReview();
         UpdateSavedDrawReview();
         UpdateEditorGround();
+        UpdateStandin();
+        UpdatePlayback();
+        UpdatePreviewCamera();
+        UpdateBatch();
+        SampleShot();
         if (job is not { Work.IsCompleted: true } done) return;
         job = null;
         result = done;
@@ -446,12 +533,16 @@ public sealed partial class Plugin : IDalamudPlugin
         savedDialogs.Reset();
         pi.UiBuilder.OpenMainUi -= Show;
         framework.Update -= Update;
+        standinLeaving?.UnregisterAction();
         commands.RemoveHandler("/vfxrec");
         sceneProvider.UnregisterFunc();
         busyProvider.UnregisterFunc();
+        lifetime.Cancel();
+        CleanUpOnUnload();
+        gameEffects?.Dispose();
         DisposeReview();
         DisposeRendererFrame();
-        lifetime.Cancel();
+        StopReplayReading();
         DisposePresetVerification();
         if (job is { } pending)
             _ = pending.Work.ContinueWith(task => { _ = task.Exception; lifetime.Dispose(); },

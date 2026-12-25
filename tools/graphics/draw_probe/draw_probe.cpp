@@ -304,11 +304,18 @@ bool operation_mode = false;
 bool tower_operation_mode = false;
 // Generic affine operation sessions select draws by session-scoped generic
 // keys that a preceding identity report published.
-constexpr unsigned max_generic_keys = 16;
+constexpr unsigned max_generic_keys = 128;
 bool generic_operation_mode = false;
 std::array<uint64_t, max_generic_keys> generic_selectors{};
 unsigned generic_selector_count = 0;
 std::string requested_generic_keys;
+// 0.8.0-dev: a manual take may append ":ref" to request the same-frame reference.
+bool requested_reference = false;
+// ":ref-stage" also asks for the experimental rule C stage window (diagnostic).
+bool requested_stage = false;
+// ":ref-burst" / ":ref-stage-burst": every frame until the budget runs out
+// (short diagnostic takes, e.g. a one-frame glow); otherwise sampled.
+bool requested_continuous = false;
 std::shared_ptr<draw_identity::frame_cache> generic_identity_cache;
 // Per selected interval diagnostics: draw callbacks seen, identities that
 // produced a key, incomplete identities, and selected matches. The first
@@ -363,10 +370,82 @@ unsigned multi_matches = 0;
 std::array<uint64_t, max_multi_pairs> multi_commands{};
 std::atomic<bool> multi_watching = false;
 std::atomic<uint64_t> multi_command_epoch = 0;
-template<class... Args> bool observed_mutation(Args...) {
+// 0.8.0-dev same-frame reference: a mutation on the immediate context ends a
+// run of selected draws (defined with the operation sequence below).
+void reference_event(api::command_list *list);
+void reference_draw(api::command_list *list, bool selected);
+inline void reference_mutation(api::command_list *list) { reference_event(list); }
+template<class T> inline void reference_mutation(T) {}
+template<class First, class... Args> bool observed_mutation(First first, Args...) {
     if (multi_watching.load(std::memory_order_relaxed)) multi_command_epoch.fetch_add(1, std::memory_order_relaxed);
+    reference_mutation(first);
     return false;
 }
+constexpr uint64_t fan_reference_default_queue_bytes = 1536ull * 1024 * 1024;
+// A lab profile may lower it (ReferenceQueueMiB) to exercise the yield path.
+uint64_t reference_queue_bytes = fan_reference_default_queue_bytes;
+// Codex 2026-12-12: the experimental stage window uses at most a quarter of
+// the reference budget, charged as used (StageQueueMiB in a lab profile).
+uint64_t stage_queue_bytes = fan_reference_default_queue_bytes / 4;
+// Sampled references keep every frame of the opening (0.5 s at 60 Hz), then
+// thin out evenly (ReferenceHeadFrames in a lab profile).
+unsigned reference_head_frames = 30;
+// Fault injection for the offline fixture only (lab profile keys; never set by
+// the plugin). Every take that used one says so in its index ("testFaults").
+struct reference_test_faults {
+    // TestReferenceBusy=mask,first,count,attempts: the readback of the windows in
+    // mask (1 interval, 2 stage) of frames [first, first+count) reports busy for
+    // `attempts` tries (0: forever).
+    unsigned busy_mask = 0, busy_first = 0, busy_count = 0, busy_attempts = 0;
+    // Optional fifth number: 1 the count readback, 2 the pixel readback, 3 both (default).
+    unsigned busy_phase = 3;
+    // TestStaleMemory=1: the periodic memory poll reports a stale 32 MiB.
+    bool stale_memory = false;
+    // TestDiskHeadroomMiB=n: the writer sees the disk as reserve + n MiB minus
+    // the bytes this take has written.
+    uint64_t disk_headroom = 0;
+    // TestMemoryCeilingMiB=n: the take sees at most n MiB of memory, less what it holds.
+    uint64_t memory_ceiling = 0;
+    // TestPause=point,ms: sleep at one point of the locking protocol, so another
+    // thread reaches its own lock meanwhile (S6f, see reference_pause).
+    unsigned pause_point = 0, pause_ms = 0;
+    // TestReferenceWriteFail=frame,kind: publishing that frame's interval reference
+    // fails. 1 its file, 2 the whole pass from there on, 3 its index fields (S6f),
+    // 4 its index fields with the stream failing halfway (S8), 5 its index fields and
+    // then removing its files as well (S9b).
+    unsigned write_fail_frame = 0, write_fail_kind = 0;
+    bool any() const {
+        return busy_mask || stale_memory || disk_headroom || memory_ceiling || pause_point || write_fail_kind;
+    }
+    // The keys work only in a process started with GREEN_SCREEN_TEST_FAULTS=1
+    // (the offline fixture sets it; the game never does). Otherwise they are
+    // ignored and the ready marker says so (S6d).
+    bool allowed = false, ignored = false;
+} reference_test;
+// 1: Present released the gate and does not hold the context yet. 2: a reference
+// callback passed its first check and holds nothing. 3: a reference callback
+// holds its locks. 4: a selected draw's reference copy holds its locks.
+inline void reference_pause(unsigned point) {
+    if (reference_test.pause_point == point) Sleep(reference_test.pause_ms);
+}
+// Lab only (ReferenceDiskReserveGiB): extra free space a reference write must
+// leave, to exercise the disk-yield path without filling a real disk.
+uint64_t reference_disk_extra_reserve = 0;
+// Cheap check from every mutation callback, and the draw callback's note that
+// its own draw was a selected one (set by reference_selected).
+std::atomic<bool> reference_armed{false};
+thread_local bool reference_selected_in_callback = false;
+struct reference_draw_guard {
+    api::command_list *list = nullptr;
+    void arm(api::command_list *immediate_list) {
+        list = immediate_list;
+        reference_selected_in_callback = false;
+    }
+    ~reference_draw_guard() {
+        if (list) reference_draw(list, reference_selected_in_callback);
+        reference_selected_in_callback = false;
+    }
+};
 template<class... Args> void observed_mutation_void(Args... args) { observed_mutation(args...); }
 unsigned session_shot = 1, sampled_present = 0;
 DWORD arm_present_thread = 0, sampled_present_thread = 0;
@@ -574,9 +653,16 @@ std::wstring_view trim_profile(std::wstring_view text) {
 }
 
 std::filesystem::path profile_directory(const std::filesystem::path &profile, bool &capture_whole_tower,
-                                        bool &capture_packet, bool &capture_shader_cache, bool &capture_fan) {
+                                        bool &capture_packet, bool &capture_shader_cache, bool &capture_fan,
+                                        uint64_t &reference_queue, uint64_t &reference_disk_extra,
+                                        uint64_t &stage_queue, unsigned &reference_head) {
     std::wistringstream input(decode_profile(profile));
     std::wstring line, directory;
+    {
+        wchar_t flag[4]{};
+        reference_test = {};
+        reference_test.allowed = GetEnvironmentVariableW(L"GREEN_SCREEN_TEST_FAULTS", flag, 4) == 1 && flag[0] == L'1';
+    }
     bool in_capture = false;
     bool has_whole_tower_setting = false, has_packet_setting = false;
     bool has_shader_cache_setting = false, has_fan_setting = false;
@@ -598,6 +684,101 @@ std::filesystem::path profile_directory(const std::filesystem::path &profile, bo
             if (has_fan_setting || (value != L"0" && value != L"1")) return {};
             has_fan_setting = true;
             capture_fan = value == L"1";
+            continue;
+        }
+        if (_wcsicmp(key.c_str(), L"ReferenceDiskReserveGiB") == 0) {
+            const auto value = trim_profile(text.substr(equals + 1));
+            uint64_t gib = 0;
+            for (const auto c : value) {
+                if (c < L'0' || c > L'9' || gib > 1000000) return {};
+                gib = gib * 10 + unsigned(c - L'0');
+            }
+            if (!gib || gib > 1000000) return {};
+            reference_disk_extra = gib << 30;
+            continue;
+        }
+        if (_wcsicmp(key.c_str(), L"ReferenceQueueMiB") == 0) {
+            const auto value = trim_profile(text.substr(equals + 1));
+            unsigned mib = 0;
+            for (const auto c : value) {
+                if (c < L'0' || c > L'9' || mib > 4096) return {};
+                mib = mib * 10 + unsigned(c - L'0');
+            }
+            if (!mib || mib > 4096) return {};
+            reference_queue = uint64_t(mib) * 1024 * 1024;
+            continue;
+        }
+        if (_wcsicmp(key.c_str(), L"StageQueueMiB") == 0 || _wcsicmp(key.c_str(), L"ReferenceHeadFrames") == 0) {
+            const auto value = trim_profile(text.substr(equals + 1));
+            unsigned number = 0;
+            for (const auto c : value) {
+                if (c < L'0' || c > L'9' || number > 4096) return {};
+                number = number * 10 + unsigned(c - L'0');
+            }
+            if (number > 4096) return {};
+            if (_wcsicmp(key.c_str(), L"StageQueueMiB") == 0) {
+                if (!number) return {};
+                stage_queue = uint64_t(number) * 1024 * 1024;
+            } else {
+                reference_head = number;
+            }
+            continue;
+        }
+        if (_wcsicmp(key.c_str(), L"TestReferenceBusy") == 0 || _wcsicmp(key.c_str(), L"TestStaleMemory") == 0 ||
+            _wcsicmp(key.c_str(), L"TestDiskHeadroomMiB") == 0 || _wcsicmp(key.c_str(), L"TestMemoryCeilingMiB") == 0 ||
+            _wcsicmp(key.c_str(), L"TestPause") == 0 || _wcsicmp(key.c_str(), L"TestReferenceWriteFail") == 0) {
+            // Checked before the value is parsed (S6e): without the flag a test key,
+            // even a malformed one, is ignored and never breaks the profile.
+            if (!reference_test.allowed) {
+                reference_test.ignored = true;
+                continue;
+            }
+            const auto value = trim_profile(text.substr(equals + 1));
+            std::array<unsigned, 5> numbers{};
+            size_t count = 0;
+            unsigned number = 0;
+            bool digits = false;
+            for (const auto c : std::wstring(value) + L",") {
+                if (c == L',') {
+                    if (!digits || count == numbers.size()) return {};
+                    numbers[count++] = number;
+                    number = 0;
+                    digits = false;
+                } else if (c >= L'0' && c <= L'9' && number <= 100000000) {
+                    number = number * 10 + unsigned(c - L'0');
+                    digits = true;
+                } else {
+                    return {};
+                }
+            }
+            if (_wcsicmp(key.c_str(), L"TestReferenceBusy") == 0) {
+                if ((count != 4 && count != 5) || !numbers[0] || numbers[0] > 3) return {};
+                reference_test.busy_mask = numbers[0];
+                reference_test.busy_first = numbers[1];
+                reference_test.busy_count = numbers[2];
+                reference_test.busy_attempts = numbers[3];
+                if (count == 5) {
+                    if (!numbers[4] || numbers[4] > 3) return {};
+                    reference_test.busy_phase = numbers[4];
+                }
+            } else if (_wcsicmp(key.c_str(), L"TestReferenceWriteFail") == 0) {
+                if (count != 2 || !numbers[1] || numbers[1] > 5) return {};
+                reference_test.write_fail_frame = numbers[0];
+                reference_test.write_fail_kind = numbers[1];
+            } else if (_wcsicmp(key.c_str(), L"TestPause") == 0) {
+                if (count != 2 || !numbers[0] || numbers[0] > 4 || !numbers[1] || numbers[1] > 1000) return {};
+                reference_test.pause_point = numbers[0];
+                reference_test.pause_ms = numbers[1];
+            } else if (_wcsicmp(key.c_str(), L"TestMemoryCeilingMiB") == 0) {
+                if (count != 1 || !numbers[0]) return {};
+                reference_test.memory_ceiling = uint64_t(numbers[0]) << 20;
+            } else if (_wcsicmp(key.c_str(), L"TestStaleMemory") == 0) {
+                if (count != 1 || numbers[0] > 1) return {};
+                reference_test.stale_memory = numbers[0] == 1;
+            } else {
+                if (count != 1 || !numbers[0]) return {};
+                reference_test.disk_headroom = uint64_t(numbers[0]) << 20;
+            }
             continue;
         }
         if (_wcsicmp(key.c_str(), L"DrawPacket") == 0) {
@@ -639,7 +820,8 @@ void init_profile(api::device *device) {
         bool capture_whole_tower = false, capture_packet = false, capture_shader_cache = false;
         bool capture_fan = false;
         const auto directory = profile_directory(profile, capture_whole_tower, capture_packet, capture_shader_cache,
-                                                 capture_fan);
+                                                 capture_fan, reference_queue_bytes, reference_disk_extra_reserve,
+                                                 stage_queue_bytes, reference_head_frames);
         if (directory.empty()) {
             log::message(log::level::warning, "Draw probe lab profile needs a valid UTF-8 file and an existing local fixed-drive report directory.");
             return;
@@ -1422,7 +1604,6 @@ struct counted_fan_callback {
             finish_retired_operation_after_draw();
     }
 };
-
 // Generic affine session: identify every draw of the recorded interval and
 // replay those whose generic key the plugin selected. Rows are not retained.
 bool record_generic(api::command_list *list, ID3D11DeviceContext *context, const native_draw_scope &native_scope,
@@ -1478,10 +1659,12 @@ bool record(api::command_list *list, const draw_arguments &args) {
     bool fan, tower, generic;
     unsigned pair_ordinal;
     std::shared_ptr<draw_identity::frame_cache> identity_frame;
+    reference_draw_guard reference_guard;
     {
         std::lock_guard lock(gate);
         if (!recording || !immediate || list->get_device() != immediate->get_device()) return false;
         if (list != immediate) { ++deferred; return false; }
+        if (operation_mode && reference_armed.load(std::memory_order_relaxed)) reference_guard.arm(list);
         if (args.indexed) ++indexed_count; else ++draw_count;
         if (generic_operation_mode) ++generic_frame_counters.calls;
         if (rows.size() >= max_rows && !generic_operation_mode) return false;
@@ -2028,6 +2211,16 @@ bool announce_ready() {
     if (pixel_capture_enabled && (fan_enabled || whole_tower))
         notice << ",\"genericOperationSupported\":true,\"genericOperationMaxKeys\":" << max_generic_keys
                << ",\"genericOperationMaxFrames\":" << fan_sequence_max_frames;
+    if (fan_enabled || whole_tower)
+        notice << ",\"referenceSupported\":true,\"referenceModes\":[\"selected_interval\",\"stage_rule_c_experimental\"]"
+               << ",\"referenceSampling\":[\"head_then_doubling\",\"continuous\"]"
+               << ",\"referenceQueueBytes\":" << reference_queue_bytes
+               << ",\"stageQueueBytes\":" << std::min(stage_queue_bytes, reference_queue_bytes / 4)
+               << ",\"referenceHeadFrames\":" << reference_head_frames
+               << ",\"testFaultsAllowed\":" << (reference_test.allowed ? "true" : "false")
+               << ",\"testFaultsActive\":" << (reference_test.any() ? "true" : "false")
+               << ",\"testFaultsIgnored\":" << (reference_test.ignored ? "true" : "false")
+               << ",\"labReferenceDiskReserveGiB\":" << (reference_disk_extra_reserve >> 30);
     if (pixel_capture_enabled) notice << ",\"drawMultiKeySupported\":true,\"drawMultiKeyMaxKeys\":" << max_multi_keys
         << ",\"drawMultiKeyMaxPairs\":" << max_multi_pairs;
     if (draw_packet_enabled) notice << ",\"requestedPacketLayer\":" << std::quoted(packet_layer());
@@ -2079,7 +2272,8 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
     HANDLE file = CreateFileW(request_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return arm_request::none;
-    char buffer[512]{};
+    char buffer[4096]{};   // max_generic_keys of 17 characters each, and the rest of the command
+    static_assert(sizeof(buffer) > max_generic_keys * 17 + 512);
     DWORD n = 0;
     bool read = ReadFile(file, buffer, sizeof(buffer), &n, nullptr);
     CloseHandle(file);
@@ -2087,8 +2281,25 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
     while (n && (buffer[n-1] == '\r' || buffer[n-1] == '\n')) --n;
     const std::string_view command(buffer, n);
     if (command.substr(0, request_token.size()) != request_token) return arm_request::none;
-    const auto suffix = command.substr(request_token.size());
+    auto suffix = command.substr(request_token.size());
     if (suffix.empty()) return arm_request::tower;
+    // 0.8.0-dev: TOKEN:<manual mode>:...:ref asks for the same-frame reference.
+    bool wants_reference = false, wants_stage = false, wants_continuous = false;
+    for (const std::string_view manual_mode : {std::string_view(":generic-manual60:"), std::string_view(":fan-manual60:"),
+                                               std::string_view(":tower-manual60:")}) {
+        if (suffix.substr(0, manual_mode.size()) != manual_mode) continue;
+        for (const std::string_view reference_suffix : {std::string_view(":ref-stage-burst"), std::string_view(":ref-burst"),
+                                                        std::string_view(":ref-stage"), std::string_view(":ref")}) {
+            if (suffix.size() > manual_mode.size() + reference_suffix.size() &&
+                suffix.substr(suffix.size() - reference_suffix.size()) == reference_suffix) {
+                suffix.remove_suffix(reference_suffix.size());
+                wants_reference = true;
+                wants_stage = reference_suffix.find("stage") != std::string_view::npos;
+                wants_continuous = reference_suffix.find("burst") != std::string_view::npos;
+                break;
+            }
+        }
+    }
     if (pixel_capture_enabled && suffix == ":draw-identity") return arm_request::draw_identity;
     constexpr std::string_view multi_packet_prefix = ":draw-keys-packet:";
     const bool multi_packet = generic_packets_enabled && suffix.substr(0,multi_packet_prefix.size()) == multi_packet_prefix;
@@ -2148,7 +2359,7 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
         }
         return arm_request::none;
     }
-    // TOKEN:generic-manual60:FRAMES:KEY[,KEY...] with 1..16 distinct keys.
+    // TOKEN:generic-manual60:FRAMES:KEY[,KEY...] with 1..max_generic_keys distinct keys.
     constexpr std::string_view generic_prefix = ":generic-manual60:";
     if (pixel_capture_enabled && (fan_enabled || whole_tower) && suffix.substr(0, generic_prefix.size()) == generic_prefix) {
         auto tail = suffix.substr(generic_prefix.size());
@@ -2185,6 +2396,9 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
         generic_selectors = keys;
         generic_selector_count = count;
         requested_generic_keys = std::move(json);
+        requested_reference = wants_reference;
+        requested_stage = wants_stage;
+        requested_continuous = wants_continuous;
         return arm_request::generic_manual60;
     }
     if (fan_enabled && suffix == ":fan") return arm_request::fan;
@@ -2220,6 +2434,9 @@ arm_request read_request(unsigned *pair_ordinal = nullptr, uint64_t *draw_key = 
         if (result.ec == std::errc{} && result.ptr == number.data() + number.size() &&
             frames >= (fan_auto ? 3u : 2u) && frames <= (tower_sequence || tower_auto || tower_manual ? tower_ground::max_frames : fan_sequence_max_frames)) {
             requested_sequence_frames = frames;
+            requested_reference = wants_reference && (fan_manual || tower_manual);
+            requested_stage = wants_stage && requested_reference;
+            requested_continuous = wants_continuous && requested_reference;
             if (fan_manual) return arm_request::fan_manual60;
             if (tower_manual) return arm_request::tower_manual60;
             if (fan_auto) return arm_request::fan_auto60;
@@ -3028,7 +3245,10 @@ void on_present(api::command_queue *queue, api::swapchain *swapchain, const api:
                 generic_incomplete_reasons.clear();
             }
             begin_operation(lock, swapchain, present_time.QuadPart, paced_operation, tower_sequence, auto_start, manual_stop,
-                            generic ? &requested_generic_keys : nullptr);
+                            generic ? &requested_generic_keys : nullptr, manual_stop && requested_reference,
+                            manual_stop && requested_reference && requested_stage,
+                            manual_stop && requested_reference && requested_continuous);
+            requested_reference = requested_stage = requested_continuous = false;
         } else {
             if (identity_request) {
                 requested_pair_packet = request == arm_request::draw_pair_packet || request == arm_request::draw_key_packet;

@@ -4,6 +4,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../VfxRecorder/FanSequenceBridge.cs" Link="FanSequenceBridge.cs" />
@@ -14,6 +15,21 @@
     <Compile Include="../VfxRecorder/FrozenDrawControls.cs" Link="FrozenDrawControls.cs" />
     <Compile Include="../VfxRecorder/FrozenInputsDiagnostic.cs" Link="FrozenInputsDiagnostic.cs" />
     <Compile Include="../VfxRecorder/PresetLibrary.cs" Link="PresetLibrary.cs" />
+    <Compile Include="../VfxRecorder/VfxEditorPlayback.cs" Link="VfxEditorPlayback.cs" />
+    <Compile Include="../VfxRecorder/EffectPlayer.cs" Link="EffectPlayer.cs" />
+    <Compile Include="../VfxRecorder/SpawnAdvice.cs" Link="SpawnAdvice.cs" />
+    <Compile Include="../VfxRecorder/EffectFade.cs" Link="EffectFade.cs" />
+    <Compile Include="../VfxRecorder/Standin.cs" Link="Standin.cs" />
+    <Compile Include="../VfxRecorder/ShotLog.cs" Link="ShotLog.cs" />
+    <Compile Include="../VfxRecorder/BatchQueue.cs" Link="BatchQueue.cs" />
+    <Compile Include="../VfxRecorder/EffectSearch.cs" Link="EffectSearch.cs" />
+    <Compile Include="../VfxRecorder/PreviewCamera.cs" Link="PreviewCamera.cs" />
+    <Compile Include="../VfxRecorder/SceneSound.cs" Link="SceneSound.cs" />
+    <Compile Include="../../tools/replay-list/ReplayFile.cs;../../tools/replay-list/PacketMap.cs;../../tools/replay-list/EffectList.cs;../../tools/replay-list/SceneStages.cs;../../tools/replay-list/PresetMaker.cs" LinkBase="ReplayList" />
+    <Compile Include="../VfxRecorder/EffectSound.cs" Link="EffectSound.cs" />
+    <Compile Include="../VfxRecorder/SoundFile.cs" Link="SoundFile.cs" />
+    <Compile Include="../VfxRecorder/SoundExport.cs" Link="SoundExport.cs" />
+    <Compile Include="../VfxRecorder/EffectSize.cs" Link="EffectSize.cs" />
     <Compile Include="../VfxRecorder/PresetFrameSampler.cs" Link="PresetFrameSampler.cs" />
     <Compile Include="../VfxRecorder/PresetPixelWitness.cs" Link="PresetPixelWitness.cs" />
     <Compile Include="../VfxRecorder/SamePresentGroup.cs" Link="SamePresentGroup.cs" />
@@ -22,5 +38,6 @@
     <Compile Include="../VfxRecorder/PresetDrawIdentity.cs" Link="PresetDrawIdentity.cs" />
     <Compile Include="../VfxRecorder/RecordingReview.cs" Link="RecordingReview.cs" />
     <Compile Include="../VfxRecorder/GenericSequence.cs" Link="GenericSequence.cs" />
+    <Compile Include="../VfxRecorder/RecordingLabel.cs" Link="RecordingLabel.cs" />
   </ItemGroup>
 </Project>

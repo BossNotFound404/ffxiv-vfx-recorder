@@ -1,0 +1,45 @@
+特效录制器 0.8.0 采集扩展 安装说明
+
+这个扩展负责在游戏绘制画面时记录特效，录制器要靠它才能录。
+它和录制器插件是两个包，要用同一个版本。国服和国际服装法相同。
+
+
+开始之前
+--------
+· 游戏目录里已经装好 ReShade 6.8.0（带附加组件的完整版），或者基于它的 AuroraShade。
+· 知道游戏目录在哪：里面有 ffxiv_dx11.exe 的那个 game 文件夹。
+
+
+第一次安装
+----------
+1. 退出游戏。
+2. 把 FFxivGreenScreenDrawProbe.addon64 复制到游戏目录（和 ffxiv_dx11.exe 放在一起）。
+3. 在空间充足的硬盘上新建一个文件夹，用来放录制的原始数据，例如 D:\VfxCaptures。
+4. 把 GreenScreenDrawProbe.lab.ini.example 也复制到游戏目录，去掉结尾的 .example，
+   文件名变成 GreenScreenDrawProbe.lab.ini。
+   看不到结尾的，在文件资源管理器的「查看」里勾选「文件扩展名」。
+5. 用记事本打开它，在 ReportDirectory= 后面填上第 3 步的文件夹，保存：
+
+   ReportDirectory=D:\VfxCaptures
+
+6. 启动游戏，打开 ReShade 面板的「附加组件」页，能看到这个扩展就是装好了。
+   再输入 /vfxrec 打开录制器，顶上的「采集扩展」圆点是绿色就可以录。
+
+
+从旧版升级
+----------
+1. 退出游戏。
+2. 把游戏目录里旧的 FFxivGreenScreenDrawProbe.addon64 移到别的文件夹留作备份，
+   不要在游戏目录里改名保留。
+3. 放入新的 FFxivGreenScreenDrawProbe.addon64。GreenScreenDrawProbe.lab.ini 不用动。
+4. 录制器插件也换成同一个版本。
+
+
+卸载或换回旧版
+--------------
+退出游戏，删掉游戏目录里的 FFxivGreenScreenDrawProbe.addon64，或者换回备份的那个。
+录好的素材不受影响。
+
+
+诊断用的设置和各项能力见同一个包里的「原生采集说明.md」。
+录制器插件和完整说明：https://github.com/BossNotFound404/ffxiv-vfx-recorder

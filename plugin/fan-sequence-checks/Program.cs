@@ -84,6 +84,12 @@ try
 {
     string folder = Directory.CreateDirectory(Path.Combine(workspace.FullName, "报告 路径")).FullName;
     PresetLibraryChecks.Run(folder);
+    PlaybackChecks.Run(folder);
+    StandinChecks.Run();
+    ShotChecks.Run(folder);
+    BatchChecks.Run();
+    SoundChecks.Run(folder);
+    PreviewCameraChecks.Run(folder);
     GenericSequenceChecks.Run(folder);
     PresetDrawComparisonChecks.Run(folder);
     await PresetFrameSamplerChecks.RunAsync(folder);
@@ -225,6 +231,7 @@ try
     Require(FanSequenceExporter.SupportsAutoStart(fixtureExe), "An auto-start-capable exporter must match its marker.");
     await RejectAsync<InvalidOperationException>(() => Task.FromResult(FanSequenceBridge.FindReady(olderSession, true, true)), "立即录一段");
     await CheckAutoStart(session);
+    await CheckWriting(session);
     await CheckManualStop(session);
 
     await Publish(paced);
@@ -280,6 +287,24 @@ static Task Publish(FanSequenceRequest request)
 {
     FanSequenceBridge.PublishRequest(request);
     return Task.CompletedTask;
+}
+
+// A take that fills the picture is written for longer than it was recorded: over a minute for 6 GB.
+static async Task CheckWriting(FanProbeSession baseSession)
+{
+    var session = baseSession with { ProcessId = 61616 };
+    var request = WriteReady(session, 1, paced60: true, auto: true) with { ManualStop = true };
+    var limit = TimeSpan.FromSeconds(1);
+    await RejectAsync<TimeoutException>(() => FanSequenceBridge.AwaitReportFileAsync(request, limit, CancellationToken.None, writing: () => throw new InvalidOperationException()), "超时");
+    int writing = 0;
+    var wait = FanSequenceBridge.AwaitReportFileAsync(request, limit, CancellationToken.None, writing: () => Interlocked.Increment(ref writing));
+    await Task.Delay(3 * FanSequenceBridge.PollDelay);
+    Require(Volatile.Read(ref writing) == 0, "Nothing is being written while the effect is still recorded.");
+    File.WriteAllBytes(request.Report + ".frame-0.fanop", []);
+    await Task.Delay(limit + 3 * FanSequenceBridge.PollDelay);
+    Require(Volatile.Read(ref writing) == 1 && !wait.IsCompleted, "The first frame file ends the recording, is told once, and the rest may take its time.");
+    WriteCompleted(request, "complete", 240);
+    await wait.WaitAsync(limit);
 }
 
 static async Task CheckAutoStart(FanProbeSession baseSession)
@@ -384,6 +409,29 @@ static async Task CheckTowerImporter(string directory)
     Require(hasImporter, "The declared tower script must actually exist before suggesting it.");
 }
 
+// Every recorder finds its shot through ReadReady, which must also update the lab warning (S6f).
+static void CheckLabWarning(FanProbeSession baseSession)
+{
+    var recorders = new (string Name, Action<FanProbeSession> Find)[]
+    {
+        ("蓝扇", s => FanSequenceBridge.FindReady(s, manualStop: true)),
+        ("分摊塔", s => TowerSequence.FindReady(s, 12, false, true)),
+        ("通用特效", s => FanSequenceBridge.ReadReady(s)),
+    };
+    int process = 53530;
+    foreach (var (name, find) in recorders)
+        foreach (bool active in new[] { true, false })
+        {
+            var session = baseSession with { ProcessId = process++ };
+            string marker = WriteReady(session, 1, paced60: true, manual: true).Report + ".ready.json";
+            if (active)
+                File.WriteAllText(marker, File.ReadAllText(marker).Replace("{\"hostExecutable\"", "{\"testFaultsActive\":true,\"hostExecutable\""));
+            FanSequenceBridge.TestFaultsActive = !active;
+            find(session);
+            Require(FanSequenceBridge.TestFaultsActive == active, $"{name}录制前应{(active ? "显示" : "清除")}实验室警告。");
+        }
+}
+
 static FanSequenceRequest WriteReady(FanProbeSession session, int shot, bool bindsToken = true, bool paced60 = false, bool auto = false, bool manual = false)
 {
     string token = shot.ToString("x32");
@@ -451,6 +499,7 @@ static void WriteCompleted(FanSequenceRequest request, string status, int observ
 
 static async Task CheckManualStop(FanProbeSession baseSession)
 {
+    CheckLabWarning(baseSession);
     var session = baseSession with { ProcessId = 51515 };
     _ = WriteReady(session, 1, paced60: true);
     await RejectAsync<InvalidOperationException>(() => Task.FromResult(FanSequenceBridge.FindReady(session, manualStop: true)), "手动录制");

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>回放特效清单</title>
+<style>
+:root{color-scheme:light dark;--bg:#f7f7f5;--fg:#1f2328;--soft:#656d76;--line:#d9dbd7;--card:#fff;--on:#0b6e5f;--onfg:#fff;--warn:#8a5a00}
+@media(prefers-color-scheme:dark){:root{--bg:#16181b;--fg:#e4e6e8;--soft:#9aa3ab;--line:#32363b;--card:#1e2125;--on:#4fc3ae;--onfg:#10201d;--warn:#e0b050}}
+*{box-sizing:border-box}body{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:14px/1.6 "Microsoft YaHei UI","Microsoft YaHei",sans-serif}
+main{max-width:1240px;margin:auto}h1{font-size:22px;margin:0}.soft{color:var(--soft)}.warn{color:var(--warn);margin:8px 0;padding-left:20px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0}
+button,select,input[type=search],input[type=text]{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px}
+button{cursor:pointer}button[aria-pressed=true]{background:var(--on);color:var(--onfg);border-color:var(--on)}input[type=search]{width:240px}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line)}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}th{font-weight:600;white-space:nowrap}
+code{font:12px Consolas,monospace;word-break:break-all}td.n,td:nth-child(2){white-space:nowrap;font-variant-numeric:tabular-nums}
+.tag{font-size:12px;border:1px solid var(--line);border-radius:4px;padding:0 5px;margin-left:6px;white-space:nowrap}
+.group td{background:var(--bg);white-space:normal}.group label{display:block}.group .soft{padding-left:22px}
+.uses{max-height:260px;overflow:auto;font-variant-numeric:tabular-nums;display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
+</style></head><body><main>
+<h1 id="title"></h1><div class="soft" id="about"></div><ul class="warn" id="problems"></ul>
+<div class="bar" id="kinds"></div>
+<div class="bar"><input type="search" id="find" placeholder="搜技能名、机关或路径"><select id="who"></select><select id="when"></select>
+<label><input type="checkbox" id="fresh"> 只看还没有预设的</label><span class="soft" id="count"></span></div>
+<div class="bar"><button id="all">勾选显示的全部</button><button id="none">清空勾选</button><label>分组 <input type="text" id="group" maxlength="80"></label><button id="save" disabled>导出预设</button><span class="soft" id="picked"></span></div>
+<table><thead><tr><th></th><th>类型</th><th>特效</th><th>技能</th><th>范围</th><th>次数</th><th>首次出现</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<p class="soft">时间从每次开怪后玩家第一次打到敌人算起，负数表示开怪前。位置是场地坐标，单位米。清单里没有玩家的名字和编号。<br>导出的预设在录制器面板“管理与分享 → 导入 JSON…”里导入，已有的预设不会被改动。<br>场地机关按阶段列出：勾选一个阶段，会导出同时播放全部部件的整套预设。阶段名是游戏里的原名，on 多为出现，off 多为消失，结尾的 _a 多为带过渡动画。<br>还读不到：状态附带的特效，以及实战中的真实高度。</p>
+</main><script>
+const D=/*DATA*/null,$=i=>document.getElementById(i),E=(t,x)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;return e};
+const clock=s=>{const a=Math.abs(s);return(s<0?"−":"")+Math.floor(a/60)+":"+(a%60).toFixed(1).padStart(4,"0")};
+const shape=s=>!s.range?"":[4,8,12].includes(s.shape)?`直线 长 ${s.range} × 宽 ${s.width} 米`:s.shape==11?`十字 长 ${s.range} × 宽 ${s.width} 米`:[3,13].includes(s.shape)?`扇形 半径 ${s.range} 米`:s.shape==10?`环形 外径 ${s.range} 米`:[2,5,7].includes(s.shape)?`圆形 半径 ${s.range} 米`:"";
+const kinds=[...new Set(D.effects.map(e=>e.kind))],on=new Set(kinds.filter(k=>k!="命中"));let opened=new Set,picked=new Set,seen=[];const stem=p=>p.split("/").pop().replace(/\.avfx$/,"");
+const single=s=>{const p=[...new Set(s.parts.map(x=>x.piece.path))];return p.length==1&&s.parts.length==1?D.effects.find(e=>e.path==p[0]&&e.preset):null};
+function stages(g){const all=D.sets.filter(s=>s.group==g),r=E("tr"),t=E("td");r.className="group";t.colSpan=8;t.append(E("strong",`机关 ${g}`));
+all.forEach(s=>{const from=s.preset?s:single(s),can=from&&!from.inPresets,l=E("label"),b=E("input");b.type="checkbox";b.disabled=!can;b.checked=!!can&&picked.has(from.preset.path);if(can)seen.push(from.preset.path);
+b.onchange=()=>{b.checked?picked.add(from.preset.path):picked.delete(from.preset.path);draw()};l.append(b,` ${s.names.join("、")||"不分阶段"}：${s.parts.map(p=>stem(p.piece.path)).join(" + ")}`);l.append(Object.assign(E("span",s.preset?"整套":s.parts.length==1?"只有一个部件":"不能整套播放"),{className:"tag"}));if(from&&from.inPresets)l.append(Object.assign(E("span","已有预设"),{className:"tag"}));t.append(l);
+s.notes.forEach(n=>t.append(Object.assign(E("div",n),{className:"soft"})))});if(!all.length)t.append(E("div","没有读到阶段"));r.append(t);return r}
+$("title").textContent=D.duty;document.title=D.duty+" 特效清单";
+const pulls=D.attempts.filter(a=>a.pull!=null);
+$("about").textContent=`${D.date} 的录像 · ${pulls.length} 次开怪 · ${D.effects.length} 个特效`;
+D.problems.forEach(p=>$("problems").append(E("li",p)));
+kinds.forEach(k=>{const b=E("button",`${k} ${D.effects.filter(e=>e.kind==k).length}`);b.setAttribute("aria-pressed",on.has(k));b.onclick=()=>{on.has(k)?on.delete(k):on.add(k);b.setAttribute("aria-pressed",on.has(k));draw()};$("kinds").append(b)});
+$("who").append(new Option("所有施放者",""),...[...new Set(D.effects.flatMap(e=>e.casters))].sort().map(c=>new Option(c,c)));
+$("when").append(new Option("所有开怪",""),...pulls.map((a,i)=>new Option(`第 ${i+1} 次（${clock(a.end-a.pull)}）`,a.number)));
+const nth=n=>{const i=pulls.findIndex(a=>a.number==n);return i<0?"开怪前":`第 ${i+1} 次`};
+function draw(){const q=$("find").value.trim().toLowerCase(),who=$("who").value,when=$("when").value,rows=$("rows");rows.replaceChildren();let shown=0,last=null;seen=[];
+for(const e of D.effects){const uses=when?e.uses.filter(u=>u.attempt==when):e.uses;
+if(!on.has(e.kind)||!uses.length||who&&!e.casters.includes(who)||$("fresh").checked&&e.inPresets||q&&!(e.path+" "+e.scene.map(l=>l.group).join(" ")+" "+e.skills.map(s=>s.name).join(" ")).toLowerCase().includes(q))continue;shown++;if(e.kind=="场地机关"&&e.scene.length&&e.scene[0].group!=last)rows.append(stages(last=e.scene[0].group));
+const can=e.preset&&!e.inPresets,box=E("input"),pick=E("td");box.type="checkbox";box.disabled=!can;box.checked=can&&picked.has(e.preset.path);box.title=can?"勾选后导出预设":e.inPresets?"录制器里已有这个预设":"这个特效不能做成预设";box.setAttribute("aria-label",box.title);if(can)seen.push(e.preset.path);box.onchange=()=>{box.checked?picked.add(e.preset.path):picked.delete(e.preset.path);draw()};pick.append(box);
+const r=E("tr"),key=e.kind+e.path,p=E("td"),c=E("code",e.path);p.append(c);if(e.inPresets)p.append(Object.assign(E("span","已有预设"),{className:"tag"}));if(e.missing)p.append(Object.assign(E("span","文件已不在"),{className:"tag"}));
+const names=[...new Set(e.skills.map(s=>s.name||"（无名技能）"))],s=E("td",names.slice(0,4).join("、")+(names.length>4?` 等 ${names.length} 个`:""));s.title=names.join("、");if(e.kind=="场地机关")e.scene.slice(0,3).forEach(l=>{const w=E("div",`机关 ${l.group}：${l.parts>1?`${l.parts} 个部件之一`:"单独一个"}`),d=E("div",(l.x||l.y||l.z?`偏离中心 X ${l.x}、高 ${l.y}、Z ${l.z} 米`:"正中心")+(l.scaleX==1&&l.scaleY==1&&l.scaleZ==1?"，原始大小":`，放大 ${l.scaleX} × ${l.scaleY} × ${l.scaleZ} 倍`));d.className="soft";s.append(w,d)});if(e.scene.length>3)s.append(E("div",`还用在另外 ${e.scene.length-3} 处`));if(e.casters.length){const w=E("div",e.casters.join("、"));w.className="soft";s.append(w)}
+const z=E("td"),dims=e.kind=="地面范围"?[...new Set(e.skills.map(shape).filter(x=>x))]:[];dims.forEach(x=>z.append(E("div",x)));
+const n=E("td",uses.length),f=E("td",`${nth(uses[0].attempt)} ${clock(uses[0].seconds)}`),b=E("td"),copy=E("button","复制路径"),more=E("button",opened.has(key)?"收起":"时间");n.className=f.className=b.className="n";
+copy.onclick=()=>{const t=E("textarea");t.value=e.path;document.body.append(t);t.select();document.execCommand("copy");t.remove();copy.textContent="已复制";setTimeout(()=>copy.textContent="复制路径",1200)};
+more.onclick=()=>{opened.has(key)?opened.delete(key):opened.add(key);draw()};b.append(copy," ",more);r.append(pick,E("td",e.kind),p,s,z,n,f,b);rows.append(r);
+if(opened.has(key)){const x=E("tr"),t=E("td"),u=E("div");t.colSpan=8;u.className="uses";uses.forEach(v=>u.append(E("div",`${nth(v.attempt)} ${clock(v.seconds)}`+(v.x!=null?`  位置 ${v.x}, ${v.z}`:"")+(v.angle!=null?`  朝向 ${v.angle}°`:""))));t.append(u);x.append(t);rows.append(x)}}
+$("count").textContent=`显示 ${shown} 个`;$("picked").textContent=`已勾选 ${picked.size} 个`;$("save").disabled=!picked.size||!$("group").value.trim()}
+const pack=()=>{const group=$("group").value.trim(),by=new Map([...D.effects,...D.sets].filter(e=>e.preset&&picked.has(e.preset.path)).map(e=>[e.preset.path,e.preset]));return{schema:"vfx-recorder-preset-pack",version:1,groups:[group],presets:[...by.values()].map(p=>({...p,group}))}};
+$("group").value=D.duty.slice(0,80);$("group").oninput=draw;$("all").onclick=()=>{seen.forEach(p=>picked.add(p));draw()};$("none").onclick=()=>{picked.clear();draw()};
+$("save").onclick=()=>{const a=E("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(pack(),null,2)],{type:"application/json"}));a.download=`预设包 ${$("group").value.trim()} ${picked.size}个.json`.replace(/[\\/:*?"<>|]/g,"_");a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)};
+for(const i of["find","who","when","fresh"])$(i).oninput=draw;draw();
+</script></body></html>

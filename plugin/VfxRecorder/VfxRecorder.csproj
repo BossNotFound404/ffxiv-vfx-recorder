@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.7.0</Version>
+    <Version>0.8.0</Version>
     <DalamudLibPath Condition="'$(DalamudLibPath)' == ''">$(AppData)\XIVLauncher\addon\Hooks\dev</DalamudLibPath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
@@ -13,10 +13,12 @@
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="Dalamud;Dalamud.Bindings.ImGui;Lumina">
+    <Reference Include="Dalamud;Dalamud.Bindings.ImGui;FFXIVClientStructs;InteropGenerator.Runtime;Lumina;Lumina.Excel">
       <HintPath>$(DalamudLibPath)\%(Identity).dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Compile Include="../../tools/replay-list/ReplayFile.cs;../../tools/replay-list/PacketMap.cs;../../tools/replay-list/EffectList.cs;../../tools/replay-list/SceneStages.cs;../../tools/replay-list/PresetMaker.cs;../../tools/replay-list/GameTables.cs" LinkBase="ReplayList" />
+    <EmbeddedResource Include="../../tools/graphics/generic_sequence_import.jsx" LogicalName="generic_sequence_import.jsx" />
     <None Update="VfxRecorder.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -101,10 +101,10 @@ internal static class FanSequenceExporter
     }
 
     internal static async Task<(int ExitCode, string Output, string Error)> RunToolForResultAsync(
-        ProcessStartInfo start, string operation, CancellationToken cancellation)
+        ProcessStartInfo start, string operation, CancellationToken cancellation, TimeSpan? limit = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        deadline.CancelAfter(ExportTimeout);
+        deadline.CancelAfter(limit ?? ExportTimeout);
         deadline.Token.ThrowIfCancellationRequested();
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"无法启动{operation}工具。");
         Task<string> standardOutput = ReadDiagnosticsAsync(process.StandardOutput, deadline.Token);
@@ -123,7 +123,7 @@ internal static class FanSequenceExporter
             using var exitWait = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             await process.WaitForExitAsync(exitWait.Token).ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
-            throw new TimeoutException($"{operation}超过 15 分钟。");
+            throw new TimeoutException($"{operation}超过 {(limit ?? ExportTimeout).TotalMinutes:0} 分钟。");
         }
         return (process.ExitCode, standardOutput.Result, standardError.Result);
     }

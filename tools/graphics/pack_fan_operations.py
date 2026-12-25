@@ -10,14 +10,17 @@ import os
 import re
 import struct
 import time
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 
 import numpy as np
 import OpenEXR
 from PIL import Image
 
 from pack_rt0_exr import write_rgb
+import export_integrity
+import frame_threads
 import raw_pack
+import recording_name
 from pack_terrain_fan import ASSET, ASSET_SHA256
 import video_layers
 
@@ -25,12 +28,14 @@ import video_layers
 HEADER = struct.Struct("<8s6I")
 EDGE = 16
 TILE = np.dtype([("id", "<u4"), ("samples", "<f2", (EDGE, EDGE, 8))])
+NEUTRAL = (0, 0, 0, 0, 0, 0, 0, 15)   # a sample that leaves the picture as it is
 QPC_MAX = 2**63 - 1
 PRESENT_MAX = 2**32 - 1
 DEFAULT_IMPORTER = "导入全屏蓝扇.jsx"
 GENERIC_IMPORTER = "导入通用特效序列.jsx"
 GENERIC_SCHEMA = "generic-native-operation-sequence-v1"
 GENERIC_KEY = re.compile(r"[0-9a-f]{16}")
+MAX_GENERIC_KEYS = 128
 EXR_TEMPLATE = "_ae/exr-linear-off-template.aep"
 EXR_TEMPLATE_IMAGE = "_ae/exr-linear-off-template.exr"
 
@@ -124,24 +129,31 @@ def generic_preview_files(report, times, importer):
     w, h, fps = report["width"], report["height"], report["outputFps"]
     mapping = report["timelineSourceIndices"]
     formats = report.get("formats", ["exr"])
+    name = recording_name.media_name(report)
     template = exr_template_files() if "exr" in formats else {}
     config = {"width": w, "height": h, "previewFps": fps, "previewFrames": len(mapping),
               "duration": len(mapping) / fps, "times": times, "formats": formats,
               "exr": {"multiply": "01-multiply/multiply_000001.exr", "add": "02-add/add_000001.exr"} if "exr" in formats else None,
-              "video": {fmt: video_layers.video_paths(fmt) for fmt in formats if fmt in video_layers.VIDEO_FORMATS},
+              "name": name,
+              "video": {fmt: video_layers.video_paths(fmt, name) for fmt in formats if fmt in video_layers.VIDEO_FORMATS},
               "exrTemplate": EXR_TEMPLATE if template else None}
     if report["previewTiming"] == "native_schedule_slots":
         config.update(sourceFps=report["previewGrid"]["rate"], timelineSourceIndices=mapping)
     names = {"exr": "EXR 序列（01-multiply、02-add）", "h264": "H.264 双视频（03-video 中的 .mp4）",
              "prores": "ProRes 4444 双视频（03-video 中的 .mov）"}
-    guide = (f"本目录包含：{'、'.join(names[f] for f in formats)}。画面 {w}×{h}，{fps} fps。\n\n"
+    guide = ((f"素材：{name}\n\n" if name else "") +
+             f"本目录包含：{'、'.join(names[f] for f in formats)}。画面 {w}×{h}，{fps} fps。"
+             + ("「…_预览.png」是这条素材的透明底预览图。" if report.get("preview") else "") + "\n\n"
              f"After Effects：选「文件 › 脚本 › 运行脚本文件」，运行「{importer}」。脚本会建立合成，"
              "并把工程设为「工作色彩空间：无、不线性化、不用 1.0 灰度系数混合」（已有工程会先询问）。"
              "EXR 会自动设为「线性光：关」；若自动设置失败，脚本会提示手动修改。\n\n"
              "其他软件（Premiere、DaVinci 等）使用双视频：把 multiply 放在你的画面之上并设为「正片叠底 / 相乘」，"
              "add 放在最上层并设为「相加 / 线性减淡（添加）」。不要用「滤色」代替「相加」。\n\n"
-             "图层记录的是游戏后处理之前的颜色，按屏幕值直接合成即可，与游戏画面的观感基本一致。"
-             "视频把超过 1 的高光截断为白色，需要完整精度时请导出 EXR。\n")
+             "图层记录的是游戏后处理之前的颜色，按屏幕值直接合成。游戏之后还会提亮画面，所以明亮的特效可能比游戏里偏暗："
+             "After Effects 导入时可选「相加层提亮」，默认关闭；其他软件可把 add 层提亮约 1.4 倍。很淡的特效不用提亮。"
+             "视频把超过 1 的高光截断为白色，需要完整精度时请导出 EXR。\n\n"
+             "如果有 04-audio 文件夹，里面是这个特效的音效（WAV）。After Effects 导入时会放到对应时间；"
+             "其他软件请看其中「音效.json」里的 start（从画面第一帧起的秒数）。\n")
     files = {
         "sequence.json": json.dumps(report, indent=2, allow_nan=False).encode("utf-8") + b"\n",
         importer: Path(__file__).with_name("generic_sequence_import.jsx").read_text(encoding="utf-8-sig")
@@ -255,7 +267,7 @@ def inspect_index(path):
     if generic:
         keys = record.get("genericKeys")
         if (record.get("captureExtent") != "full_target" or record.get("status") != "complete"
-                or not isinstance(keys, list) or not 1 <= len(keys) <= 16 or len(set(keys)) != len(keys)
+                or not isinstance(keys, list) or not 1 <= len(keys) <= MAX_GENERIC_KEYS or len(set(keys)) != len(keys)
                 or not all(isinstance(k, str) and GENERIC_KEY.fullmatch(k) for k in keys)
                 or record.get("layerModel") != "affine_rgb_black_white_plates_gray_check"
                 or not record.get("manualStopMode")):
@@ -329,6 +341,17 @@ def move_with_retry(source, target, attempts=40, delay=0.25, replace=False):
             if attempt == attempts - 1:
                 raise
             time.sleep(delay)
+
+
+def write_manifest(folder, report):
+    """Replace sequence.json in one step: a reader sees the old or the new one, never half of it (S9b)."""
+    handle, temp = mkstemp(prefix=".sequence.", suffix=".partial", dir=folder)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        move_with_retry(temp, Path(folder) / "sequence.json", replace=True)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 def verify_frame_size(path, frame):
@@ -444,6 +467,53 @@ def decode_samples(pixels, path):
     return pixels[..., :3], controls[..., 1:], transmission
 
 
+def decode_tiles(path, frame, w, h):
+    """decode_frame for the recorded tiles alone, (tile, EDGE, EDGE, ...); every other pixel is neutral."""
+    records, digest = read_tiles(path, frame, w, h)
+    ids, samples = records["id"], records["samples"]
+    tiles_x, tiles_y = math.ceil(w / EDGE), math.ceil(h / EDGE)
+    beyond = []   # the last tiles can reach out of the picture; what they hold there does not count
+    if w % EDGE:
+        beyond.append((ids % tiles_x == tiles_x - 1, np.s_[:, :, w % EDGE:]))
+    if h % EDGE:
+        beyond.append((ids // tiles_x == tiles_y - 1, np.s_[:, h % EDGE:]))
+    if beyond:
+        samples = samples.copy()
+        for last, outside in beyond:
+            part = samples[last]
+            part[outside] = NEUTRAL
+            samples[last] = part
+    return ids, *decode_samples(samples, path), digest
+
+
+def tile_picture(ids, tiles, neutral, w, h):
+    """A whole 16-bit RGB picture from its quantized tiles."""
+    tiles_x, tiles_y = math.ceil(w / EDGE), math.ceil(h / EDGE)
+    canvas = np.full((tiles_y * EDGE, tiles_x * EDGE, 3), neutral, "<u2")
+    canvas.reshape(tiles_y, EDGE, tiles_x, EDGE, 3).swapaxes(1, 2)[ids // tiles_x, ids % tiles_x] = tiles
+    return canvas[:h, :w].tobytes()
+
+
+def video_frame(path, frame, w, h, find_brightest):
+    """What a frame gives the videos, the search for the brightest one and the look at the edge: the same bytes and
+    numbers as from decode_frame, without going over the empty part of the picture. Runs on several threads."""
+    ids, emission, gain, trans, digest = decode_tiles(path, frame, w, h)
+    emission = np.asarray(emission, np.float32)
+    layers = {name: (tile_picture(ids, video_layers.quantize(data), neutral, w, h), video_layers.out_of_range(data))
+              for name, data, neutral in (("multiply", gain, 65535), ("add", emission, 0))}
+    light = area = None
+    if find_brightest and frame["tileCount"]:
+        try:
+            light = BrightestFrame.light_of(emission)
+            if not light:
+                area = BrightestFrame.area_of(emission, gain, trans)
+        except MemoryError as error:
+            light = error   # ends the search, not the export
+    edge = EdgeContact.count(*(EdgeContact.lines(np.frombuffer(layers[name][0], "<u2").reshape(h, w, 3))
+                               for name in ("multiply", "add")))
+    return digest, layers, light, area, edge
+
+
 def cycle_bounds(frames, *, first_only=False):
     """Choose one run with measured neutral frames on both sides."""
     candidates = []
@@ -471,8 +541,111 @@ def cycle_bounds(frames, *, first_only=False):
     return first, last
 
 
+class EdgeContact:
+    """Whether the effect goes on beyond the picture, asked of the outermost pixels of every frame.
+
+    Set by 103 recordings: a glow of 4 % that is cut off cannot be seen, nor is a spark missed that leaves
+    the picture (up to 7 pixels wide at 1440 lines).
+    """
+
+    VISIBLE = 0.075
+
+    def __init__(self, height):
+        self.wide = max(1, height // 90)
+        self.frames, self.strongest = 0, 0.0
+
+    @staticmethod
+    def lines(picture):
+        return np.concatenate((picture[0], picture[-1], picture[:, 0], picture[:, -1]))
+
+    @classmethod
+    def count(cls, multiply, add):
+        """From quantized lines: how many pixels show something, and the most any of them holds (0 to 1)."""
+        shown = np.maximum(65535 - multiply, add).max(axis=1)
+        return int(np.count_nonzero(shown >= cls.VISIBLE * 65535)), int(shown.max()) / 65535
+
+    @classmethod
+    def measure(cls, gain, emission):
+        return cls.count(*(video_layers.quantize(cls.lines(layer)) for layer in (gain, emission)))
+
+    def add(self, pixels, strongest):
+        self.frames += pixels >= self.wide
+        self.strongest = max(self.strongest, strongest)
+
+    def report(self):
+        return {"visibleFrames": self.frames, "strongest": round(self.strongest, 4)}
+
+
+class BrightestFrame:
+    """The frame operation_review would pick: most emitted light, then the larger visible area.
+
+    It only serves the preview picture, so a failure here (S9b) ends the search and not the export.
+    """
+
+    def __init__(self, folder, width, height):
+        self.folder, self.size = folder, (width, height)
+        self.index = self.problem = self.frame = self.area = None
+        self.light = -1.0
+
+    @staticmethod
+    def light_of(emission):
+        # The samples are half floats, so this sum is exact and does not depend on their order.
+        return float(np.einsum("ij->j", np.maximum(emission, 0).reshape(-1, 3), dtype=np.float64) @ [0.2126, 0.7152, 0.0722])
+
+    @staticmethod
+    def area_of(emission, gain, trans):
+        return int(np.count_nonzero(np.any(emission != 0, axis=-1) | np.any(gain != 1, axis=-1) | (trans != 1)))
+
+    def add(self, frame, emission, gain, trans):
+        """Returns the single-precision emission when it got that far, for the caller to reuse."""
+        if self.problem:
+            return None
+        shown = None
+        try:
+            shown = np.asarray(emission, np.float32)
+            self._weigh(frame, self.light_of(shown), lambda: self.area_of(emission, gain, trans))
+        except (MemoryError, OSError, ValueError) as error:
+            self._give_up(error)
+        return shown
+
+    def add_measured(self, frame, light, area):
+        """The same for a frame whose light is known; its area may be None as long as it is not needed."""
+        if self.problem:
+            return
+        try:
+            if isinstance(light, Exception):
+                raise light
+            self._weigh(frame, light, lambda: self._area_again(frame) if area is None else area)
+        except (MemoryError, OSError, ValueError) as error:
+            self._give_up(error)
+
+    def _give_up(self, error):
+        self.index, self.problem = None, f"无法比较各帧的亮度：{type(error).__name__} {error}"
+
+    def _area_again(self, frame):
+        return self.area_of(*decode_frame(self.folder / frame["file"], frame, *self.size)[:3])
+
+    def _weigh(self, frame, light, measure):
+        if light < self.light:
+            return
+        area = None
+        if light == self.light or not light:   # the area only decides between equally bright frames
+            area = measure()
+            if not area:
+                return
+            if light == self.light:
+                if self.area is None:
+                    self.area = self._area_again(self.frame)
+                if area <= self.area:
+                    return
+        self.light, self.area, self.frame, self.index = light, area, frame, frame["index"]
+
+
 def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
-           precision="half", crop=False, coverage=False, progress=None, formats=("exr",), ffmpeg=None):
+           precision="half", crop=False, coverage=False, progress=None, formats=("exr",), ffmpeg=None,
+           name=None, label=None, find_brightest=False):
+    """name: prefix of the video files (S9); label: what was recorded, kept in sequence.json;
+    find_brightest: also report the frame the review would show first, for the preview picture."""
     if precision not in ("half", "full"):
         raise ValueError("EXR precision must be half or full.")
     formats = video_layers.parse_formats(",".join(formats))
@@ -518,14 +691,38 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
         source_evidence = []
         windows = {"multiply": [], "add": []}
         stored = 0
-        writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage) if videos else None
+        writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage, name) if videos else None
+        brightest = BrightestFrame(index.parent, w, h) if find_brightest and record["schema"] == GENERIC_SCHEMA else None
+        edge = EdgeContact(h)
+        # Videos alone need only the recorded tiles; image sequences go over the whole picture.
+        by_tiles = writers is not None and not exr and not coverage
+        # Measured: 4.3 times the stored frame while it is worked on, then its two pictures.
+        ready = frame_threads.in_order(
+            lambda f: video_frame(index.parent / f["file"], f, w, h, brightest is not None), frames,
+            frame_threads.workers(5 * max(f["bytes"] for f in frames) + 12 * w * h)) if by_tiles else None
         try:
             for i, frame in enumerate(frames):
-                emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
+                if by_tiles:
+                    sha, layers, light, area, contact = next(ready)
+                else:
+                    emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
+                    contact = EdgeContact.measure(gain, emission)
+                edge.add(*contact)
                 sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
                 if record.get("samplingMode") == "paced_qpc":
                     sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
                 source_evidence.append(sample)
+                if by_tiles:
+                    if light is not None:
+                        brightest.add_measured(frame, light, area)
+                    writers.write_ready(layers, repeats[i])
+                    if progress:
+                        progress("export", i + 1, len(frames))
+                    continue
+                shown = None
+                if brightest and frame["tileCount"]:
+                    # Single precision once: the video writers below need the same conversion.
+                    shown = brightest.add(frame, emission, gain, trans)
                 tag = f"{i+1:06}"
                 if exr:
                     n, window = write_layer(stage / "01-multiply" / f"multiply_{tag}.exr", gain, 1.0, precision, crop)
@@ -535,7 +732,7 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
                     stored += n
                     windows["add"].append(window)
                 if writers:
-                    writers.write(gain, emission, repeats[i])
+                    writers.write(gain, emission if shown is None else shown, repeats[i])
                 if coverage:
                     alpha = np.rint(np.clip(1 - trans, 0, 1) * 65535).astype(np.uint16)
                     Image.fromarray(alpha).save(stage / "coverage" / f"coverage_{tag}.png")
@@ -549,6 +746,9 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
             if writers:
                 writers.abort()
             raise
+        finally:
+            if ready:
+                ready.close()
         if hashlib.sha256(index.read_bytes()).hexdigest() != index_hash:
             raise ValueError("The source index changed during export.")
         generic = record["schema"] == GENERIC_SCHEMA
@@ -589,12 +789,23 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
                                   "plates; coverage PNG is an approximate preview (1 - mean Multiply).")
             # 0.7: formats are chosen independently; videos hold display values
             # clipped to [0, 1] (see video_layers.py for the locked encoder).
-            report.update(formats=formats, previewSourceTimes=times)
+            report.update(formats=formats, previewSourceTimes=times, edge=edge.report())
             if not exr:
                 report.update(exrPrecision=None, dataWindows=None)
             if videos:
                 report.update(video=video_summary, videoClippedPixels=writers.clipped,
                               ffmpeg={"path": str(ffmpeg), "version": video_layers.ffmpeg_version(ffmpeg)})
+            # 0.7.1: name, size and SHA-256 of every layer file, so a later scan
+            # can tell a complete export from a damaged one.
+            report["integrity"] = export_integrity.record(stage, formats, len(frames), name)
+            if brightest and brightest.index is not None:
+                report["brightestFrame"] = brightest.index
+            elif brightest and brightest.problem:
+                report["brightestSkipped"] = brightest.problem
+            if name:
+                report["mediaName"] = name
+            if label:
+                report["label"] = label
         for name, data in preview_files(report, times, GENERIC_IMPORTER if generic else DEFAULT_IMPORTER).items():
             (stage / name).parent.mkdir(parents=True, exist_ok=True)
             (stage / name).write_bytes(data)
