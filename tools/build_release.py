@@ -34,7 +34,7 @@ WORKERS={
 }
 ESSENTIAL={
     'README.md','CONTRIBUTING.md','LICENSE','THIRD-PARTY-NOTICES.txt','requirements.txt','requirements-build.txt',
-    'docs/release/原生采集说明.md','docs/release/GreenScreenDrawProbe.lab.ini.example',
+    'docs/release/原生采集说明.md','docs/release/安装说明.txt','docs/release/GreenScreenDrawProbe.lab.ini.example',
     'docs/windows-export-notices/BINARY-NOTICES.txt','plugin/VfxRecorder/VfxRecorder.csproj','plugin/VfxRecorder/VfxRecorder.json',
     'tools/build_release.py','tools/graphics/draw_probe/build_addon.cmd','tools/graphics/draw_probe/build_replay_draw_packet.cmd',
     'tools/graphics/draw_probe/draw_probe.cpp','tools/graphics/draw_probe/replay_draw_packet.cpp',
@@ -177,7 +177,7 @@ def build(source,work,main,native,args):
     shutil.copytree(source/'docs/presets',main/'docs/presets')
     copy_files(source,native,['LICENSE','THIRD-PARTY-NOTICES.txt'])
     copy_files(native_build,native,[ADDON])
-    copy_files(source/'docs/release',native,['GreenScreenDrawProbe.lab.ini.example'])
+    copy_files(source/'docs/release',native,['GreenScreenDrawProbe.lab.ini.example','安装说明.txt'])
     guide=(source/'docs/release/原生采集说明.md').read_text(encoding='utf8')
     native_sha=hash_file(native/ADDON)
     (native/'原生采集说明.md').write_text(guide,encoding='utf8')

@@ -45,11 +45,31 @@
 
 ### 安装
 
-1. 拿到插件包和 `Native` 采集扩展包，两个要用同一版。在 [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) 下载，或者用 `tools/build_release.py` 从源码构建（需要 .NET、MSVC 和 Python，见[开发与贡献](CONTRIBUTING.md)）。
-2. 插件包完整解压到一个固定的文件夹。在游戏里输入 `/xlsettings`，打开「实验性 › 开发插件位置」，添加里面的 `VfxRecorder.dll`，然后在 `/xlplugins` 里启用。
-3. **退出游戏**，把 `FFxivGreenScreenDrawProbe.addon64` 放到 ReShade 所在的游戏目录。
-4. 先建一个文件夹用来保存录制的原始数据，放在空间充足的硬盘上。把扩展包里的 `GreenScreenDrawProbe.lab.ini.example` 改名为 `GreenScreenDrawProbe.lab.ini` 放在扩展旁边，在 `ReportDirectory=` 后面填上这个文件夹的完整路径。
-5. 进游戏后，在 ReShade 的「附加组件」页确认扩展已经载入。
+从 [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) 下载两个包，**要用同一版**：
+
+| 下载 | 是什么 | 装在哪 |
+|---|---|---|
+| `VfxRecorder-v0.8.0-win-x64.zip` | 录制器插件和导出工具 | 一个固定的文件夹 |
+| `VfxRecorder-Native-v0.8.0-win-x64.zip` | 采集扩展 | 游戏目录 |
+
+**一、装插件**
+
+1. 把插件包完整解压到一个固定的文件夹。
+2. 在游戏里输入 `/xlsettings`，打开「实验性 › 开发插件位置」，添加里面的 `VfxRecorder.dll`，然后在 `/xlplugins` 里启用。
+
+**二、装采集扩展**
+
+1. **退出游戏**，把扩展包里的 `FFxivGreenScreenDrawProbe.addon64` 放到游戏目录，和 `ffxiv_dx11.exe` 在一起。升级时先把旧的移到别处备份。
+2. 第一次安装时，在空间充足的硬盘上建一个文件夹，用来保存录制的原始数据。把扩展包里的 `GreenScreenDrawProbe.lab.ini.example` 也放到游戏目录，改名为 `GreenScreenDrawProbe.lab.ini`，在 `ReportDirectory=` 后面填上这个文件夹的完整路径。
+3. 进游戏后，在 ReShade 的「附加组件」页确认扩展已经载入。录制器面板顶上的「采集扩展」圆点是绿色就可以录了。
+
+扩展包里的 `安装说明.txt` 有更细的步骤，以及怎样升级和卸载。
+
+**三、装摄影棚（建议）**
+
+在纯色棚里录最干净。从[绿幕的 Releases](https://github.com/BossNotFound404/ffxiv-green-screen/releases) 下载绿幕插件，第一次用还要下载棚包生成程序，做法见[绿幕安装说明](https://github.com/BossNotFound404/ffxiv-green-screen/blob/main/docs/install.md)。
+
+想从源码构建的，见[开发与贡献](CONTRIBUTING.md)。
 
 ### 录一个特效
 
