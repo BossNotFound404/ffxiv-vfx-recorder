@@ -231,6 +231,7 @@ try
     Require(FanSequenceExporter.SupportsAutoStart(fixtureExe), "An auto-start-capable exporter must match its marker.");
     await RejectAsync<InvalidOperationException>(() => Task.FromResult(FanSequenceBridge.FindReady(olderSession, true, true)), "立即录一段");
     await CheckAutoStart(session);
+    await CheckWriting(session);
     await CheckManualStop(session);
 
     await Publish(paced);
@@ -286,6 +287,24 @@ static Task Publish(FanSequenceRequest request)
 {
     FanSequenceBridge.PublishRequest(request);
     return Task.CompletedTask;
+}
+
+// A take that fills the picture is written for longer than it was recorded: over a minute for 6 GB.
+static async Task CheckWriting(FanProbeSession baseSession)
+{
+    var session = baseSession with { ProcessId = 61616 };
+    var request = WriteReady(session, 1, paced60: true, auto: true) with { ManualStop = true };
+    var limit = TimeSpan.FromSeconds(1);
+    await RejectAsync<TimeoutException>(() => FanSequenceBridge.AwaitReportFileAsync(request, limit, CancellationToken.None, writing: () => throw new InvalidOperationException()), "超时");
+    int writing = 0;
+    var wait = FanSequenceBridge.AwaitReportFileAsync(request, limit, CancellationToken.None, writing: () => Interlocked.Increment(ref writing));
+    await Task.Delay(3 * FanSequenceBridge.PollDelay);
+    Require(Volatile.Read(ref writing) == 0, "Nothing is being written while the effect is still recorded.");
+    File.WriteAllBytes(request.Report + ".frame-0.fanop", []);
+    await Task.Delay(limit + 3 * FanSequenceBridge.PollDelay);
+    Require(Volatile.Read(ref writing) == 1 && !wait.IsCompleted, "The first frame file ends the recording, is told once, and the rest may take its time.");
+    WriteCompleted(request, "complete", 240);
+    await wait.WaitAsync(limit);
 }
 
 static async Task CheckAutoStart(FanProbeSession baseSession)

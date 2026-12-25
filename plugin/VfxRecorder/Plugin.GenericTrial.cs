@@ -22,7 +22,9 @@ public sealed partial class Plugin
         internal readonly CancellationTokenSource Stop = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
         internal readonly Stopwatch Clock = new();
         internal Task<GenericOutput> Work = null!;
-        internal volatile bool Recording, Exporting, SaveRequested;
+        internal volatile bool Recording, Writing, Exporting, SaveRequested;
+        internal TimeSpan Recorded;   // set before Writing
+        internal string WritingNote => FormattableString.Invariant($"录完了，正在写进硬盘 {(Clock.Elapsed - Recorded).TotalSeconds:0} 秒");
         internal volatile string? ProgressFile;
         internal GenericSequence.Progress? Progress;
         internal long ProgressReadTicks;
@@ -31,6 +33,7 @@ public sealed partial class Plugin
         internal bool NeedsTarget;
     }
 
+    private const string WritingHint = "特效占的画面越大，写得越久，可能要一分钟以上。";
     private volatile GenericTrial? genericTrial;
     private volatile GenericOutput? genericOutput;
     private (Guid RunId, GenericSequence.Plan Plan)? genericPlan;
@@ -100,7 +103,8 @@ public sealed partial class Plugin
             WrappedPresetText($"{phase}……录制已结束，可以移动镜头。");
             return true;
         }
-        if (trial.Recording)
+        if (trial.Writing) WrappedPresetText($"{trial.WritingNote}。{WritingHint}");
+        else if (trial.Recording)
         {
             float limit = trial.Frames / 60f, elapsed = (float)trial.Clock.Elapsed.TotalSeconds;
             ImGui.ProgressBar(Math.Clamp(elapsed / limit, 0, 1), new System.Numerics.Vector2(-1, 0),
@@ -108,8 +112,11 @@ public sealed partial class Plugin
             WrappedPresetText(trial.SaveRequested ? "正在停止并保存……" : "正在录制。播放特效，录够后点「停止并保存」；到达最长秒数会自动停止。");
         }
         else WrappedPresetText("正在向采集扩展发送录制请求……");
-        if (trial.Recording && !trial.SaveRequested && PanelLook.Primary("停止并保存")) trial.SaveRequested = true;
-        ImGui.SameLine();
+        if (!trial.Writing)
+        {
+            if (trial.Recording && !trial.SaveRequested && PanelLook.Primary("停止并保存")) trial.SaveRequested = true;
+            ImGui.SameLine();
+        }
         if (ImGui.Button("取消录制")) Interlocked.Exchange(ref genericCancel, 1);
         return true;
     }
@@ -547,7 +554,8 @@ public sealed partial class Plugin
                 RecordingLabel.RequireWritable(library);
                 var label = RecordingLabel.Create(library, preset, target.GameBuild, DateTimeOffset.Now);
                 var take = await GenericSequence.RecordAsync(next.Session, next.Keys, next.Frames, next.Stop.Token,
-                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = new(play, next); }, label).ConfigureAwait(false);
+                    () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = new(play, next); },
+                    () => { next.Recorded = next.Clock.Elapsed; next.Writing = true; }, label).ConfigureAwait(false);
                 GenericSequence.RequireShown(take);
                 next.ProgressFile = GenericSequence.ProgressPath(take);
                 next.Exporting = true;

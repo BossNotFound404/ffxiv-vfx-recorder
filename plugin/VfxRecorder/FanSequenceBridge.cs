@@ -47,6 +47,8 @@ internal static class FanSequenceBridge
     internal static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(3);
     internal static readonly TimeSpan CaptureTimeout = TimeSpan.FromSeconds(90);
     internal const int TriggerTimeoutMs = 120_000;
+    // From the first frame file on: 6 GB, the most the extension holds, took 72 seconds on a slow disk.
+    internal static readonly TimeSpan WriteTimeout = TimeSpan.FromMinutes(5);
     internal static readonly TimeSpan PollDelay = TimeSpan.FromMilliseconds(120);
 
     internal static FanProbeSession CurrentSession()
@@ -278,11 +280,11 @@ internal static class FanSequenceBridge
     }
 
     internal static async Task AwaitReportFileAsync(FanSequenceRequest request, TimeSpan timeout, CancellationToken cancellation,
-        Action<SequenceSignal>? progress = null, Func<bool>? cancelRequested = null, Func<bool>? stopRequested = null)
+        Action<SequenceSignal>? progress = null, Func<bool>? cancelRequested = null, Func<bool>? stopRequested = null, Action? writing = null)
     {
         try
         {
-            await PollReportAsync(request, timeout, cancellation, progress, cancelRequested, stopRequested).ConfigureAwait(false);
+            await PollReportAsync(request, timeout, cancellation, progress, cancelRequested, stopRequested, writing).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when ((request.AutoStart || request.ManualStop) && cancellation.IsCancellationRequested)
         {
@@ -313,7 +315,7 @@ internal static class FanSequenceBridge
     }
 
     private static async Task PollReportAsync(FanSequenceRequest request, TimeSpan timeout, CancellationToken cancellation,
-        Action<SequenceSignal>? progress, Func<bool>? cancelRequested, Func<bool>? stopRequested)
+        Action<SequenceSignal>? progress, Func<bool>? cancelRequested, Func<bool>? stopRequested, Action? writing)
     {
         var wait = Stopwatch.StartNew();
         bool waiting = false, triggered = false, sentControl = false;
@@ -333,6 +335,14 @@ internal static class FanSequenceBridge
                     waiting = true;
                     progress?.Invoke(SequenceSignal.WaitingForEffect);
                 }
+            }
+            // The extension keeps the frames in memory and writes them once the take is over, or the memory is full.
+            if (writing != null && File.Exists(request.Report + ".frame-0.fanop"))
+            {
+                writing();
+                writing = null;
+                timeout = WriteTimeout;
+                wait.Restart();
             }
             if (request.ManualStop && !triggered && HasRecordingSignal(request))
             {

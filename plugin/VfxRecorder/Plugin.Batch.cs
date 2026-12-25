@@ -618,10 +618,12 @@ public sealed partial class Plugin
             string detail = queue.Step switch
             {
                 BatchStep.Verify when verificationRun is { Phase: VerifyPhase.Empty or VerifyPhase.Playing } run => $" {run.Samples} 张",
-                BatchStep.Record when genericTrial is { Recording: true } trial => FormattableString.Invariant($" {trial.Clock.Elapsed.TotalSeconds:0.0} 秒"),
+                BatchStep.Record when genericTrial is { Recording: true, Writing: false } trial => FormattableString.Invariant($" {trial.Clock.Elapsed.TotalSeconds:0.0} 秒"),
                 _ => "",
             };
-            WrappedPresetText(queue.Current is { } current ? $"{current.Name}：{BatchStepLabel(queue.Step)}{detail}" : "正在准备下一个……");
+            string? writing = queue.Step == BatchStep.Record && genericTrial is { Writing: true } written ? written.WritingNote : null;
+            WrappedPresetText(queue.Current is { } current ? $"{current.Name}：{writing ?? BatchStepLabel(queue.Step) + detail}" : "正在准备下一个……");
+            if (writing != null) WrappedPresetText(WritingHint);
             WrappedPresetText(queue.NeedsScene ? "请不要动镜头和角色。" : "剩下的只是导出，可以移动镜头。");
             ImGui.BeginDisabled(queue.Stopping);
             if (ImGui.Button(queue.Stopping ? "正在停止……###batchStop" : stop + "###batchStop")) batchAction = queue.Stop;

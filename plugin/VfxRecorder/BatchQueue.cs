@@ -39,11 +39,12 @@ internal interface IBatchHost
 internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items)
 {
     internal const int FailuresInARow = 3;
-    // Steps with waits of their own end by themselves; these are for what never answers.
+    // Steps with waits of their own end by themselves; these are for what never answers. A take is waited for up to
+    // 90 seconds, and up to 5 minutes more while it is written (FanSequenceBridge.WriteTimeout).
     private static long Limit(BatchStep step) => step switch
     {
         BatchStep.Select => 30_000, BatchStep.Clear => 15_000, BatchStep.Aim => 15_000, BatchStep.Plan => 60_000,
-        BatchStep.Verify => 240_000, BatchStep.Record => 150_000, _ => long.MaxValue,
+        BatchStep.Verify => 240_000, BatchStep.Record => 420_000, _ => long.MaxValue,
     };
     private const long SettleLimit = 60_000;
 

@@ -138,7 +138,7 @@ internal static class GenericSequence
     }
 
     internal static async Task<Take> RecordAsync(FanProbeSession session, string[] keys, int frames,
-        CancellationToken cancellation, Func<bool> stopRequested, Action started, RecordingLabel? label = null)
+        CancellationToken cancellation, Func<bool> stopRequested, Action started, Action writing, RecordingLabel? label = null)
     {
         Require(keys.Length is >= 1 and <= MaxKeys && keys.Distinct().Count() == keys.Length && keys.All(IsKey), "所选绘制标识无效。");
         Require(frames is >= 2 and <= MaxFrames, "录制帧数超出范围。");
@@ -164,7 +164,7 @@ internal static class GenericSequence
             WriteArmFile(request, command, false);
             requested = true;
             started();
-            await AwaitReportFileAsync(request, CaptureTimeout, cancellation, null, null, stopRequested).ConfigureAwait(false);
+            await AwaitReportFileAsync(request, CaptureTimeout, cancellation, null, null, stopRequested, writing).ConfigureAwait(false);
         }
         catch
         {

@@ -150,6 +150,14 @@ internal static class BatchChecks
                 items[1].Status == BatchStatus.Waiting && !game.Log.Contains("Select:e2"), "停止不对：" + step);
         }
 
+        // A take that fills the picture is written to a slow disk for minutes, as long as the recorder itself waits for it.
+        long begun = 0;
+        game = new Game { OnBegin = (step, _) => { if (step == BatchStep.Record) begun = game!.Clock; } };
+        game.Answer = (step, _) => step == BatchStep.Record && game.Clock - begun < 390_000 ? BatchPoll.Waiting : BatchPoll.Finished;
+        queue = new BatchQueue(game, items = Items(1));
+        Run(queue, game, 5000);
+        Require(items[0].Status == BatchStatus.Done, "写硬盘很久的录制不应当作没有回应：" + items[0].Note);
+
         // Nothing waits for ever.
         foreach (var step in new[] { BatchStep.Select, BatchStep.Clear, BatchStep.Aim, BatchStep.Verify, BatchStep.Plan, BatchStep.Record })
         {

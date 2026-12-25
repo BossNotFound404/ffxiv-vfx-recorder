@@ -116,7 +116,7 @@ public sealed partial class Plugin
     // An effect that goes on by itself: no need to wait for the longest take.
     private void DrawEnough()
     {
-        if (genericTrial is not { Recording: true, Exporting: false } trial) return;
+        if (genericTrial is not { Recording: true, Writing: false, Exporting: false } trial) return;
         ImGui.SameLine();
         ImGui.BeginDisabled(trial.SaveRequested);
         if (PanelLook.Primary("录够了，停止并保存###oneEnough")) trial.SaveRequested = true;
