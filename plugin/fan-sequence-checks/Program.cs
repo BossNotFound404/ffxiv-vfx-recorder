@@ -170,8 +170,21 @@ try
     string pluginFolder = Directory.CreateDirectory(Path.Combine(workspace.FullName, "插件 安装目录")).FullName;
     var pluginAssembly = new FileInfo(Path.Combine(pluginFolder, "VfxRecorder.dll"));
     string fixtureExe = FanSequenceExporter.ToolPath(pluginAssembly);
-    Require(fixtureExe == Path.Combine(pluginFolder, "FanExport", "GreenScreenFanExport.exe"),
+    Require(fixtureExe == Path.Combine(pluginFolder, "Tools", "GreenScreenFanExport.exe"),
         "Resolve the exporter beside the host-supplied plugin DLL in a different directory from the test process.");
+    // 0.8.1: the three exporters share one folder, and with it one Python runtime.
+    var sharedPlugin = new FileInfo(Path.Combine(workspace.FullName, "共用", "VfxRecorder.dll"));
+    string sharedTools = Directory.CreateDirectory(Path.Combine(sharedPlugin.DirectoryName!, "Tools")).FullName;
+    string Sha(string file) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file)));
+    string Shared(string name) { string path = Path.Combine(sharedTools, name); File.WriteAllText(path, name); return path; }
+    string sharedTower = Shared("VfxTowerExport.exe"), sharedReview = Shared("VfxDrawReview.exe"), sharedReplay = Shared("replay_draw_packet.exe");
+    File.WriteAllText(Path.Combine(sharedTools, "tower-export-capabilities.json"),
+        $$"""{"protocol":"tower-paced-operation-export-v1","exeSha256":"{{Sha(sharedTower)}}"}""");
+    File.WriteAllText(Path.Combine(sharedTools, "draw-review-capabilities.json"),
+        $$"""{"protocol":"draw-pair-review-v1","frozenControlV1":true,"exeSha256":"{{Sha(sharedReview)}}","replayExeSha256":"{{Sha(sharedReplay)}}"}""");
+    Require(TowerSequence.ToolPath(sharedPlugin) == sharedTower, "The tower exporter is in the shared folder.");
+    Require(VfxRecorder.FrozenDrawControls.Find(sharedPlugin) is { } controls && controls.Tool == sharedReview && controls.Replay == sharedReplay,
+        "The draw reviewer and its replay program are in the shared folder.");
     foreach (FileInfo? invalid in new FileInfo?[] { null, new("VfxRecorder.dll"), new(pluginFolder) })
         await RejectAsync<InvalidOperationException>(() => Task.FromResult(FanSequenceExporter.ToolPath(invalid)), "插件 DLL 绝对路径");
     await RejectAsync<FileNotFoundException>(() => FanSequenceExporter.ExportAsync(fixtureExe, recording, default), "缺少");

@@ -15,7 +15,7 @@ internal sealed record FrozenDrawControls(string Tool, string Replay, string Rep
 
     internal static FrozenDrawControls? Find(FileInfo assembly, string capability = "frozenControlV1")
     {
-        string folder = System.IO.Path.Combine(FanSequenceExporter.PluginDirectory(assembly), "DrawReview");
+        string folder = FanSequenceExporter.ToolsDirectory(assembly);
         string tool = System.IO.Path.Combine(folder, "VfxDrawReview.exe");
         const string marker = "draw-review-capabilities.json";
         if (!FanSequenceExporter.HasCapability(tool, marker, "draw-pair-review-v1", capability)) return null;

@@ -31,10 +31,10 @@ python tools\graphics\fixtures\same_present_multikey\run_fixture.py results\mult
 
 ## 可选的合组 EXR 复验
 
-完成上述硬件测试后，可在装有项目 `requirements.txt` 中 NumPy 和 OpenEXR 的 Python 环境中调用发布包内的 `DrawReview\VfxDrawReview.exe`。使用上一步的同一个回放程序，选择另一个新输出目录。示例中的 `release` 为已解压的主包目录。
+完成上述硬件测试后，可在装有项目 `requirements.txt` 中 NumPy 和 OpenEXR 的 Python 环境中调用发布包内的 `Tools\VfxDrawReview.exe`。使用上一步的同一个回放程序，选择另一个新输出目录。示例中的 `release` 为已解压的主包目录。
 
 ```cmd
-python tools\graphics\fixtures\same_present_multikey\check_group_export.py results\multikey\results.json results\group-export --review release\DrawReview\VfxDrawReview.exe --replay build\multikey\replay_draw_packet.exe
+python tools\graphics\fixtures\same_present_multikey\check_group_export.py results\multikey\results.json results\group-export --review release\Tools\VfxDrawReview.exe --replay build\multikey\replay_draw_packet.exe
 ```
 
 脚本先调用 `group-review` 导出乘法、加法两张 EXR，再用命令输出的回执 SHA‑256 调用 `--audit`，重新核对原报告、逐笔对照和 EXR。最后按像素计算第二张真实背景乘以乘法图层、加上加法图层的结果，与三笔连续绘制在该背景上的 GPU 输出比较。数值结果保存在 `checked-group-export.json`，两张 EXR 和原始回执在 `group-review` 子目录中。独立变更背景的实测仅来自此受控样例；常规采集回执仍只记录其自身拥有的证据。

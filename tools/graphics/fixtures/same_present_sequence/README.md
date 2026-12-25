@@ -6,7 +6,7 @@
 
 ~~~text
 python FIXTURE/run_burst.py OUT --addon PATH/FFxivGreenScreenDrawProbe.addon64 --reshade PATH/dxgi.dll
-DrawReview/VfxDrawReview.exe group-sequence OUT/native/clip-<实际标识>.json -o OUT/sequence
+Tools/VfxDrawReview.exe group-sequence OUT/native/clip-<实际标识>.json -o OUT/sequence
 python FIXTURE/check_holdout.py OUT/native/clip-<实际标识>.json OUT/sequence --phase-map OUT/phase-map.json -o OUT/ground-check.json
 python FIXTURE/test_sequence.py OUT/native/clip-<实际标识>.json -o OUT/rejections.json
 node FIXTURE/test_import_group_sequence.cjs OUT/sequence --packaged

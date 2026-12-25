@@ -13,7 +13,7 @@ internal sealed record PresetTextureJoin(string Report, string Receipt, string S
     {
         if (!Path.IsPathFullyQualified(report) || !string.Equals(Path.GetExtension(report), ".json", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("请选择原始绘制报告的 JSON 文件。");
-        string exe = Path.Combine(FanSequenceExporter.PluginDirectory(assembly), "DrawReview", "VfxDrawReview.exe");
+        string exe = Path.Combine(FanSequenceExporter.ToolsDirectory(assembly), "VfxDrawReview.exe");
         if (!FanSequenceExporter.HasCapability(exe, "draw-review-capabilities.json", "draw-pair-review-v1", "textureJoinV1"))
             throw new InvalidOperationException("当前 DrawReview 工具未提供纹理核对。请完整解压匹配的录制器主包。");
         string receipt = Path.Combine(Path.GetDirectoryName(manifest.Path)!, $"texture-join-{Guid.NewGuid():N}.json");

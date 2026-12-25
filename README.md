@@ -15,10 +15,10 @@
 
 | 版本 | 在哪里 | 状态 |
 |---|---|---|
-| **0.8.0** | `main` 分支 · [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) | 稳定版，作者在国服实测过；国际服只测过较早的开发版 |
-| 0.7.0 | [v0.7.0](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases/tag/v0.7.0) | 上一个稳定版 |
+| **0.8.1** | `main` 分支 · [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) | 稳定版，作者在国服实测过；国际服只测过较早的开发版 |
+| 0.8.0 | [v0.8.0](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases/tag/v0.8.0) | 上一个稳定版，功能相同，下载更大 |
 
-0.8.0 能做什么：
+0.8 能做什么：
 
 - **一键录制**：选特效、调镜头、点一个按钮，自动验证、播放、录制、导出。
 - **批量录制**：勾选一批特效自动录完，每个特效用自己的机位；没显示出来的会自动重放。
@@ -28,7 +28,7 @@
 - **多种输出**：H.264 或 ProRes 4444 双视频、EXR 序列、透明 PNG 单帧，附带音效和 After Effects 一键导入脚本。
 - **拍摄记录**：每条素材写明镜头、大小和位置，长度用米，画面上的点可以换算成场地坐标。
 
-和 0.7 相比改了什么、怎样升级，见[更新说明](docs/更新说明-0.8.0.md)；做不到什么，见[已知限制](docs/已知限制-0.8.md)。
+改了什么、怎样升级，见 [0.8.1](docs/更新说明-0.8.1.md) 和 [0.8.0](docs/更新说明-0.8.0.md) 的更新说明；做不到什么，见[已知限制](docs/已知限制-0.8.md)。
 
 ---
 
@@ -45,12 +45,12 @@
 
 ### 安装
 
-从 [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) 下载两个包，**要用同一版**：
+从 [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) 下载两个包：
 
 | 下载 | 是什么 | 装在哪 |
 |---|---|---|
-| `VfxRecorder-v0.8.0-win-x64.zip` | 录制器插件和导出工具 | 一个固定的文件夹 |
-| `VfxRecorder-Native-v0.8.0-win-x64.zip` | 采集扩展 | 游戏目录 |
+| `VfxRecorder-v0.8.1-win-x64.zip` | 录制器插件和导出工具 | 一个固定的文件夹 |
+| `VfxRecorder-Native-v0.8.1-win-x64.zip` | 采集扩展。装过 0.8.0 的不用换 | 游戏目录 |
 
 **一、装插件**
 

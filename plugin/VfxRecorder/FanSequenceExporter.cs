@@ -24,7 +24,10 @@ internal static class FanSequenceExporter
         return pluginAssembly.DirectoryName;
     }
 
-    internal static string ToolPath(FileInfo? pluginAssembly) => Path.Combine(PluginDirectory(pluginAssembly), "FanExport", ExeName);
+    // The exporters share one folder, and with it one copy of the Python runtime.
+    internal static string ToolsDirectory(FileInfo? pluginAssembly) => Path.Combine(PluginDirectory(pluginAssembly), "Tools");
+
+    internal static string ToolPath(FileInfo? pluginAssembly) => Path.Combine(ToolsDirectory(pluginAssembly), ExeName);
 
     internal static string OutputPath(FanSequenceRecording recording) =>
         Path.Combine(recording.Request.Session.Directory, Path.GetFileNameWithoutExtension(recording.Request.Report) + "-AE");
