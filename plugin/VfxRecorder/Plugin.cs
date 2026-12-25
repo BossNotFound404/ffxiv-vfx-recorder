@@ -108,7 +108,7 @@ public sealed partial class Plugin : IDalamudPlugin
     // A batch is busy between its steps too; the steps themselves ask for WorkBusy (R3).
     private bool IsBusy() => WorkBusy() || BatchActive;
 
-    private bool WorkBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null || StillBusy ||
+    private bool WorkBusy() => job != null || RendererFrameBusy || ReviewBusy || VerificationBusy || drawReviewTask != null || StillBusy || LoopBusy ||
         FolderWorkBusy;
 
     private bool IsUsingScene() => job?.UsingScene == true || RendererFrameBusy || VerificationUsingScene || batch is { NeedsScene: true };
@@ -539,6 +539,7 @@ public sealed partial class Plugin : IDalamudPlugin
         busyProvider.UnregisterFunc();
         lifetime.Cancel();
         CleanUpOnUnload();
+        if (!LoopBusy) CloseLoop();
         gameEffects?.Dispose();
         DisposeReview();
         DisposeRendererFrame();

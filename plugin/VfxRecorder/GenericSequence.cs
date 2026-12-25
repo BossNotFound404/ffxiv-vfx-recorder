@@ -15,7 +15,7 @@ namespace VfxRecorder;
 internal static class GenericSequence
 {
     internal const int MaxKeys = 128, DefaultFrames = 240, MaxFrames = 360;
-    internal const string Importer = "导入通用特效序列.jsx";
+    internal const string Importer = "导入通用特效序列.jsx", LoopImporter = "导入循环特效.jsx";
     private const int IndexLimit = 8 * 1024 * 1024;
 
     // One session-scoped generic key seen in playing samples and in none of the
@@ -607,6 +607,112 @@ internal static class GenericSequence
             "导出静态图", cancellation).ConfigureAwait(false);
         if (run.ExitCode != 0) throw new InvalidDataException((string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
         return ReadStill(run.Output, folder, frame, backing, preview);
+    }
+
+    // 0.9: a take that lasts, as a video that can go on for ever (tools/graphics/loop_export.py).
+    internal sealed record LoopPoint(int Start, int End, double Seconds, int Fade, string Quality)
+    {
+        internal string Text => FormattableString.Invariant($"每 {Seconds:0.0#} 秒循环一次 · ") + Quality switch
+        {
+            "close" => "接头几乎看不出", "slight" => "接头差别很小", _ => "接头差别较大，先看预览",
+        };
+    }
+
+    // The frames are small pictures on sheets, so that a loop can be watched before it is made.
+    internal sealed record LoopAnswer(LoopPoint[] Loops, double Fps, int[] Timeline, string? Reason, string[] Sheets, int Columns, int Rows, int Width, int Height)
+    {
+        internal string Nothing => Reason == "ends"
+            ? "这个特效会自己结束，不能循环。循环只适合一直播放的特效，比如地面范围、塔、场地机关。"
+            : "没有找到能接上的位置。如果特效本来会一直播放，录长一些再试，最好录到它重复两三遍。";
+
+        // What is on screen after so long: a frame, and near the joint the one it fades into (-1: none).
+        internal (int Frame, int Into, float Share) At(LoopPoint loop, double seconds)
+        {
+            int length = loop.End - loop.Start, tick = loop.Start + (int)((long)(Math.Max(0, seconds) * Fps) % length), step = tick - (loop.End - loop.Fade) + 1;
+            return step > 0 ? (Timeline[tick], Timeline[tick - length], step / (loop.Fade + 1f)) : (Timeline[tick], -1, 0);
+        }
+
+        internal int[] SheetsOf(LoopPoint loop) =>
+            Timeline[(loop.Start - loop.Fade)..loop.End].Select(f => f / (Columns * Rows)).Distinct().Order().ToArray();
+    }
+
+    internal sealed record LoopResult(string Folder, double Seconds, double CompSeconds)
+    {
+        internal string Summary => $"循环做好了，在素材文件夹里的「{Path.GetFileName(Folder)}」。在 AE 里运行那里面的「{LoopImporter}」。";
+    }
+
+    private static string LoopProgress(string work) => Path.Combine(work, "progress.json");
+    internal static Progress? ReadLoopProgress(string work) => ReadProgress(LoopProgress(work));
+
+    // A loop is a video; whoever exports EXR only gets the small one.
+    internal static string[] LoopFormats(string[] chosen) => chosen.Where(f => f != "exr").DefaultIfEmpty("h264").ToArray();
+
+    internal static IEnumerable<string> FindLoopArguments(string index, string folder, string work) =>
+        ["--index", index, "--find-loops", folder, "--loop-preview", work, "--progress", LoopProgress(work)];
+
+    internal static IEnumerable<string> LoopArguments(string index, string folder, int start, int end, string[] formats, string? ffmpeg, string work)
+    {
+        yield return "--index"; yield return index;
+        yield return "--loop"; yield return folder;
+        yield return "--loop-start"; yield return start.ToString(CultureInfo.InvariantCulture);
+        yield return "--loop-end"; yield return end.ToString(CultureInfo.InvariantCulture);
+        yield return "--formats"; yield return string.Join(',', formats);
+        if (!string.IsNullOrWhiteSpace(ffmpeg)) { yield return "--ffmpeg"; yield return ffmpeg.Trim(); }
+        yield return "--progress"; yield return LoopProgress(work);
+    }
+
+    internal static LoopAnswer ReadLoops(string work)
+    {
+        using var doc = JsonDocument.Parse(FanSequenceBridge.ReadFile(Path.Combine(work, "loops.json"), 1024 * 1024));
+        var r = doc.RootElement;
+        try
+        {
+            double fps = r.GetProperty("fps").GetDouble();
+            var timeline = r.GetProperty("timeline").EnumerateArray().Select(t => t.GetInt32()).ToArray();
+            var loops = r.GetProperty("loops").EnumerateArray().Select(l => new LoopPoint(l.GetProperty("start").GetInt32(), l.GetProperty("end").GetInt32(),
+                l.GetProperty("seconds").GetDouble(), l.GetProperty("fade").GetInt32(), l.GetProperty("quality").GetString() ?? "")).ToArray();
+            if (loops.Length == 0) return new(loops, fps, timeline, ReadString(r, "reason"), [], 0, 0, 0, 0);
+            var look = r.GetProperty("preview");
+            var names = look.GetProperty("sheets").EnumerateArray().Select(s => s.GetString() ?? "").ToArray();
+            var answer = new LoopAnswer(loops, fps, timeline, null, names.Select(n => Path.Combine(work, n)).ToArray(), ReadInt(look, "columns"), ReadInt(look, "rows"),
+                ReadInt(look, "width"), ReadInt(look, "height"));
+            Require(fps is > 0 and <= 240 && answer is { Columns: > 0 and <= 64, Rows: > 0 and <= 64, Width: > 0, Height: > 0 } &&
+                names.All(n => n.Length > 0 && n == Path.GetFileName(n) && File.Exists(Path.Combine(work, n))) &&
+                timeline.All(f => f >= 0 && f < names.Length * answer.Columns * answer.Rows) &&
+                loops.All(l => l.Fade >= 0 && l.Start >= l.Fade && l.End - l.Start > l.Fade && l.End <= timeline.Length), "循环点的结果不完整。");
+            return answer;
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { throw new InvalidDataException("循环点的结果不完整。"); }
+    }
+
+    internal static LoopResult ReadLoop(string output, string folder, int start, int end)
+    {
+        using var doc = JsonDocument.Parse(LastLine(output));
+        var r = doc.RootElement;
+        string made = ReadString(r, "folder") ?? "";
+        Require(made.Length > 0 && string.Equals(Path.GetDirectoryName(made), Path.GetFullPath(folder), StringComparison.OrdinalIgnoreCase) && Directory.Exists(made),
+            "循环没有写到这次录制的导出目录。");
+        double Number(string name) => r.TryGetProperty(name, out var v) && v.TryGetDouble(out double n) && n > 0 ? n : throw new InvalidDataException("循环的结果不完整。");
+        Require(ReadInt(r, "start") == start && ReadInt(r, "end") == end, "循环的结果与请求不符。");
+        return new(made, Number("seconds"), Number("compSeconds"));
+    }
+
+    internal static async Task<LoopAnswer> FindLoopsAsync(FileInfo? assembly, string index, string folder, string work, CancellationToken cancellation)
+    {
+        Directory.CreateDirectory(work);
+        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, FindLoopArguments(index, folder, work)), "查找循环点", cancellation).ConfigureAwait(false);
+        if (run.ExitCode != 0) throw new InvalidDataException((string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        return ReadLoops(work);
+    }
+
+    internal static async Task<LoopResult> MakeLoopAsync(FileInfo? assembly, string index, string folder, LoopPoint loop, string[] formats, string? ffmpeg, string work,
+        CancellationToken cancellation)
+    {
+        TryDelete(LoopProgress(work));
+        var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, LoopArguments(index, folder, loop.Start, loop.End, formats, ffmpeg, work)), "做成循环",
+            cancellation).ConfigureAwait(false);
+        if (run.ExitCode != 0) throw new InvalidDataException((string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
+        return ReadLoop(run.Output, folder, loop.Start, loop.End);
     }
 
     private static long Long(JsonElement e, string name) =>

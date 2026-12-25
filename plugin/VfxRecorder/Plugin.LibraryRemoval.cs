@@ -130,6 +130,7 @@ public sealed partial class Plugin
         batchRecorded.Clear();   // what is gone counts as not recorded
         if (genericOutput is { } output && !Directory.Exists(output.Folder)) genericOutput = null;
         if (stillFolder != null && !Directory.Exists(stillFolder)) stillFolder = null;
+        if (loopFolder != null && !Directory.Exists(loopFolder)) CloseLoop();
         reexportConfirm = null;
         if (lifetime.IsCancellationRequested) return;
         ScanExports();

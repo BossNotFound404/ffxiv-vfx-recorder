@@ -34,9 +34,13 @@ public sealed partial class Plugin
         }
     }
 
+    // What the sets of the library are made of; read on the panel's thread.
+    private Dictionary<string, IReadOnlyList<string>> PartsOfSets() =>
+        presetLibrary?.Presets.Where(p => p.Parts != null).ToDictionary(p => p.Path, p => (IReadOnlyList<string>)p.Parts!.Select(x => x.Path).ToArray()) ?? [];
+
     private void StartSounds(IReadOnlyList<GenericSequence.ExportEntry> entries)
     {
-        var parts = presetLibrary?.Presets.Where(p => p.Parts != null).ToDictionary(p => p.Path, p => (IReadOnlyList<string>)p.Parts!.Select(x => x.Path).ToArray()) ?? [];
+        var parts = PartsOfSets();
         var stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         var work = soundWork = new(entries.Count, stop);
         soundNotice = "";
