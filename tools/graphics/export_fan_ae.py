@@ -658,6 +658,7 @@ def main():
                         help="where the effect of --index in EXPORT_DIR can be joined into a loop, as JSON")
     action.add_argument("--loop", type=Path, metavar="EXPORT_DIR",
                         help="make a loop of --loop-start to --loop-end as videos in a folder of its own in EXPORT_DIR")
+    cli.add_argument("--loop-preview", type=Path, metavar="DIR", help="with --find-loops, write small pictures of the frames here")
     cli.add_argument("--loop-start", type=int, default=0, help="with --loop, first frame of the loop on the time line of the videos")
     cli.add_argument("--loop-end", type=int, default=0, help="with --loop, the frame after its last")
     cli.add_argument("--still-frame", type=int, default=0, help="0.8: with --still, zero-based raw frame")

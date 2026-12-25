@@ -1,4 +1,4 @@
-"""A lasting effect as a video that can go on for ever (after 0.8.1).
+"""A lasting effect as a video that can go on for ever (0.9).
 
 Effects that stay (ground marks, head markers, arena mechanisms) repeat, but a recording never holds
 two equal frames: their textures scroll at different speeds. So a loop is a stretch [start, end) whose
@@ -14,10 +14,13 @@ is only read. Frames are counted on the export's own time line (what the videos 
 """
 import json
 from pathlib import Path
+import shutil
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 import numpy as np
+from PIL import Image
 
 import frame_threads
 import recording_name
@@ -34,6 +37,8 @@ WHOLE, REPEAT = "起势加循环", "循环段"
 
 BACKGROUND = 0.25
 BUDGET = 512 << 20       # for the shrunken pictures find_loops() compares
+ANSWER = "loops.json"
+SHEET_COLUMNS, SHEET_ROWS, LONGEST = 12, 12, 256     # the small pictures the panel plays a loop from
 
 
 # ---- where to join ----------------------------------------------------------------------------------
@@ -94,8 +99,15 @@ def find(difference, strength, fps, most=MOST):
     return chosen[:most]
 
 
-def compare(folder, frames, w, h):
-    """(how far any two frames are apart, how far each is from nothing), 0-255, on a dark gray."""
+def ends(strength):
+    """Whether the effect is gone before the recording is."""
+    strength = np.asarray(strength)
+    return not strength.max() > 0 or strength[-1] < 0.1 * strength.max()
+
+
+def compare(folder, frames, w, h, progress=None):
+    """(how far any two frames are apart, how far each is from nothing), 0-255, on a dark gray; and the
+    shrunken pictures that says it from: (tiles, what they add to the gray, cells of a tile)."""
     from pack_fan_operations import EDGE, decode_tiles
     tiles = max(1, max(f["tileCount"] for f in frames))
     # 4 pixels to a cell; 8 when a long recording of a large effect would take too much memory.
@@ -109,19 +121,56 @@ def compare(folder, frames, w, h):
         shown = np.clip(BACKGROUND * gain + np.asarray(emission, np.float32), 0, 1) - BACKGROUND
         return ids.astype(np.int64), shown.reshape(len(ids), side, cell, side, cell, 3).mean((2, 4))
 
-    rows = list(frame_threads.in_order(shrink, frames, frame_threads.workers(6 * max(f["bytes"] for f in frames))))
+    rows = []
+    for row in frame_threads.in_order(shrink, frames, frame_threads.workers(6 * max(f["bytes"] for f in frames))):
+        rows.append(row)
+        if progress:
+            progress("find", len(rows), len(frames))
     used = np.unique(np.concatenate([ids for ids, _ in rows]))
     if not len(used):
-        return np.zeros((len(frames), len(frames))), np.zeros(len(frames))
+        return np.zeros((len(frames), len(frames))), np.zeros(len(frames)), (used, np.zeros((len(frames), 0, side, side, 3), np.float32), side)
     table = np.zeros((len(frames), len(used), side, side, 3), np.float32)
     for i, (ids, values) in enumerate(rows):
         table[i, np.searchsorted(used, ids)] = values
         rows[i] = None
-    table = table.reshape(len(frames), -1)
-    table *= 255
-    square = np.einsum("ij,ij->i", table, table)
-    apart = square[:, None] + square[None] - 2 * (table @ table.T)
-    return np.sqrt(np.maximum(apart, 0) / table.shape[1]), np.sqrt(square / table.shape[1])
+    flat = table.reshape(len(frames), -1)
+    square = np.einsum("ij,ij->i", flat, flat)
+    apart = square[:, None] + square[None] - 2 * (flat @ flat.T)
+    return (np.sqrt(np.maximum(apart, 0) / flat.shape[1]) * 255, np.sqrt(square / flat.shape[1]) * 255, (used, table, side))
+
+
+def write_sheets(folder, shrunken, w, h):
+    """The frames as small pictures on the gray, cut to where the effect is, many to a sheet."""
+    from pack_fan_operations import EDGE
+    used, table, side = shrunken
+    across = -(-w // EDGE)
+    seen = np.abs(table).max((0, 2, 3, 4)) > 1 / 255 if len(used) else np.zeros(0, bool)
+    if not seen.any():
+        return None
+    used, table = used[seen], table[:, seen]
+    y, x = used // across, used % across
+    top, left, rows, columns = y.min(), x.min(), y.max() - y.min() + 1, x.max() - x.min() + 1
+    # The last tiles can reach out of the picture.
+    size = min(columns * EDGE, w - left * EDGE), min(rows * EDGE, h - top * EDGE)
+    inside = -(-size[1] * side // EDGE), -(-size[0] * side // EDGE)
+    scale = min(1, LONGEST / max(inside))
+    cell_w, cell_h = max(1, round(inside[1] * scale)), max(1, round(inside[0] * scale))
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    names, per_sheet = [], SHEET_COLUMNS * SHEET_ROWS
+    for first in range(0, len(table), per_sheet):
+        sheet = Image.new("RGB", (SHEET_COLUMNS * cell_w, SHEET_ROWS * cell_h), (round(BACKGROUND * 255),) * 3)
+        for at, tiles in enumerate(table[first:first + per_sheet]):
+            canvas = np.zeros((rows, columns, side, side, 3), np.float32)
+            canvas[y - top, x - left] = tiles
+            canvas = canvas.swapaxes(1, 2).reshape(rows * side, columns * side, 3)[:inside[0], :inside[1]]
+            small = Image.fromarray(np.rint((canvas + BACKGROUND) * 255).clip(0, 255).astype(np.uint8))
+            if scale < 1:
+                small = small.resize((cell_w, cell_h), Image.Resampling.BOX)
+            sheet.paste(small, (at % SHEET_COLUMNS * cell_w, at // SHEET_COLUMNS * cell_h))
+        names.append(f"loop-{len(names) + 1}.png")
+        sheet.save(folder / names[-1], compress_level=1)
+    return {"sheets": names, "columns": SHEET_COLUMNS, "rows": SHEET_ROWS, "width": cell_w, "height": cell_h}
 
 
 def _take(index, folder):
@@ -140,11 +189,20 @@ def _take(index, folder):
     return index, folder, record, frames, report
 
 
-def find_loops(index, folder):
+def find_loops(index, folder, preview=None, progress=None):
+    """Where the take in ``folder`` can be joined, or why not; with small pictures of it in ``preview``."""
     index, folder, record, frames, report = _take(index, folder)
-    difference, strength = compare(index.parent, frames, record["fullTargetWidth"], record["fullTargetHeight"])
+    w, h, fps = record["fullTargetWidth"], record["fullTargetHeight"], report["outputFps"]
+    difference, strength, shrunken = compare(index.parent, frames, w, h, progress)
     timeline = np.asarray(report["timelineSourceIndices"])
-    return find(difference[np.ix_(timeline, timeline)], strength[timeline], report["outputFps"])
+    found = find(difference[np.ix_(timeline, timeline)], strength[timeline], fps)
+    for at in found:
+        at["fade"] = _fade(at["start"], at["end"], fps)
+    answer = {"loops": found, "fps": fps, "timeline": timeline.tolist(),
+              "reason": None if found else "ends" if ends(strength[timeline]) else "none"}
+    if preview and found:
+        answer["preview"] = write_sheets(preview, shrunken, w, h)
+    return answer
 
 
 # ---- the videos -------------------------------------------------------------------------------------
@@ -153,6 +211,20 @@ def blend(picture, other, step, steps):
     """Two 16-bit pictures, ``step`` of ``steps`` on the way from the first to the second."""
     a, b = np.frombuffer(picture, "<u2").astype(np.uint32), np.frombuffer(other, "<u2").astype(np.uint32)
     return ((a * (steps - step) + b * step + steps // 2) // steps).astype("<u2").tobytes()
+
+
+def _fade(start, end, fps):
+    return min(round(FADE_SECONDS * fps), start, (end - start) // 2)
+
+
+def _clear_leftovers(folder):
+    """What a run that was stopped half-way (the game closed) has left; one still at work is younger."""
+    for path in folder.glob(".loop-*"):
+        try:
+            if path.is_dir() and time.time() - path.stat().st_mtime > 3600:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def _plan(timeline, start, end, fade):
@@ -186,12 +258,12 @@ def export_loop(index, folder, start, end, formats=("h264",), ffmpeg_path=None, 
     if not formats:
         raise ValueError("循环只能导出为视频（H.264 或 ProRes）。")
     length = end - start
-    fade = min(round(FADE_SECONDS * fps), start, length // 2)
     if not 0 < start < end <= len(timeline) or length < 0.2 * fps:
         raise ValueError("循环的起点或终点超出范围。")
     ffmpeg, detail = video_layers.find_ffmpeg(ffmpeg_path)
     if ffmpeg is None:
         raise ValueError(f"做循环视频需要 ffmpeg。{detail}")
+    fade = _fade(start, end, fps)
     plan, name = _plan(timeline, start, end, fade), recording_name.media_name(report)
     names = {part: f"{name}_{part}" if name else part for part in (WHOLE, REPEAT)}
 
@@ -209,6 +281,7 @@ def export_loop(index, folder, start, end, formats=("h264",), ffmpeg_path=None, 
             layers = {layer: (blend(layers[layer][0], into[layer][0], step, fade + 1), layers[layer][1]) for layer in layers}
         return layers
 
+    _clear_leftovers(folder)
     with TemporaryDirectory(prefix=".loop-", dir=folder) as work:
         stage = Path(work) / "loop"
         stage.mkdir()
@@ -235,7 +308,8 @@ def export_loop(index, folder, start, end, formats=("h264",), ffmpeg_path=None, 
         finally:
             ready.close()
         made = {"schema": SCHEMA, "start": start, "end": end, "fade": fade, "fps": fps, "seconds": round(length / fps, 2),
-                "width": w, "height": h, "formats": formats, "nativeIndexSha256": report["nativeIndexSha256"],
+                "width": w, "height": h, "formats": formats, "compSeconds": COMP_SECONDS,
+                "nativeIndexSha256": report["nativeIndexSha256"],
                 "video": videos}
         _write_script(stage, made, name, names)
         target = _own_folder(folder, length / fps)
@@ -260,6 +334,8 @@ def _write_script(stage, made, name, names):
         f"其他软件：用 03-video 里名字带「{REPEAT}」的两个视频，复制几份首尾相接。multiply 设为「正片叠底 / 相乘」，"
         "add 放在最上层，设为「相加 / 线性减淡（添加）」。\n"
         f"需要起势时，先放一遍名字带「{WHOLE}」的视频，后面接「{REPEAT}」。\n\n"
+        f"声音：这个文件夹里有 04-audio 时，里面有跟着循环一直响的声音，长 {COMP_SECONDS} 秒；要更长时复制一份接在后面。"
+        "没有时，AE 会用上一级文件夹里的音效，只在开头放一遍。\n\n"
         "循环接头前有一小段淡化，火花、烟雾这类随机的画面在那里可能有短暂的重影。\n", encoding="utf-8-sig")
 
 
@@ -267,7 +343,10 @@ def _write_script(stage, made, name, names):
 
 def main_json(args, formats, progress=None):
     if args.find_loops:
-        result = {"loops": find_loops(args.index, args.find_loops)}
+        result = find_loops(args.index, args.find_loops, args.loop_preview, progress)
+        if args.loop_preview:   # the plugin reads no more than the end of a long output
+            args.loop_preview.mkdir(parents=True, exist_ok=True)
+            (args.loop_preview / ANSWER).write_text(json.dumps(result), encoding="utf-8")
     else:
         result = export_loop(args.index, args.loop, args.loop_start, args.loop_end, formats, args.ffmpeg, progress)
     json.dump(result, sys.stdout, ensure_ascii=False)

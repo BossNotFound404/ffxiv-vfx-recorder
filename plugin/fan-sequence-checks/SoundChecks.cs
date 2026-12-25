@@ -213,6 +213,23 @@ internal static class SoundChecks
             Check(rows.Select(r => r.GetProperty("muted").GetBoolean()).SequenceEqual([false, false, true]) && rows[2].GetProperty("later").GetBoolean() && rows[0].GetProperty("start").GetDouble() == -1 &&
                 Math.Abs(rows[1].GetProperty("seconds").GetDouble() - 3) < 0.01, "a loop as long as the take");
         }
+        // Made into a loop, the sound that goes round goes on; the others are there once, as in the take.
+        File.WriteAllText(Path.Combine(placed, "sequence.json"), File.ReadAllText(Path.Combine(placed, "sequence.json")).TrimEnd('}') + ",\"mediaName\":\"机关\",\"label\":{\"preset\":{\"path\":\"bg/a.avfx\"}}}");
+        string looped = Directory.CreateDirectory(Path.Combine(placed, "05-循环_1.0秒")).FullName;
+        Check(SoundExport.ForLoop(placed, looped, 20, _ => null, files, default)!.Contains("跟着循环"), "a sound for a loop");
+        using (var list = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(looped, "04-audio", "音效.json"))))
+        {
+            var rows = list.RootElement.GetProperty("sounds").EnumerateArray().ToArray();
+            Check(rows.Select(r => r.GetProperty("loops").GetBoolean()).SequenceEqual([false, true, false]) && Math.Abs(rows[1].GetProperty("seconds").GetDouble() - 20) < 0.01 &&
+                rows[0].GetProperty("seconds").GetDouble() < 5 && rows.All(r => File.Exists(Path.Combine(looped, "04-audio", r.GetProperty("file").GetString()!))), "goes on with the loop");
+        }
+        files.All["sound/loop.scd"] = files.All["sound/one.scd"];   // one that does not go round
+        string plainLoop = Directory.CreateDirectory(Path.Combine(placed, "05-循环_2.0秒")).FullName;
+        Check(SoundExport.ForLoop(placed, plainLoop, 20, _ => null, files, default) == null && Directory.GetFileSystemEntries(plainLoop).Length == 0, "nothing that goes round");
+        Check(!SoundExport.HasPlaceSounds(take) && SoundExport.HasPlaceSounds(placed) &&
+            SoundExport.ForLoop(take, plainLoop, 20, _ => throw new InvalidOperationException(), files, default) == null, "a take without sounds of a scene is not looked at");
+        Directory.Delete(Path.Combine(placed, "04-audio"), true);
+        Check(!SoundExport.HasPlaceSounds(placed) && SoundExport.ForLoop(placed, plainLoop, 20, _ => null, files, default) == null, "a take without sounds stays so");
         files.Places.Clear();
 
         // Takes made before.

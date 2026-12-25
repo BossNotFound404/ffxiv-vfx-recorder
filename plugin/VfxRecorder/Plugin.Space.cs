@@ -75,7 +75,7 @@ public sealed partial class Plugin
         }
         if (!ImGui.CollapsingHeader("占用空间和清理###space")) { spaceConfirm = false; return; }
         if (compactNotice.Length > 0) WrappedPresetText(compactNotice);
-        bool busy = IsBusy() || genericTrial != null || StillBusy;
+        bool busy = IsBusy() || genericTrial != null || StillBusy || LoopBusy;
         ImGui.BeginDisabled(spaceScan != null || compactTask != null);
         if (ImGui.SmallButton(spaceScan != null ? "正在读取……###spaceScan" : space == null ? "看看占了多少###spaceScan" : "重新读取###spaceScan")) ScanSpace();
         ImGui.EndDisabled();

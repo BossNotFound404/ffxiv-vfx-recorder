@@ -14,7 +14,7 @@ let dialogs = 0;
 class FootageItem {}
 class ImportOptions { constructor(f) { this.file = f; } }
 const BlendingMode = { MULTIPLY: "multiply", ADD: "add" }, KeyframeInterpolationType = { HOLD: 1 };
-function File(p) { return { exists: /音效.json/.test(p) ? !!input.sounds : !/template|gone/.test(p), name: p, parent: { fsName: "root/loop", parent: { fsName: "root" } }, fsName: p,
+function File(p) { return { exists: /音效.json/.test(p) ? !!input.sounds && (!/loop/.test(p) || !input.loop || !!input.own) : !/template|gone/.test(p), name: p, parent: { fsName: "root/loop", parent: { fsName: "root" } }, fsName: p,
   open() { return true; }, read() { return typeof input.sounds === "string" ? input.sounds : JSON.stringify(input.sounds, null, 2); }, close() {} }; }
 File.fileName = "x";
 const $ = { fileName: "x.jsx" };
@@ -168,6 +168,18 @@ class ImportScriptTests(unittest.TestCase):
     def test_a_loop_takes_the_sounds_of_the_take(self):
         result = self.run_script(loop=self.LOOP, sounds=self.sounds(("a.wav", 0.5, 2, False)))
         self.assertIn("root/04-audio/a.wav", result["files"])
+        self.assertIn("只在开头放一遍", result["alerts"][-1])
+        # The loop has a list of its own when one of the sounds goes on with it.
+        mixed = self.sounds(("a.wav", 0, 60, False), ("b.wav", 0, 2, False))
+        mixed["sounds"][0]["loops"] = True
+        result = self.run_script(loop=self.LOOP, sounds=mixed, own=True)
+        self.assertIn("root/loop/04-audio/a.wav", result["files"])
+        self.assertIn("1 个跟着循环一直响，其余只在开头放一遍", result["alerts"][-1])
+        mixed["sounds"].pop()
+        only = self.run_script(loop=self.LOOP, sounds=mixed, own=True)["alerts"][-1]
+        self.assertIn("跟着循环一直响", only)
+        self.assertNotIn("只在开头", only)
+        result = self.run_script(loop=self.LOOP, sounds=mixed)       # that of the take is only as long as the take
         self.assertIn("只在开头放一遍", result["alerts"][-1])
         plain = self.run_script(sounds=self.sounds(("a.wav", 0, 0.05, False)))
         self.assertIn("root/loop/04-audio/a.wav", plain["files"])

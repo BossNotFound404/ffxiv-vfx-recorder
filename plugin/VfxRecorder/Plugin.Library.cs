@@ -84,7 +84,7 @@ public sealed partial class Plugin
         }
 
         string[] formats = ChosenFormats();
-        bool busy = IsBusy() || genericTrial != null || compactTask != null || StillBusy;
+        bool busy = IsBusy() || genericTrial != null || compactTask != null || StillBusy || LoopBusy;
         PollSounds();
         ImGui.SetNextItemWidth(180);
         ImGui.InputTextWithHint("###librarySearch", "按名字搜索", ref librarySearch, 80);
@@ -192,6 +192,13 @@ public sealed partial class Plugin
             DrawLibraryMenu(entry, formats, idle);
             if (removal == Removal.None && removalAsked && removalTicks.Contains(entry.Folder)) DrawRemovalQuestion(busy);
             if (stillFolder == entry.Folder) { ImGui.SameLine(); DrawStillButton(entry.Index, entry.Folder, entry.Folder); }
+            if (loopFolder == entry.Folder)
+            {
+                ImGui.SameLine();
+                ImGui.BeginDisabled(LoopBusy);
+                if (ImGui.SmallButton("收起循环###loopClose")) CloseLoop();
+                ImGui.EndDisabled();
+            }
             if (entry.CanExport && reexportConfirm is { } confirm && confirm.Folder == entry.Folder)
             {
                 ImGui.BeginDisabled(!idle);
@@ -203,6 +210,7 @@ public sealed partial class Plugin
         }
         ImGui.EndGroup();
         DrawStill(entry.Folder);
+        DrawLoop(entry.Folder);
         ImGui.Separator();
         ImGui.PopID();
     }
@@ -223,6 +231,8 @@ public sealed partial class Plugin
             if (ImGui.MenuItem($"补导出 {string.Join("、", formats.Select(GenericSequence.FormatName))}", "", false, idle)) StartReexport(entry, formats, overwrite: false);
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip("用原始数据再导出，格式在「设置」里选。已有的文件会先问你。");
             if (stillFolder != entry.Folder && ImGui.MenuItem("导出静态图…", "", false, idle)) ToggleStill(entry.Index, entry.Folder);
+            if (loopFolder != entry.Folder && ImGui.MenuItem("做成循环…", "", false, idle)) ToggleLoop(entry.Index, entry.Folder);
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip("一直播放的特效（地面范围、塔、场地机关等）可以做成循环，在 AE 里拖多长都行。");
         }
         if (entry.Interrupted == null && ImGui.MenuItem(soundCounts.ContainsKey(entry.Folder) ? "重做音效" : "补音效", "", false, idle)) StartSounds([entry]);
         if (ImGui.MenuItem("复制名字")) ImGui.SetClipboardText(entry.Name);

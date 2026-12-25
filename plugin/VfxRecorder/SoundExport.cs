@@ -100,12 +100,30 @@ internal static partial class SoundExport
         return found.Count > before ? note + "同一个动作里其他特效的声音也导出了，AE 里默认关闭。" : note;
     }
 
-    internal static SoundResult Write(string folder, string name, IReadOnlyList<string> effects, ISoundSource source, CancellationToken token)
+    // 0.9: a take was made into a loop that plays for the given time. Sounds that go round in the game as well
+    // (those of a place) go on with it; one that is heard once would only pile up. Null: the loop needs none of its own.
+    internal static string? ForLoop(string take, string loop, double seconds, Func<string, IReadOnlyList<string>?> partsOf, ISoundSource source, CancellationToken token)
+    {
+        if (!HasPlaceSounds(take)) return null;
+        var (name, effects) = Describe(take, partsOf);
+        return Write(loop, name, effects, source, token, seconds).Files > 0 ? "机关持续的声音会跟着循环一直响。" : null;
+    }
+
+    // Only these can go round. Told from the take's own list, without the game's files.
+    internal static bool HasPlaceSounds(string take)
+    {
+        if (Files(take) == null) return false;
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(take, Folder, List)));
+        return doc.RootElement.GetProperty("sounds").EnumerateArray().Any(s => s.TryGetProperty("from", out var from) && from.GetString()?.StartsWith(SceneSound.Place, StringComparison.Ordinal) == true);
+    }
+
+    internal static SoundResult Write(string folder, string name, IReadOnlyList<string> effects, ISoundSource source, CancellationToken token, double? loopSeconds = null)
     {
         var (planned, note) = Plan(effects, source);
         var rows = new List<object>();
         var problems = new List<string>();
-        double length = TakeSeconds(folder);
+        double length = loopSeconds ?? TakeSeconds(folder);
+        bool goesOn = false;
         string staged = Path.Combine(folder, $".{Folder}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(staged);
         try
@@ -118,16 +136,19 @@ internal static partial class SoundExport
                 {
                     var sound = new SoundFile(source.Data(p.Cue.File) ?? throw new InvalidDataException("游戏里没有这个声音文件。"));
                     var variants = Played(sound, p.Cue, length);
+                    bool loops = !p.Later && Lasts(sound, p.Cue);
+                    goesOn |= loops;
                     for (int v = 0; v < variants.Length && rows.Count < 2 * MaxSounds; v++)
                     {
                         string file = $"{name}_音效{rows.Count + 1}.wav";
                         File.WriteAllBytes(Path.Combine(staged, file), SoundFile.Wav(variants[v]));
-                        rows.Add(new { file, start = Math.Round(p.Cue.Start, 4), seconds = Math.Round(variants[v].Seconds, 3), muted = v > 0 || p.Choice > first || p.Later || p.Beside, later = p.Later, beside = p.Beside,
+                        rows.Add(new { file, start = Math.Round(p.Cue.Start, 4), seconds = Math.Round(variants[v].Seconds, 3), muted = v > 0 || p.Choice > first || p.Later || p.Beside, later = p.Later, beside = p.Beside, loops,
                             from = p.From, variant = variants.Length > 1 ? v + 1 : 0, source = p.Cue.File, number = p.Cue.Number });
                     }
                 }
                 catch (InvalidDataException e) { problems.Add($"{Path.GetFileName(p.Cue.File)}：{e.Message}"); }
             }
+            if (loopSeconds != null && !goesOn) return new(0, "");
             if (problems.Count > 0) note = $"有 {problems.Count} 个声音没有导出（{string.Join("；", problems.Distinct().Take(3)).TrimEnd('。')}）。" + note;
             if (rows.Count == 0) return new(0, planned.Count == 0 && note == null ? "这个特效自己、它的动作和场地机关里都没有写声音。" : note ?? "");
             File.WriteAllText(Path.Combine(staged, List), JsonSerializer.Serialize(new { schema = Schema, sounds = rows, note }, Json), new UTF8Encoding(false));
@@ -137,12 +158,14 @@ internal static partial class SoundExport
         finally { if (Directory.Exists(staged)) Directory.Delete(staged, true); }
     }
 
+    private static bool Lasts(SoundFile sound, SoundCue cue) => cue is { Placed: true, Stop: null } && sound.Loops(cue.Number);
+
     // A sound placed in a scene that loops and is not stopped lasts as long as the layers do.
     private static Pcm[] Played(SoundFile sound, SoundCue cue, double length)
     {
         if (!cue.Placed) return sound.Render(cue.Number);
         double wanted = cue.Stop is { } stop ? stop + cue.FadeOut + 0.1 : Math.Max(1, length - cue.Start);
-        double until = cue.Stop ?? (sound.Loops(cue.Number) ? wanted - 0.02 : double.MaxValue);
+        double until = cue.Stop ?? (Lasts(sound, cue) ? wanted - 0.02 : double.MaxValue);
         return sound.Render(cue.Number, wanted).Select(p => SoundFile.Shape(p, cue.FadeIn, until, cue.FadeOut)).ToArray();
     }
 

@@ -11,6 +11,8 @@ internal sealed record SceneWay(string From, SoundCue[] Cues, bool Later);
 // those no stage touches, which always play. Knows nothing of the game.
 internal static class SceneSound
 {
+    internal const string Place = "机关";
+
     // Several effects are a set, played at once: only stages that show all of them count.
     internal static List<SceneWay> Of(IReadOnlyList<string> effects, IReadOnlyList<SoundScene> scenes)
     {
@@ -22,7 +24,7 @@ internal static class SceneSound
             var touched = scene.Timelines.SelectMany(t => t.Commands).Select(c => c.Object).ToHashSet();
             var always = scene.Sounds.Where(s => !touched.Contains(s.Key)).Select(s => new SoundCue(s.Value.ToLowerInvariant(), 0, 0) { Placed = true }).Distinct().ToArray();
             var staged = own.GroupBy(e => e.Value).Where(g => g.All(e => touched.Contains(e.Key))).Select(g => g.Key).ToArray();
-            if (staged.Length == 0 && always.Length > 0) ways.Add(new($"机关 {scene.Name}", always, false));
+            if (staged.Length == 0 && always.Length > 0) ways.Add(new($"{Place} {scene.Name}", always, false));
             if (staged.Length == 0) continue;
             foreach (var stage in scene.Timelines)
             {
@@ -32,7 +34,7 @@ internal static class SceneSound
                 if (!shows && !leaves) continue;
                 int zero = shows ? shown.Min(c => c.Frame) : 0;
                 var cues = Cues(scene, stage, zero).Concat(shows ? always : []).Distinct().ToArray();
-                if (cues.Length > 0) ways.Add(new($"机关 {scene.Name} 的阶段 {stage.Name}", cues, leaves));
+                if (cues.Length > 0) ways.Add(new($"{Place} {scene.Name} 的阶段 {stage.Name}", cues, leaves));
             }
         }
         var heard = Different(ways.Where(w => !w.Later));

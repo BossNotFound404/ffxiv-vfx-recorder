@@ -233,7 +233,9 @@
 
     // R8: the recorder may have put the effect's sounds next to the layers. A sound that cannot be
     // imported is told and leaves the picture as it is.
-    var sounds = (cfg.loop ? root.parent : root).fsName + "/04-audio/";   // a loop has a folder of its own inside the take's
+    // A loop has a folder of its own inside the take's, and sounds of its own only when one goes on with it.
+    var sounds = root.fsName + "/04-audio/", lasting = !!cfg.loop && File(sounds + "音效.json").exists;
+    if (cfg.loop && !lasting) sounds = root.parent.fsName + "/04-audio/";
     function soundList() {
         var list = File(sounds + "音效.json");
         if (!list.exists) return [];
@@ -249,7 +251,7 @@
         return data.sounds;
     }
     function addSounds(target) {
-        var list, added = 0, off = 0, cut = false, early = 0;
+        var list, added = 0, off = 0, on = 0, cut = false, early = 0;
         try { list = soundList(); } catch (e) { notes.push("音效没有导入。" + e.message); return ""; }
         for (var i = 0; i < list.length; i++) {
             var item = null;
@@ -267,6 +269,7 @@
                 else if (list[i].start + list[i].seconds > target.duration + 0.1) cut = true;
                 if (!list[i].muted) early = Math.min(early, list[i].start);
                 layer.moveToEnd();
+                if (lasting && list[i].loops) on++;
                 added++;
             } catch (e1) {
                 if (item) { try { item.remove(); } catch (ignoredItem) {} }
@@ -275,7 +278,7 @@
         }
         if (early < -0.05) notes.push("有音效比画面早 " + (-early).toFixed(1) + " 秒开始，开头在合成里被截掉了。需要完整的声音时，请把全部图层一起往后移。");
         if (cut) notes.push("有音效比画面长，超出的部分在合成末尾被截掉了。需要完整的声音时，请把合成拉长。");
-        return added ? "\n已放入 " + added + " 个音效" + (cfg.loop ? "，只在开头放一遍" : "") + (off ? "，其中 " + off + " 个是备选，默认关闭，可点图层前的喇叭打开试听" : "") + "。" : "";
+        return added ? "\n已放入 " + added + " 个音效" + (!cfg.loop ? "" : on === 0 ? "，只在开头放一遍" : on === added ? "，跟着循环一直响" : "，" + on + " 个跟着循环一直响，其余只在开头放一遍") + (off ? "，其中 " + off + " 个是备选，默认关闭，可点图层前的喇叭打开试听" : "") + "。" : "";
     }
 
     var formats = available();

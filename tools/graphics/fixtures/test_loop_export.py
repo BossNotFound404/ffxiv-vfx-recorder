@@ -6,6 +6,7 @@ import sys
 import unittest
 
 import numpy as np
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -146,8 +147,53 @@ class ExportTests(unittest.TestCase):
                 if p.is_file() and not p.relative_to(self.out).parts[0].startswith("05-")}
 
     def test_find_works_on_the_recording(self):
-        found = loop.find_loops(self.index, self.out)
-        self.assertEqual({(at["end"] - at["start"]) % self.PERIOD for at in found}, {0})
+        answer = loop.find_loops(self.index, self.out)
+        self.assertEqual({(at["end"] - at["start"]) % self.PERIOD for at in answer["loops"]}, {0})
+        self.assertEqual({at["fade"] for at in answer["loops"]}, {15})
+        self.assertIsNone(answer["reason"])
+        self.assertNotIn("preview", answer)
+
+    def test_small_pictures_to_look_at_before_making_one(self):
+        folder = self.root / "look"
+        answer = loop.find_loops(self.index, self.out, folder)
+        look, timeline = answer["preview"], answer["timeline"]
+        self.assertEqual((answer["fps"], len(timeline)), (60, len(self.report["timelineSourceIndices"])))
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(look["sheets"]))
+        per_sheet = look["columns"] * look["rows"]
+        self.assertEqual(len(look["sheets"]), -(-len(self.report["sourceFrames"]) // per_sheet))
+        sheets = [np.asarray(Image.open(folder / name).convert("RGB"), np.float64) for name in look["sheets"]]
+        for sheet in sheets:
+            self.assertEqual(sheet.shape, (look["rows"] * look["height"], look["columns"] * look["width"], 3))
+        level = []
+        for tick in (0, 30, 50, 60, 90):
+            at = timeline[tick]
+            row, column = divmod(at % per_sheet, look["columns"])
+            cell = sheets[at // per_sheet][row * look["height"]:(row + 1) * look["height"], column * look["width"]:(column + 1) * look["width"]]
+            gain, emission = self.layers(tick)
+            shown = np.clip(loop.BACKGROUND * gain[:16, :16] + emission[:16, :16], 0, 1).mean((0, 1)) * 255
+            self.assertLess(float(np.abs(cell.mean((0, 1)) - shown).max()), 2.5, tick)
+            level.append(cell.mean())
+        self.assertGreater(max(level) - min(level), 5)      # frame 0 is empty, the others are not
+
+    def test_why_there_is_none(self):
+        for i in range(self.COUNT):
+            if i > 40:
+                self.write_frame(i, [])
+                self.record["frames"][i].update(addDraws=0, genericDraws=0)
+        self.write_index()
+        out = self.root / "ends"
+        export_paced(self.index, out, formats=["h264"])
+        self.assertEqual({k: loop.find_loops(self.index, out)[k] for k in ("loops", "reason")}, {"loops": [], "reason": "ends"})
+
+    def test_leftovers_of_a_stopped_run_are_cleared(self):
+        import os, time
+        old, new, own = self.out / ".loop-old", self.out / ".loop-new", self.out / "loop-mine"
+        for folder in (old, new, own):
+            folder.mkdir()
+            (folder / "x").write_text("x")
+        os.utime(old, (time.time() - 7200,) * 2)
+        loop.export_loop(self.index, self.out, 45, 85)
+        self.assertEqual([p.exists() for p in (old, new, own)], [False, True, True])
 
     def test_videos_run_in_and_then_repeat(self):
         before = self.snapshot()
@@ -186,6 +232,7 @@ class ExportTests(unittest.TestCase):
             self.assertTrue((folder / rel).is_file())
         record = json.loads((folder / loop.RECORD).read_bytes())
         self.assertEqual((record["schema"], record["start"], record["end"]), (loop.SCHEMA, 45, 85))
+        self.assertEqual(record["compSeconds"], loop.COMP_SECONDS)     # for the sounds that go on with it
         self.assertEqual(record["nativeIndexSha256"], self.report["nativeIndexSha256"])
         self.assertIn("循环段", (folder / "说明.txt").read_text(encoding="utf-8-sig"))
 
@@ -208,7 +255,7 @@ class ExportTests(unittest.TestCase):
 
     def test_packed_and_deleted_raw_data(self):
         raw_pack.pack(self.index)
-        self.assertTrue(loop.find_loops(self.index, self.out))
+        self.assertTrue(loop.find_loops(self.index, self.out)["loops"])
         loop.export_loop(self.index, self.out, 45, 85)
         raw_pack.delete_raw(self.index)
         with self.assertRaises(raw_pack.RawDataDeleted):
@@ -217,9 +264,11 @@ class ExportTests(unittest.TestCase):
     def test_command_line(self):
         run = lambda *more: subprocess.run([sys.executable, "-X", "utf8", str(TOOL), "--index", str(self.index), *more],
                                            capture_output=True, encoding="utf-8")
-        listed = run("--find-loops", str(self.out))
+        listed = run("--find-loops", str(self.out), "--loop-preview", str(self.root / "look"))
         self.assertEqual(listed.returncode, 0, listed.stderr)
-        first = json.loads(listed.stdout)["loops"][0]
+        answer = json.loads(listed.stdout)
+        first = answer["loops"][0]
+        self.assertTrue((self.root / "look" / answer["preview"]["sheets"][0]).is_file())
         made = run("--loop", str(self.out), "--loop-start", str(first["start"]), "--loop-end", str(first["end"]), "--formats", "h264")
         self.assertEqual(made.returncode, 0, made.stderr)
         self.assertTrue(Path(json.loads(made.stdout)["folder"]).is_dir())

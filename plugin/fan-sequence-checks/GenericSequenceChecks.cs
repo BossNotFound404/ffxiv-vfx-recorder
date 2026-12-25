@@ -186,6 +186,7 @@ internal static class GenericSequenceChecks
         ExportListStates();
         ReferenceRequestFlag();
         Stills(directory);
+        Loops(directory);
         Labels(directory, take);
     }
 
@@ -306,6 +307,55 @@ internal static class GenericSequenceChecks
         Require(rough.Summary.Contains("近似") && rough.Summary.Contains("没有放大"), "误差较大或尺寸不足时应说明。");
         Expect(() => GenericSequence.ReadStill(Line(Path.Combine(directory, "elsewhere.png"), 2, false), folder), "导出目录");
         Expect(() => GenericSequence.ReadStill("{\"file\":" + System.Text.Json.JsonSerializer.Serialize(file) + "}", folder), "不完整");
+    }
+
+    // 0.9: where a take can go round, how that looks, and what is made of it.
+    private static void Loops(string directory)
+    {
+        string look = Path.Combine(directory, "loop-look"), folder = Path.Combine(directory, "loop-export");
+        Directory.CreateDirectory(look);
+        Directory.CreateDirectory(folder);
+        Require(GenericSequence.FindLoopArguments("a.json", "out", look).SequenceEqual(["--index", "a.json", "--find-loops", "out", "--loop-preview", look,
+            "--progress", Path.Combine(look, "progress.json")]), "查找循环点的参数不符。");
+        Require(GenericSequence.LoopArguments("a.json", "out", 4, 10, ["prores"], " f.exe ", look).SequenceEqual(["--index", "a.json", "--loop", "out", "--loop-start", "4",
+            "--loop-end", "10", "--formats", "prores", "--ffmpeg", "f.exe", "--progress", Path.Combine(look, "progress.json")]), "做循环的参数不符。");
+        Require(GenericSequence.LoopFormats(["exr", "h264", "prores"]).SequenceEqual(["h264", "prores"]) && GenericSequence.LoopFormats(["exr"]).SequenceEqual(["h264"]), "循环只有视频格式。");
+
+        void Answer(string loops, string reason = "null", string sheets = "[\"loop-1.png\",\"loop-2.png\"]", string timeline = "[0,0,1,2,3,4,5,6,7,8,9,9]") =>
+            File.WriteAllText(Path.Combine(look, "loops.json"), "{\"loops\":[" + loops + "],\"fps\":60,\"timeline\":" + timeline + ",\"reason\":" + reason +
+                ",\"preview\":{\"sheets\":" + sheets + ",\"columns\":3,\"rows\":2,\"width\":40,\"height\":20}}");
+        const string point = "{\"start\":4,\"end\":10,\"seconds\":1.58,\"quality\":\"close\",\"difference\":1.2,\"ratio\":0.9,\"fade\":2}";
+        File.WriteAllText(Path.Combine(look, "loop-1.png"), "png");
+        File.WriteAllText(Path.Combine(look, "loop-2.png"), "png");
+        Answer(point + "," + point.Replace("close", "visible"));
+        var found = GenericSequence.ReadLoops(look);
+        Require(found.Loops.Length == 2 && found.Loops[0].Text.Contains("1.58 秒") && found.Loops[1].Text.Contains("先看预览") && !found.Loops[0].Text.Contains("先看预览"), "循环点的说明错误。");
+        // Ticks 4 to 9 go round; 8 and 9 fade into 2 and 3.
+        var at = Enumerable.Range(0, 7).Select(i => found.At(found.Loops[0], (i + 0.5) / 60)).ToArray();
+        Require(at.Select(a => a.Frame).SequenceEqual([3, 4, 5, 6, 7, 8, 3]) && at.Select(a => a.Into).SequenceEqual([-1, -1, -1, -1, 1, 2, -1]) &&
+            Math.Abs(at[4].Share - 1 / 3f) < 0.001 && Math.Abs(at[5].Share - 2 / 3f) < 0.001, "循环预览的顺序或淡化错误。");
+        Require(found.SheetsOf(found.Loops[0]).SequenceEqual([0, 1]) && found.Sheets.Length == 2, "循环预览用到的图不对。");
+
+        foreach (var (bad, why) in new[] { (point.Replace("\"end\":10", "\"end\":13"), "end"), (point.Replace("\"start\":4", "\"start\":1"), "start"), (point.Replace("\"fade\":2", "\"fade\":7"), "fade") })
+        {
+            Answer(bad);
+            Expect(() => GenericSequence.ReadLoops(look), "不完整");
+        }
+        Answer(point, sheets: "[\"loop-1.png\",\"../loop-2.png\"]");
+        Expect(() => GenericSequence.ReadLoops(look), "不完整");
+        Answer(point, sheets: "[\"loop-1.png\"]");   // frames 6 to 9 are on no sheet
+        Expect(() => GenericSequence.ReadLoops(look), "不完整");
+        File.WriteAllText(Path.Combine(look, "loops.json"), "{\"loops\":[],\"fps\":60,\"timeline\":[0,1],\"reason\":\"ends\"}");
+        Require(GenericSequence.ReadLoops(look) is { Loops.Length: 0 } gone && gone.Nothing.Contains("自己结束"), "会结束的特效应说明原因。");
+        File.WriteAllText(Path.Combine(look, "loops.json"), "{\"loops\":[],\"fps\":60,\"timeline\":[0,1],\"reason\":\"none\"}");
+        Require(GenericSequence.ReadLoops(look).Nothing.Contains("录长一些"), "没有循环点时应说明怎么办。");
+
+        string made = Path.Combine(folder, "05-循环_1.6秒");
+        Directory.CreateDirectory(made);
+        string Line(string path, int start = 4) => "log\n" + System.Text.Json.JsonSerializer.Serialize(new { schema = "effect-loop/1", start, end = 10, seconds = 1.58, compSeconds = 60, folder = path }) + "\n";
+        Require(GenericSequence.ReadLoop(Line(made), folder, 4, 10) is { Seconds: 1.58, CompSeconds: 60 } done && done.Folder == made && done.Summary.Contains("05-循环_1.6秒"), "循环结果错误。");
+        Expect(() => GenericSequence.ReadLoop(Line(directory), folder, 4, 10), "导出目录");
+        Expect(() => GenericSequence.ReadLoop(Line(made, 5), folder, 4, 10), "不符");
     }
 
     // 0.8.0-dev: ":ref" only for manual takes, only when asked and advertised.
