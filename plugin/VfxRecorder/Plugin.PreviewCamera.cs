@@ -202,7 +202,6 @@ public sealed partial class Plugin
         {
             WrappedPresetText(FormattableString.Invariant($"机位：画面约 {view.Coverage}，每米 {view.PixelsPerMetre:0} 像素；") +
                 FormattableString.Invariant($"{(view.Free ? "自由镜头" : "普通镜头")}，离特效 {view.Reach:0} 米，{(view.Ground is { } ground ? FormattableString.Invariant($"高度 {ground:0.#}，") : "没有记高度（旧记录，按开始时角色的高度录），")}{view.Taken:MM-dd HH:mm} 记下。"));
-            ImGui.SameLine();
             if (ImGui.SmallButton("清除机位"))
             {
                 try { cameras.Set(preset.Path, null); } catch (Exception error) { previewCameraNotice = "无法清除。" + error.Message; }

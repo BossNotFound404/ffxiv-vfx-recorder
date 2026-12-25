@@ -71,8 +71,7 @@ public sealed partial class Plugin
 
     private static void StepTitle(int step, string title)
     {
-        ImGui.Separator();
-        ImGui.TextColored(new System.Numerics.Vector4(0.55f, 0.8f, 1f, 1f), $"步骤 {step} · {title}");
+        PanelLook.Section($"步骤 {step} · {title}");
     }
 
     private bool DrawGenericTrial()
@@ -109,7 +108,7 @@ public sealed partial class Plugin
             WrappedPresetText(trial.SaveRequested ? "正在停止并保存……" : "正在录制。播放特效，录够后点「停止并保存」；到达最长秒数会自动停止。");
         }
         else WrappedPresetText("正在向采集扩展发送录制请求……");
-        if (trial.Recording && !trial.SaveRequested && ImGui.Button("停止并保存")) trial.SaveRequested = true;
+        if (trial.Recording && !trial.SaveRequested && PanelLook.Primary("停止并保存")) trial.SaveRequested = true;
         ImGui.SameLine();
         if (ImGui.Button("取消录制")) Interlocked.Exchange(ref genericCancel, 1);
         return true;
@@ -178,7 +177,7 @@ public sealed partial class Plugin
         if (genericNotice.Length > 0) WrappedPresetText(genericNotice);
         DrawLabWarning();
         ImGui.BeginDisabled(keys.Length == 0 || !CanBegin());
-        if (ImGui.Button($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
+        if (PanelLook.Primary($"开始录制（{keys.Length} 组绘制）")) Interlocked.Exchange(ref genericStart, 1);
         ImGui.EndDisabled();
         ImGui.SameLine();
         DrawPlayOnRecord();
@@ -300,7 +299,7 @@ public sealed partial class Plugin
             labCheck = Task.Run(FanSequenceBridge.RefreshTestFaults);
         }
         if (FanSequenceBridge.TestFaultsActive)
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f),
+            ImGui.TextColored(Attention,
                 "注意：采集扩展启用了实验室测试设置。\n这时录到的素材和参考不是正常录制，请勿用于成品。");
     }
 

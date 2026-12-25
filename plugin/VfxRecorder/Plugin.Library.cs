@@ -141,7 +141,7 @@ public sealed partial class Plugin
     {
         if (pending.Count > 0)
         {
-            ImGui.TextColored(new Vector4(1f, 0.75f, 0.3f, 1f), "需要处理");
+            ImGui.TextColored(Attention, "需要处理");
             foreach (var entry in pending) DrawLibraryRow(entry, formats, busy);
             ImGui.Separator();
         }

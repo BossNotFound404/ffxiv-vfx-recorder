@@ -466,7 +466,7 @@ public sealed partial class Plugin
             foreach (var p in shown) { if (BatchProblem(p) == null && !IsRecorded(p)) batchPicked.Add(p.Path); else batchPicked.Remove(p.Path); }
         ImGui.SameLine();
         if (ImGui.SmallButton("全不选")) foreach (var p in shown) batchPicked.Remove(p.Path);
-        if (ImGui.BeginChild("##batchList", new Vector2(-1, ImGui.GetTextLineHeightWithSpacing() * 13), true, ImGuiWindowFlags.None))
+        if (ImGui.BeginChild("##batchList", new Vector2(-1, ImGui.GetTextLineHeightWithSpacing() * 10), true, ImGuiWindowFlags.None))
         {
             if (shown.Length == 0) ImGui.TextDisabled("此分组尚无预设");
             else if (ImGui.BeginTable("##batchTable", 5, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
@@ -484,7 +484,7 @@ public sealed partial class Plugin
         ImGui.EndChild();
         if (pickedPreset is { } selected && selected.Group == batchGroup)
         {
-            ImGui.TextColored(new Vector4(0.55f, 0.8f, 1f, 1f), "试播 · " + VisiblePresetLabel(selected.Name));
+            PanelLook.Section("试播 · " + VisiblePresetLabel(selected.Name));
             DrawPlayback(selected, IsBusy());
             DrawPreviewCamera(selected);
             ImGui.Separator();
@@ -506,7 +506,7 @@ public sealed partial class Plugin
         DrawLabWarning();
         if (editorSeen && playError != null) WrappedPresetText(playError);
         ImGui.BeginDisabled(picked.Length == 0 || !CanPlay || !CanBegin() || batchAction != null);
-        if (ImGui.Button($"开始批量录制（{picked.Length} 个）###batchStart")) batchAction = () => StartBatch(picked, batchUsesViews);
+        if (PanelLook.Primary($"开始批量录制（{picked.Length} 个）###batchStart")) batchAction = () => StartBatch(picked, batchUsesViews);
         ImGui.EndDisabled();
         if (batchNotice.Length > 0) WrappedPresetText(batchNotice);
     }
@@ -602,10 +602,10 @@ public sealed partial class Plugin
     {
         if (queue.Paused is { } paused)
         {
-            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(1f, 0.6f, 0.2f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.Text, Attention);
             WrappedPresetText(paused);
             ImGui.PopStyleColor();
-            if (ImGui.Button("继续")) batchAction = queue.Resume;
+            if (PanelLook.Primary("继续")) batchAction = queue.Resume;
             if (ImGui.IsItemHovered()) ImGui.SetTooltip(batchAims ? "镜头会自动摆好，角色要在暂停前的位置。" : "镜头和角色要和开始时一样。");
             ImGui.SameLine();
             if (ImGui.Button(batchAims ? "用现在的站位继续" : "用现在的机位继续")) batchAction = () => { batchScene = ReadBatchScene(); batchHeight?.Continue(batchScene.Position.Y); queue.Resume(); };

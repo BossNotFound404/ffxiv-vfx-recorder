@@ -110,8 +110,8 @@ public sealed partial class Plugin
         }
         else
         {
-            ImGui.TextColored(new Vector4(1f, 0.75f, 0.3f, 1f), $"将永久删除约 {GenericSequence.Megabytes(chosen)}，不进回收站，不能恢复。");
-            if (ImGui.Button("确认删除"))
+            ImGui.TextColored(Attention, $"将永久删除约 {GenericSequence.Megabytes(chosen)}，不进回收站，不能恢复。");
+            if (PanelLook.Delete("确认删除"))
             {
                 bool frames = spaceFrames, pictures = spacePictures;
                 StartFolderWork(true, (assembly, folder, stop) => GenericSequence.CleanSpaceAsync(assembly, folder, frames, pictures, stop));

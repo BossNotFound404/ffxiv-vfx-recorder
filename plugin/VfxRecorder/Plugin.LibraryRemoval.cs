@@ -85,10 +85,10 @@ public sealed partial class Plugin
             $"共 {GenericSequence.Megabytes(chosen.Sum(e => e.Bytes))}，先移到回收站，清空之前还能还原。{whole}");
         ImGui.PopTextWrapPos();
         ImGui.BeginDisabled(busy || FolderWorkBusy || reexportScan != null);
-        if (ImGui.SmallButton("确认删除###removeYes")) StartRemoval(chosen);
+        if (PanelLook.Delete("确认删除###removeYes")) StartRemoval(chosen);
         ImGui.EndDisabled();
         ImGui.SameLine();
-        if (ImGui.SmallButton("取消###removeNo"))
+        if (ImGui.Button("取消###removeNo"))
         {
             removalAsked = false;
             if (removal == Removal.None) removalTicks.Clear();

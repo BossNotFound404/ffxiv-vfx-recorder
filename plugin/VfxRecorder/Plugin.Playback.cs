@@ -51,7 +51,7 @@ public sealed partial class Plugin
         EffectScale size = ScaleFor(preset);
         if (floorNotice is { } floor && floor.Path == preset.Path)
         {
-            ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.Text, Attention);
             WrappedPresetText(floor.Text);
             ImGui.PopStyleColor();
         }
@@ -183,7 +183,7 @@ public sealed partial class Plugin
     private void DrawEditorPreviews()
     {
         if (editorPreviews is not (> 0 and var count)) return;
-        ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1f, 0.6f, 0.2f, 1f));
+        ImGui.PushStyleColor(ImGuiCol.Text, Attention);
         WrappedPresetText($"VFXEditor 里还有 {count} 个特效在播放，会一起录进去。");
         ImGui.PopStyleColor();
         if (ImGui.SmallButton("清掉 VFXEditor 里的特效")) clearEditor = true;

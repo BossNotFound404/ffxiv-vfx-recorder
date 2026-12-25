@@ -144,6 +144,13 @@ public sealed partial class Plugin : IDalamudPlugin
         NoteViewport();
         savedDialogs.Draw();
         if (!open) return;
+        PanelLook.Push();
+        try { DrawWindow(); }
+        finally { PanelLook.Pop(); }
+    }
+
+    private void DrawWindow()
+    {
         ImGui.SetNextWindowSize(new System.Numerics.Vector2(620, 720), ImGuiCond.FirstUseEver);
         bool visible = ImGui.Begin($"VFX Recorder {DisplayVersion} / 特效录制###VfxRecorderMain", ref open);
         // S10: recording, and the library of what was recorded.
@@ -300,7 +307,7 @@ public sealed partial class Plugin : IDalamudPlugin
             ImGui.Separator();
             ImGui.TextWrapped(active.StopRequested && active.UsingScene ? "已请求停止，正在等采集扩展保存原始帧。" :
                 active.CancelRequested && active.UsingScene ? "已请求取消，正在等采集扩展结束本次录制。" : active.Notice);
-            if (active.ManualStop && active.UsingScene && !active.StopRequested && !active.CancelRequested && ImGui.Button("停止并保存"))
+            if (active.ManualStop && active.UsingScene && !active.StopRequested && !active.CancelRequested && PanelLook.Primary("停止并保存"))
                 active.StopRequested = true;
             if (active.CanCancel && active.UsingScene && !active.StopRequested && !active.CancelRequested && ImGui.Button("取消本次录制"))
                 active.CancelRequested = true;

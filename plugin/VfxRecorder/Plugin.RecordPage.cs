@@ -7,7 +7,7 @@ namespace VfxRecorder;
 // a batch of one with the camera as it is; the steps by hand are still there below.
 public sealed partial class Plugin
 {
-    private static readonly Vector4 Heading = new(0.55f, 0.8f, 1f, 1), Good = new(0.5f, 0.9f, 0.5f, 1), Attention = new(1f, 0.6f, 0.2f, 1);
+    private static readonly Vector4 Heading = PanelLook.Heading, Good = PanelLook.Good, Attention = PanelLook.Attention;
 
     private string effectSearch = "";
     private bool effectFresh, effectEverywhere;
@@ -83,8 +83,7 @@ public sealed partial class Plugin
         DrawNeeds();
         if (batch is { Finished: false } queue)
         {
-            ImGui.Separator();
-            if (OneTakeRunning) { ImGui.TextColored(Heading, "一键录制"); DrawBatchStep(queue, "放弃这次录制"); DrawEnough(); }
+            if (OneTakeRunning) { PanelLook.Section("一键录制"); DrawBatchStep(queue, "放弃这次录制"); DrawEnough(); }
             else WrappedPresetText("正在批量录制，进度和停止按钮在「批量录制」标签页。");
             if (batchNotice.Length > 0) WrappedPresetText(batchNotice);
             return;
@@ -101,11 +100,11 @@ public sealed partial class Plugin
         if (library.LoadWarning.Length != 0) WrappedPresetText(library.LoadWarning);
         if (presetNotice.Length != 0) WrappedPresetText(presetNotice);
         if (pickedPreset is not { } selected) { WrappedPresetText("请在列表里选一个特效。没有的可以用「添加特效」加进来。"); return; }
-        ImGui.TextColored(Heading, VisiblePresetLabel(selected.Name));
+        PanelLook.Section(VisiblePresetLabel(selected.Name));
         if (ImGui.IsItemHovered()) Hint(EffectPaths(selected));
         if (selected.Note.Length > 0) DrawEffectNote(selected);
         DrawPlayback(selected, busy);
-        ImGui.Separator();
+        PanelLook.Section("录制");
         DrawOneTakeOffer(selected, busy);
         DrawOneTakeResult(selected);
         ImGui.Spacing();
@@ -120,7 +119,7 @@ public sealed partial class Plugin
         if (genericTrial is not { Recording: true, Exporting: false } trial) return;
         ImGui.SameLine();
         ImGui.BeginDisabled(trial.SaveRequested);
-        if (ImGui.Button("录够了，停止并保存###oneEnough")) trial.SaveRequested = true;
+        if (PanelLook.Primary("录够了，停止并保存###oneEnough")) trial.SaveRequested = true;
         ImGui.EndDisabled();
     }
 
@@ -172,7 +171,7 @@ public sealed partial class Plugin
 
     private void DrawEffectList(PresetLibrary library)
     {
-        float height = ImGui.GetTextLineHeightWithSpacing() * 11;
+        float height = ImGui.GetTextLineHeightWithSpacing() * 10;
         if (ImGui.BeginChild("##effectGroups", new Vector2(ImGui.GetFontSize() * 12, height), true, ImGuiWindowFlags.None))
         {
             if (ImGui.BeginTable("##groupTable", 2, ImGuiTableFlags.SizingFixedFit))
@@ -258,11 +257,7 @@ public sealed partial class Plugin
         string? problem = BatchProblem(preset) is { } reason ? reason + (SpawnFor(preset) is PresetSpawn.Link or PresetSpawn.Target ? "：用下面的「手动步骤」。" : "。")
             : editorSeen && playError != null ? playError : captureProblem ?? (!client.IsLoggedIn ? "登录角色后即可录制。" : busy ? "请等当前操作结束。" : null);
         ImGui.BeginDisabled(problem != null || !CanPlay || !CanBegin() || batchAction != null);
-        ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.42f, 0.66f, 1));
-        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.2f, 0.5f, 0.78f, 1));
-        ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.13f, 0.36f, 0.58f, 1));
-        if (ImGui.Button("一键录制###oneTake", new Vector2(ImGui.GetFontSize() * 9, ImGui.GetFrameHeight() * 1.4f))) batchAction = () => StartOneTake(preset, false);
-        ImGui.PopStyleColor(3);
+        if (PanelLook.Primary("一键录制###oneTake", new Vector2(ImGui.GetFontSize() * 9, ImGui.GetFrameHeight() * 1.4f))) batchAction = () => StartOneTake(preset, false);
         ImGui.EndDisabled();
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             Hint("用现在的镜头，自动验证、播放、录制并导出。开始后不要动镜头和角色，提示可以动了再动。");
@@ -319,19 +314,16 @@ public sealed partial class Plugin
 
     private void DrawSettings()
     {
-        ImGui.TextColored(Heading, "录制");
+        PanelLook.Section("录制");
         ImGui.SetNextItemWidth(ImGui.GetFontSize() * 12);
         DrawSeconds("最长秒数###settingSeconds");
         DrawPlayOnRecord();
         DrawPlayer();
-        ImGui.Separator();
-        ImGui.TextColored(Heading, "保存位置");
+        PanelLook.Section("保存位置");
         DrawPlaces();
-        ImGui.Separator();
-        ImGui.TextColored(Heading, "导出");
+        PanelLook.Section("导出");
         DrawExportOptions();
-        ImGui.Separator();
-        ImGui.TextColored(Heading, "快捷键与命令");
+        PanelLook.Section("快捷键与命令");
         DrawShortcutSettings();
         ImGui.Separator();
         if (!ImGui.TreeNode("诊断和旧功能（平时不用动）###settingDiagnostics")) return;
