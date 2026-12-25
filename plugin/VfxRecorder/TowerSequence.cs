@@ -115,7 +115,7 @@ internal static class TowerSequence
 
     internal static string? ToolPath(FileInfo assembly)
     {
-        var exe = new FileInfo(Path.Combine(assembly.DirectoryName!, "TowerExport", "VfxTowerExport.exe"));
+        var exe = new FileInfo(Path.Combine(FanSequenceExporter.ToolsDirectory(assembly), "VfxTowerExport.exe"));
         if (!exe.Exists) return null;
         if (!FanSequenceExporter.HasCapability(exe.FullName, "tower-export-capabilities.json", "tower-paced-operation-export-v1"))
             throw new InvalidOperationException($"分摊塔整理工具的版本或文件校验不符。{exe.FullName}");

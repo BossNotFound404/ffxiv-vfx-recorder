@@ -40,12 +40,13 @@ $env:PYTHONPATH = (Resolve-Path tools/graphics).Path
 .\.venv\Scripts\python.exe -m PyInstaller tools/graphics/VfxTowerExport.spec
 .\.venv\Scripts\python.exe -m PyInstaller tools/graphics/VfxDrawReview.spec
 Copy-Item artifacts/replay/replay_draw_packet.exe dist/FanExport/
-.\dist\FanExport\GreenScreenFanExport.exe --help
-.\dist\TowerExport\VfxTowerExport.exe --help
-.\dist\DrawReview\VfxDrawReview.exe --help
+.\.venv\Scripts\python.exe -c "import sys; from pathlib import Path; sys.path.insert(0, 'tools'); import build_release as b; b.share_runtime([Path('dist') / w for w in b.WORKERS], Path('dist/Tools'))"
+.\dist\Tools\GreenScreenFanExport.exe --help
+.\dist\Tools\VfxTowerExport.exe --help
+.\dist\Tools\VfxDrawReview.exe --help
 ```
 
-将完整的 `dist/FanExport`、`dist/TowerExport`、`dist/DrawReview` 三个目录放在插件 DLL 旁。各目录包含工具、运行库和记录协议版本及工具 SHA-256 的 JSON。保留它们的名称和目录结构，插件会在启动工具前核验协议。分发整理器时，请随附 wheel 自带的许可证、PyInstaller 启动器例外、Python 许可证，以及 `docs/windows-export-notices` 的补充声明。在安装包中将补充声明保存为 `third-party/`。
+三个工具共用一份 Python 运行库：上面的 `share_runtime` 把三个目录合成 `dist/Tools`，同名文件内容不同时会停下。将完整的 `dist/Tools` 放在插件 DLL 旁，里面有工具、运行库和记录协议版本及工具 SHA-256 的 JSON。保留它的名称和目录结构，插件会在启动工具前核验协议。分发整理器时，请随附 wheel 自带的许可证、PyInstaller 启动器例外、Python 许可证，以及 `docs/windows-export-notices` 的补充声明。在安装包中将补充声明保存为 `third-party/`。
 
 直接从源码整理现有记录时，只需安装 `requirements.txt` 内的依赖，然后运行：
 

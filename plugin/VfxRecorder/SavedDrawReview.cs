@@ -17,9 +17,9 @@ internal sealed record SavedDrawReview(string Source, string Folder, string Stat
             throw new InvalidDataException("请选择原始绘制报告的 JSON 文件。");
         if (outputParent != null && (!Path.IsPathFullyQualified(outputParent) || !Directory.Exists(outputParent)))
             throw new DirectoryNotFoundException("找不到保存本次绘制检查的目录。");
-        string tool = Path.Combine(FanSequenceExporter.PluginDirectory(assembly), "DrawReview", "VfxDrawReview.exe");
+        string tool = Path.Combine(FanSequenceExporter.ToolsDirectory(assembly), "VfxDrawReview.exe");
         if (!FanSequenceExporter.HasCapability(tool, "draw-review-capabilities.json", Protocol))
-            throw new InvalidOperationException("找不到匹配的逐绘制检查工具。请将主包中的 DrawReview 文件夹与插件一起完整解压。");
+            throw new InvalidOperationException("找不到匹配的逐绘制检查工具。请将主包中的 Tools 文件夹与插件一起完整解压。");
 
         using var input = File.OpenRead(source);
         string sourceHash = Convert.ToHexString(await SHA256.HashDataAsync(input, cancellation).ConfigureAwait(false));

@@ -13,9 +13,9 @@ internal sealed record PresetTextureJoin(string Report, string Receipt, string S
     {
         if (!Path.IsPathFullyQualified(report) || !string.Equals(Path.GetExtension(report), ".json", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("请选择原始绘制报告的 JSON 文件。");
-        string exe = Path.Combine(FanSequenceExporter.PluginDirectory(assembly), "DrawReview", "VfxDrawReview.exe");
+        string exe = Path.Combine(FanSequenceExporter.ToolsDirectory(assembly), "VfxDrawReview.exe");
         if (!FanSequenceExporter.HasCapability(exe, "draw-review-capabilities.json", "draw-pair-review-v1", "textureJoinV1"))
-            throw new InvalidOperationException("当前 DrawReview 工具未提供纹理核对。请完整解压匹配的录制器主包。");
+            throw new InvalidOperationException("Tools 文件夹里的逐绘制检查工具不支持纹理核对。请完整解压匹配的录制器主包。");
         string receipt = Path.Combine(Path.GetDirectoryName(manifest.Path)!, $"texture-join-{Guid.NewGuid():N}.json");
         using var native = File.OpenRead(report);
         if (native.Length is <= 0 or > 32 * 1024 * 1024) throw new InvalidDataException("原始绘制报告大小超出检查工具支持的范围。");

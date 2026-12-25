@@ -1,7 +1,7 @@
-Shared runtime notices for FanExport and TowerExport (Windows x64)
+Shared runtime notices for the exporters in Tools (Windows x64)
 
-Both exporters include the official CPython 3.11.3 Windows runtime and
-PyInstaller 6.16.0 bootloader and hooks. Each exporter's _internal/licenses/
+The three exporters share the official CPython 3.11.3 Windows runtime and
+PyInstaller 6.16.0 bootloader and hooks. Tools/_internal/licenses/
 contains the PSF license and third-party notices, and PyInstaller's COPYING
 with the bootloader exception. Supplementary notices for Expat, libmpdec,
 zlib and XZ's liblzma are supplied in this directory.
@@ -13,7 +13,7 @@ the OpenSSL Toolkit (http://www.openssl.org/). This product includes
 cryptographic software written by Eric Young (eay@cryptsoft.com). This
 product includes software written by Tim Hudson (tjh@cryptsoft.com).
 
-Both exporters include these upstream Windows wheels and their own notices:
+They share these upstream Windows wheels and their own notices:
 
 * NumPy 2.4.6, including OpenBLAS, LAPACK and GCC runtime notices and exception
   in _internal/numpy-2.4.6.dist-info/licenses/.

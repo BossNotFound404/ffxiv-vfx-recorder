@@ -2,17 +2,18 @@ Windows x64 binary distribution
 
 The tagged source for VfxRecorder.dll, both Python exporter entry points, the
 AE importer, the D3D11 packet replayer, and the optional native add-on is:
-https://github.com/BossNotFound404/ffxiv-vfx-recorder/tree/v0.1.0-preview.1
+https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases
+(the source ZIP of the same version)
 
-FanExport and TowerExport carry independent copies of the following runtimes.
-The full notices are in this directory and each exporter's _internal directory.
+The three exporters in Tools share one copy of the following runtimes.
+The full notices are in this directory and in Tools/_internal.
 
 * python311.dll, base_library.zip, standard library extensions, and embedded
   Python bytecode: CPython 3.11.3, PSF license and upstream third-party terms.
   _internal/licenses/python/LICENSE.txt includes Windows build terms and the
   bzip2, OpenSSL/SSLeay, libffi and other upstream notices. See Expat.txt,
   decimal-source.txt, XZ.txt and zlib.txt here for supplementary attribution.
-* GreenScreenFanExport.exe and VfxTowerExport.exe include CPython modules and
+* GreenScreenFanExport.exe, VfxTowerExport.exe and VfxDrawReview.exe include CPython modules and
   the unmodified PyInstaller 6.16.0 bootloader with its license exception.
   The full terms are in _internal/licenses/pyinstaller/COPYING.txt.
 * OpenEXR.cp311-win_amd64.pyd and the Python Imath compatibility module are

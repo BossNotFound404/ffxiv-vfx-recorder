@@ -106,10 +106,10 @@ def hash_file(path):
 def zip_tree(source,target):
     files=sorted(p for p in source.rglob('*') if p.is_file())
     demand(files, f'Empty package: {source}')
-    with ZipFile(target,'x',compression=ZIP_DEFLATED,compresslevel=5) as z:
+    with ZipFile(target,'x',compression=ZIP_DEFLATED,compresslevel=9) as z:
         for file in files:
             name=file.relative_to(source).as_posix()
-            z.writestr(ZipInfo(name,(2000,1,1,0,0,0)),file.read_bytes(),compress_type=ZIP_DEFLATED,compresslevel=5)
+            z.writestr(ZipInfo(name,(2000,1,1,0,0,0)),file.read_bytes(),compress_type=ZIP_DEFLATED,compresslevel=9)
     with ZipFile(target) as z:
         demand(z.testzip() is None, f'ZIP integrity failure: {target}')
 
@@ -127,6 +127,22 @@ def copy_files(src,dst,names):
     dst.mkdir(parents=True,exist_ok=True)
     for name in names:
         shutil.copyfile(src/name,dst/name)
+
+
+def share_runtime(workers,target):
+    # Each exporter is built with its own copy of the Python runtime. Dalamud has 100 seconds to download the
+    # whole plugin, so a release carries what is the same in all of them once.
+    for worker in workers:
+        for file in sorted(p for p in worker.rglob('*') if p.is_file()):
+            output=target/file.relative_to(worker)
+            if not output.exists():
+                output.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(file,output)
+            elif output.name=='base_library.zip':   # PyInstaller does not fix the order of its members
+                with ZipFile(file) as a,ZipFile(output) as b:
+                    demand({n:a.read(n) for n in a.namelist()}=={n:b.read(n) for n in b.namelist()},f'{file} is not the same as {output}')
+            else:
+                demand(hash_file(file)==hash_file(output),f'{file} is not the same as {output}')
 
 
 def build(source,work,main,native,args):
@@ -155,15 +171,17 @@ def build(source,work,main,native,args):
     copy_files(managed,main,['VfxRecorder.dll','VfxRecorder.deps.json','VfxRecorder.json'])
     env={**os.environ,'PYTHONHASHSEED':'0','SOURCE_DATE_EPOCH':'946684800','VFXRECORDER_REPLAY_EXE':str(replay)}
     for folder,(program,marker,protocol) in WORKERS.items():
-        subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--distpath',str(main),'--workpath',str(work/'pybuild'),
+        subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--distpath',str(work/'workers'),'--workpath',str(work/'pybuild'),
                         str(g/(program+'.spec'))],env=env,check=True,cwd=source)
-        binary=main/folder/(program+'.exe')
-        cap=json.loads((main/folder/marker).read_bytes())
+    tools=main/'Tools'
+    share_runtime([work/'workers'/folder for folder in WORKERS],tools)
+    for folder,(program,marker,protocol) in WORKERS.items():
+        binary=tools/(program+'.exe')
+        cap=json.loads((tools/marker).read_bytes())
         demand(cap['protocol']==protocol and cap['exeSha256']==hash_file(binary),f'Invalid {folder} tool marker')
-        subprocess.run([str(binary),'--help'],cwd=main/folder,check=True,stdout=subprocess.DEVNULL)
-    for folder in ('FanExport','DrawReview'):
-        demand(hash_file(main/folder/REPLAY)==hash_file(replay),f'{folder} failed to include this build of the replay program')
-    draw=main/'DrawReview';cap=json.loads((draw/'draw-review-capabilities.json').read_bytes())
+        subprocess.run([str(binary),'--help'],cwd=tools,check=True,stdout=subprocess.DEVNULL)
+    demand(hash_file(tools/REPLAY)==hash_file(replay),'The exporters failed to include this build of the replay program')
+    draw=tools;cap=json.loads((draw/'draw-review-capabilities.json').read_bytes())
     demand(all(cap.get(k) is True for k in ('samePresentGroupReviewV1','samePresentGroupSequenceV1','frozenControlV1','textureJoinV1','conditionalFrozenOriginalV1','conditionalFrozenStencilV1'))
            and cap.get('groupSequenceImporterSha256')==hash_file(draw/'_internal/import_group_sequence.jsx')
            and cap.get('replayExeSha256')==hash_file(replay),'DrawReview replay digest or feature negotiation missing')

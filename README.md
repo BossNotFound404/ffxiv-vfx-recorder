@@ -15,10 +15,10 @@
 
 | 版本 | 在哪里 | 状态 |
 |---|---|---|
-| **0.8.0** | `main` 分支 · [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) | 稳定版，作者在国服实测过；国际服只测过较早的开发版 |
-| 0.7.0 | [v0.7.0](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases/tag/v0.7.0) | 上一个稳定版 |
+| **0.8.1** | `main` 分支 · [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) | 稳定版，作者在国服实测过；国际服只测过较早的开发版 |
+| 0.8.0 | [v0.8.0](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases/tag/v0.8.0) | 上一个稳定版，功能相同，下载更大 |
 
-0.8.0 能做什么：
+0.8 能做什么：
 
 - **一键录制**：选特效、调镜头、点一个按钮，自动验证、播放、录制、导出。
 - **批量录制**：勾选一批特效自动录完，每个特效用自己的机位；没显示出来的会自动重放。
@@ -28,7 +28,7 @@
 - **多种输出**：H.264 或 ProRes 4444 双视频、EXR 序列、透明 PNG 单帧，附带音效和 After Effects 一键导入脚本。
 - **拍摄记录**：每条素材写明镜头、大小和位置，长度用米，画面上的点可以换算成场地坐标。
 
-和 0.7 相比改了什么、怎样升级，见[更新说明](docs/更新说明-0.8.0.md)；做不到什么，见[已知限制](docs/已知限制-0.8.md)。
+改了什么、怎样升级，见 [0.8.1](docs/更新说明-0.8.1.md) 和 [0.8.0](docs/更新说明-0.8.0.md) 的更新说明；做不到什么，见[已知限制](docs/已知限制-0.8.md)。
 
 ---
 
@@ -45,17 +45,31 @@
 
 ### 安装
 
-从 [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) 下载两个包，**要用同一版**：
+要装两样：录制器插件，和放在游戏目录里的采集扩展。插件可以用链接安装，扩展要自己下载。
 
-| 下载 | 是什么 | 装在哪 |
+| [Releases](https://github.com/BossNotFound404/ffxiv-vfx-recorder/releases) 里的文件 | 是什么 | 装在哪 |
 |---|---|---|
-| `VfxRecorder-v0.8.0-win-x64.zip` | 录制器插件和导出工具 | 一个固定的文件夹 |
-| `VfxRecorder-Native-v0.8.0-win-x64.zip` | 采集扩展 | 游戏目录 |
+| `VfxRecorder-v0.8.1-win-x64.zip` | 录制器插件和导出工具。用链接安装的不用下载 | 一个固定的文件夹 |
+| `VfxRecorder-Native-v0.8.1-win-x64.zip` | 采集扩展。装过 0.8.0 的不用换 | 游戏目录 |
 
 **一、装插件**
 
-1. 把插件包完整解压到一个固定的文件夹。
-2. 在游戏里输入 `/xlsettings`，打开「实验性 › 开发插件位置」，添加里面的 `VfxRecorder.dll`，然后在 `/xlplugins` 里启用。
+用链接安装，以后可以直接在卫月里更新：
+
+1. 在游戏里输入 `/xlsettings`，打开「实验性功能」，在「自定义插件仓库」里填入下面的链接，点右边的加号，再保存。
+
+   ```
+   https://raw.githubusercontent.com/BossNotFound404/ffxiv-green-screen/main/repo.json
+   ```
+
+2. 输入 `/xlplugins`，搜索 `VFX Recorder` 并安装。绿幕插件也在这个链接里，搜索 `Green Screen`。
+
+插件约 39 MB，卫月最多等 100 秒。网络慢、装不上时改用手动安装：
+
+1. 下载插件包，完整解压到一个固定的文件夹。
+2. 在 `/xlsettings` 的「实验性功能 › 开发版插件位置」里添加其中的 `VfxRecorder.dll`，然后在 `/xlplugins` 里启用。
+
+两种方法只用一种。以前手动装过、想改用链接的，先把「开发版插件位置」里的那一行删掉。设置、预设和素材都会保留。
 
 **二、装采集扩展**
 
@@ -67,7 +81,7 @@
 
 **三、装摄影棚（建议）**
 
-在纯色棚里录最干净。从[绿幕的 Releases](https://github.com/BossNotFound404/ffxiv-green-screen/releases) 下载绿幕插件，第一次用还要下载棚包生成程序，做法见[绿幕安装说明](https://github.com/BossNotFound404/ffxiv-green-screen/blob/main/docs/install.md)。
+在纯色棚里录最干净。绿幕插件可以用上面的链接安装；第一次用还要下载棚包生成程序，做法见[绿幕安装说明](https://github.com/BossNotFound404/ffxiv-green-screen/blob/main/docs/install.md)。
 
 想从源码构建的，见[开发与贡献](CONTRIBUTING.md)。
 
