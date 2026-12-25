@@ -25,7 +25,7 @@ tools\graphics\draw_probe\build_addon.cmd "D:\SDK\reshade-6.8.0\include" artifac
 tools\graphics\draw_probe\build_replay_draw_packet.cmd artifacts\replay
 ```
 
-安装 `FFxivGreenScreenDrawProbe.addon64` 时保留原文件名，卫月插件按该名称查找当前进程已加载的扩展。宿主使用支持完整扩展的 ReShade 6.8.0 x64 和 D3D11。录制前的配置与操作见[安装说明](docs/详细说明.md#下载与安装)。本项目的资源识别表仅保存路径、格式、哈希及绘制特征。
+安装 `FFxivGreenScreenDrawProbe.addon64` 时保留原文件名，卫月插件按该名称查找当前进程已加载的扩展。宿主使用支持完整扩展的 ReShade 6.8.0 x64 和 D3D11。录制前的配置与操作见[安装说明](README.md#安装)。本项目的资源识别表仅保存路径、格式、哈希及绘制特征。
 
 ## 离线整理器
 

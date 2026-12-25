@@ -1,6 +1,6 @@
 """Encode the Multiply and Add layers as ordinary videos (0.7).
 
-Measured in the 0.7 colour research (see docs/通用录制-0.7.md): composited in
+Measured in the 0.7 colour research (see docs/开发记录/通用录制-0.7.md): composited in
 display values as  background * Multiply + Add,  two ordinary RGB videos are
 indistinguishable from the EXR layers in After Effects, Premiere and DaVinci.
 A single video with an alpha channel cannot carry pure emission (Add where
