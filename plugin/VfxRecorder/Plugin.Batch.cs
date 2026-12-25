@@ -176,15 +176,15 @@ public sealed partial class Plugin
         public string? SceneProblem()
         {
             if (!plugin.CanPlay) return plugin.playError ?? "现在不能播放特效。";
-            if (plugin.batchAims && (plugin.StudioCameraFixed() || plugin.FreeCamera() != plugin.batchCamera?.View.Free)) return "自由镜头被打开或关掉了，已暂停，正在录的这个会重新录。请恢复成开始时那样再继续。";
+            if (plugin.batchAims && (plugin.StudioCameraFixed() || plugin.FreeCamera() != plugin.batchCamera?.View.Free)) return "自由镜头被打开或关掉了，已暂停。请恢复成开始时那样再继续。";
             // Until the camera has been placed for this effect, only the place counts.
             if (plugin.batchScene is not { } scene || plugin.verificationObjects.LocalPlayer is not { } player ||
                 !plugin.VerifySceneStillMatches(scene.View, aimed || !plugin.batchAims))
-                return plugin.batchAims ? "录制中镜头动了，或场地变了，已暂停，正在录的这个会重新录。" : "机位或场地和开始时不一样了，已暂停，正在录的这个会重新录。";
+                return plugin.batchAims ? "镜头动了，或场地变了，已暂停。" : "机位或场地和开始时不一样了，已暂停。";
             if (aimed && aim is { } held && plugin.batchCamera?.View.Free == true && !plugin.FreeCameraAt(held.Command.Position))
-                return "自由镜头被移动了，已暂停，正在录的这个会重新录。" + FreeCameraKeys;
+                return "自由镜头被移动了，已暂停。" + FreeCameraKeys;
             return Vector3.Distance(player.Position, scene.Position) > 0.05f || Math.Abs(MathF.IEEERemainder(player.Rotation - scene.Rotation, MathF.Tau)) > 0.03f
-                ? "角色移动或转向了，已暂停，正在录的这个会重新录。" : null;
+                ? "角色移动或转向了，已暂停。" : null;
         }
 
         public string? SpaceProblem()

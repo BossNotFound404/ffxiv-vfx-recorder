@@ -117,7 +117,7 @@ internal static class BatchChecks
             return BatchPoll.Finished;
         };
         Run(queue, game);
-        Require(queue.Paused == "动了" && items[1].Status == BatchStatus.Waiting && game.Log[^1] == "abort:Record", "机位变化应放弃这一个并暂停。");
+        Require(queue.Paused == "动了正在录的这个会重新录。" && items[1].Status == BatchStatus.Waiting && game.Log[^1] == "abort:Record", "机位变化应放弃这一个并暂停。");
         queue.Resume();
         Run(queue, game);
         Require(queue.Paused == "动了" && items[1].Status == BatchStatus.Waiting, "机位没有还原时不应继续。");
@@ -197,7 +197,7 @@ internal static class BatchChecks
             return BatchPoll.Waiting;
         };
         Run(queue, game);
-        Require(queue.Paused == "动了" && items[0].Status == BatchStatus.Waiting, "重录前应检查机位。");
+        Require(queue.Paused == "动了正在录的这个会重新录。" && items[0].Status == BatchStatus.Waiting, "重录前应检查机位。");
 
         // A take that fills the picture is written to a slow disk for minutes, as long as the recorder itself waits for it.
         long begun = 0;

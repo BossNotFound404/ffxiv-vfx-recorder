@@ -88,7 +88,7 @@ internal sealed class BatchQueue(IBatchHost host, IReadOnlyList<BatchItem> items
         }
         if (Current == null) { Next(); return; }
         if (Stopping && (!Recorded || abandoned && Step == BatchStep.Record)) { Leave(BatchStatus.Waiting, "已停止，还没有录。"); return; }
-        if (!Recorded && host.SceneProblem() is { } moved) { Interrupt(moved); return; }
+        if (!Recorded && host.SceneProblem() is { } moved) { Interrupt(moved + "正在录的这个会重新录。"); return; }
         var poll = host.Poll(Step, Current);
         if (poll.Scene is { } scene) Interrupt(scene);
         else if (poll.Error is { } error) Fail(error);
