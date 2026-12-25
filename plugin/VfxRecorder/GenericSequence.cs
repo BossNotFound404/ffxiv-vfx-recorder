@@ -275,7 +275,7 @@ internal static class GenericSequence
     internal static async Task<ExportResult> ExportAsync(FileInfo? assembly, Take take, ExportOptions options, CancellationToken cancellation)
     {
         string exe = FanSequenceExporter.ToolPath(assembly);
-        Require(File.Exists(exe), "缺少全画幅整理工具 FanExport。");
+        Require(File.Exists(exe), "找不到导出工具。请把插件包里的 Tools 文件夹和插件一起完整解压。");
         string output = OutputPath(take);
         Require(!Directory.Exists(output), "该录制已导出过。");
         var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe)!, UseShellExecute = false,
@@ -345,7 +345,7 @@ internal static class GenericSequence
     private static ProcessStartInfo Tool(FileInfo? assembly, IEnumerable<string> args)
     {
         string exe = FanSequenceExporter.ToolPath(assembly);
-        Require(File.Exists(exe), "缺少全画幅整理工具 FanExport。");
+        Require(File.Exists(exe), "找不到导出工具。请把插件包里的 Tools 文件夹和插件一起完整解压。");
         var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe)!, UseShellExecute = false,
             CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
             StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8 };
@@ -640,7 +640,7 @@ internal static class GenericSequence
         TimeSpan limit, CancellationToken cancellation, params string[] args)
     {
         string exe = FanSequenceExporter.ToolPath(assembly);
-        Require(File.Exists(exe), "缺少全画幅整理工具 FanExport。");
+        Require(File.Exists(exe), "找不到导出工具。请把插件包里的 Tools 文件夹和插件一起完整解压。");
         var start = new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe)!, UseShellExecute = false,
             CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
             StandardErrorEncoding = Encoding.UTF8, StandardOutputEncoding = Encoding.UTF8 };

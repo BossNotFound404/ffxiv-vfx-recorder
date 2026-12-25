@@ -185,6 +185,7 @@ try
     Require(TowerSequence.ToolPath(sharedPlugin) == sharedTower, "The tower exporter is in the shared folder.");
     Require(VfxRecorder.FrozenDrawControls.Find(sharedPlugin) is { } controls && controls.Tool == sharedReview && controls.Replay == sharedReplay,
         "The draw reviewer and its replay program are in the shared folder.");
+    await RejectAsync<InvalidDataException>(() => GenericSequence.ScanExportsAsync(sharedPlugin, workspace.FullName, CancellationToken.None), "Tools 文件夹");
     foreach (FileInfo? invalid in new FileInfo?[] { null, new("VfxRecorder.dll"), new(pluginFolder) })
         await RejectAsync<InvalidOperationException>(() => Task.FromResult(FanSequenceExporter.ToolPath(invalid)), "插件 DLL 绝对路径");
     await RejectAsync<FileNotFoundException>(() => FanSequenceExporter.ExportAsync(fixtureExe, recording, default), "缺少");
