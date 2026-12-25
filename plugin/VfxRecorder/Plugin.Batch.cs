@@ -188,9 +188,14 @@ public sealed partial class Plugin
         {
             try
             {
-                var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(FanSequenceBridge.CurrentSession().Directory))!);
-                if (drive.AvailableFreeSpace < BatchDiskReserve)
-                    return $"{drive.Name} 只剩 {GenericSequence.Megabytes(drive.AvailableFreeSpace)}，不够再录一个（至少留 20 GB）。请腾出空间后继续。";
+                string captures = FanSequenceBridge.CurrentSession().Directory, library = RecordingLabel.LibraryFolder(captures, plugin.shortcutSettings.LibraryFolder);
+                if (plugin.shortcutSettings.LibraryFolder.Length > 0) RecordingLabel.RequireWritable(library);
+                foreach (string root in new[] { captures, library }.Select(f => Path.GetPathRoot(Path.GetFullPath(f))!).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    var drive = new DriveInfo(root);
+                    if (drive.AvailableFreeSpace < BatchDiskReserve)
+                        return $"{drive.Name} 只剩 {GenericSequence.Megabytes(drive.AvailableFreeSpace)}，不够再录一个（至少留 20 GB）。请腾出空间后继续。";
+                }
             }
             catch (Exception error) { return "无法确认采集目录。" + ShortBurstFailure(error); }
             return plugin.MemoryWarning();
@@ -635,10 +640,9 @@ public sealed partial class Plugin
         if (captureFolder is not { } captures) return names;   // asked again as soon as it is known
         try
         {
-            string folder = Path.Combine(captures, RecordingLabel.Library,
-                RecordingLabel.Clean(group, RecordingLabel.MaxGroup, PresetLibrary.DefaultGroup));
-            if (Directory.Exists(folder))
-                foreach (string take in Directory.EnumerateDirectories(folder))
+            string own = RecordingLabel.Clean(group, RecordingLabel.MaxGroup, PresetLibrary.DefaultGroup);
+            foreach (string root in new[] { RecordingLabel.LibraryFolder(captures, null), RecordingLabel.LibraryFolder(captures, shortcutSettings.LibraryFolder) }.Distinct())
+                foreach (string take in Directory.Exists(Path.Combine(root, own)) ? Directory.EnumerateDirectories(Path.Combine(root, own)) : [])
                     if (RecordedTake().Match(Path.GetFileName(take)) is { Success: true } match) names.Add(match.Groups[1].Value);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException) { }

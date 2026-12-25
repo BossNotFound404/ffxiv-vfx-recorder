@@ -268,8 +268,8 @@ internal static class GenericSequence
         yield return "--progress"; yield return ProgressPath(take);
     }
 
-    // S9: named takes go to 素材库/<group>/<name>; without a label the folder lies next to the index as before.
-    internal static string OutputPath(Take take) => take.Label?.ExportFolder(take.Request.Session.Directory) ??
+    // S9: named takes go to <library>/<group>/<name>; without a label the folder lies next to the index as before.
+    internal static string OutputPath(Take take) => take.Label?.ExportFolder ??
         Path.Combine(take.Request.Session.Directory, Path.GetFileNameWithoutExtension(take.Index) + "-generic-AE");
 
     internal static async Task<ExportResult> ExportAsync(FileInfo? assembly, Take take, ExportOptions options, CancellationToken cancellation)
@@ -388,6 +388,11 @@ internal static class GenericSequence
         internal string? PresetName { get; init; }
         internal string? Shot { get; init; }   // M1: how it was shot, in metres
         internal long Modified { get; init; }
+        internal string? Effect { get; init; }        // the preset's path
+        internal DateTimeOffset? RecordedAt { get; init; }
+        internal long Bytes { get; init; }            // what deleting it moves away, raw data included
+        internal DateTimeOffset Taken => RecordedAt ?? DateTimeOffset.FromUnixTimeSeconds(Modified);
+        internal bool Removable => Interrupted == null && ManifestReadable;
         internal bool ManifestReadable => Manifest == "ok";
         internal bool CanExport => Raw is "raw" or "packed" && Interrupted == null && ManifestReadable;
         internal string FramesText => Frames > 0 ? $"{Frames} 帧" : "帧数未知";
@@ -412,14 +417,14 @@ internal static class GenericSequence
         };
     }
 
-    internal static async Task<ExportEntry[]> ScanExportsAsync(FileInfo? assembly, string folder, CancellationToken cancellation)
+    internal static async Task<ExportEntry[]> ScanExportsAsync(FileInfo? assembly, string folder, CancellationToken cancellation, string? library = null)
     {
         // The list can exceed the tool's bounded stdout, so it comes back in a file.
         string list = Path.Combine(Path.GetTempPath(), $"vfxrecorder-scan-{Guid.NewGuid():N}.json");
         byte[] bytes;
         try
         {
-            var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, ["--scan-exports", folder, "--json-out", list]),
+            var run = await FanSequenceExporter.RunToolForResultAsync(Tool(assembly, ["--scan-exports", folder, "--json-out", list, .. LibraryArguments(library)]),
                 "扫描导出", cancellation).ConfigureAwait(false);
             if (run.ExitCode != 0)
                 throw new InvalidDataException("无法扫描导出目录。" + (string.IsNullOrWhiteSpace(run.Error) ? run.Output : run.Error).Trim());
@@ -427,6 +432,41 @@ internal static class GenericSequence
         }
         finally { TryDelete(list); }
         return ParseExports(bytes);
+    }
+
+    private static string[] LibraryArguments(string? library) => string.IsNullOrWhiteSpace(library) ? [] : ["--library", library];
+
+    // The same effect recorded more than once in one group, the newest take of each first.
+    internal static ExportEntry[][] Repeats(IEnumerable<ExportEntry> entries) => entries
+        .Where(e => e is { Removable: true, Group: not null, Effect.Length: > 0 })
+        .GroupBy(e => (Group: e.Group!.ToUpperInvariant(), Effect: e.Effect!))
+        .Where(g => g.Count() > 1).Select(g => g.OrderByDescending(e => e.Taken).ThenByDescending(e => e.Name, StringComparer.Ordinal).ToArray())
+        .OrderBy(g => g[0].Group, StringComparer.CurrentCulture).ThenBy(g => g[0].Name, StringComparer.CurrentCulture).ToArray();
+
+    // Deletes whole takes, raw data included, into the recycle bin. The tool checks each against a scan of its own.
+    internal static async Task<string> RemoveExportsAsync(FileInfo? assembly, string folder, string? library, IReadOnlyList<string> takes, CancellationToken cancellation)
+    {
+        Require(takes.Count > 0, "没有选择要删除的素材。");
+        string list = Path.Combine(Path.GetTempPath(), $"vfxrecorder-remove-{Guid.NewGuid():N}.json");
+        try
+        {
+            await File.WriteAllTextAsync(list, JsonSerializer.Serialize(takes), new UTF8Encoding(false), cancellation).ConfigureAwait(false);
+            return RemovalText(LastLine(await RunFolderToolAsync(assembly, "删除素材", TimeSpan.FromHours(1), cancellation,
+                ["--remove-exports", folder, "--list", list, "--progress", CompactProgressPath(folder), .. LibraryArguments(library)]).ConfigureAwait(false), ""));
+        }
+        finally { TryDelete(list); TryDelete(CompactProgressPath(folder)); TryDelete(CompactProgressPath(folder) + ".tmp"); }
+    }
+
+    internal static string RemovalText(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var r = doc.RootElement;
+        Require(ReadString(r, "schema") == "vfx-recorder-removal-v1", "整理工具和插件版本不一致，请把插件文件夹完整换成同一个包。");
+        int removed = ReadInt(r, "removed"), failed = ReadInt(r, "failed");
+        string text = removed > 0 ? $"已把 {removed} 次录制移到回收站（{Megabytes(Long(r, "bytes"))}）。清空回收站后才会腾出空间。" : "";
+        if (failed == 0) return text;
+        var errors = r.GetProperty("errors").EnumerateArray().Select(e => e.GetString()).ToArray();
+        return text + $"有 {failed} 次没有删除：" + string.Join("；", errors) + (failed > errors.Length ? " 等" : "") + "。";
     }
 
     internal static ExportEntry[] ParseExports(byte[] bytes)
@@ -444,6 +484,10 @@ internal static class GenericSequence
             PresetName = ReadString(e, "presetName"),
             Shot = ReadString(e, "shot"),
             Modified = e.TryGetProperty("modified", out var m) && m.ValueKind == JsonValueKind.Number ? m.GetInt64() : 0,
+            Effect = ReadString(e, "effect"),
+            RecordedAt = DateTimeOffset.TryParse(ReadString(e, "recordedAt"), System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeLocal, out var taken) ? taken : null,
+            Bytes = Long(e, "bytes"),
         }).ToArray();
     }
 

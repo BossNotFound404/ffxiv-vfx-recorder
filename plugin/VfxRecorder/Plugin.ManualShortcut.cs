@@ -39,6 +39,8 @@ internal sealed class RecorderShortcutSettings : IPluginConfiguration
     public bool PlayOnRecord { get; set; } = true;
     // U3: play through VFXEditor instead of by the recorder itself.
     public bool PlayWithEditor { get; set; }
+    // Where exports go; empty: 素材库 in the capture folder.
+    public string LibraryFolder { get; set; } = "";
     // R9g: the longest take, in seconds.
     public float RecordSeconds { get; set; } = GenericSequence.DefaultFrames / 60f;
     // S11d: how solid a tether's stand-in is, for screen recordings that should not show it.

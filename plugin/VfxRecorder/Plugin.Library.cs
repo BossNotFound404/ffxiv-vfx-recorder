@@ -121,11 +121,24 @@ public sealed partial class Plugin
         ImGui.TextDisabled($"共 {reexportEntries.Length} 条" + (list.Count != reexportEntries.Length ? $" · 显示 {list.Count} 条" : "") +
             (pending.Count > 0 ? $" · 待处理 {pending.Count} 条" : "") +
             $" · 补导出格式：{string.Join("、", formats.Select(GenericSequence.FormatName))}（在「设置」里选）");
+        if (libraryAway) ImGui.TextColored(Attention, $"素材库位置现在打不开：{shortcutSettings.LibraryFolder}。那里的素材没有列出来。");
         if (reexportNotice.Length > 0) WrappedPresetText(reexportNotice);
         DrawSoundBatch(list, busy);
         DrawSpace();
+        DrawRemovalBar(list, busy);
         ImGui.Separator();
+        if (removal == Removal.None) { DrawLibraryList(list, pending, formats, busy); return; }
+        // Scrolled by itself, so that what is chosen stays in sight.
+        if (ImGui.BeginChild("###removalList", new Vector2(0, Math.Max(ImGui.GetContentRegionAvail().Y, 200))))
+        {
+            if (removal == Removal.Repeats) DrawRepeats(formats, busy);
+            else DrawLibraryList(list, pending, formats, busy);
+        }
+        ImGui.EndChild();
+    }
 
+    private void DrawLibraryList(List<GenericSequence.ExportEntry> list, List<GenericSequence.ExportEntry> pending, string[] formats, bool busy)
+    {
         if (pending.Count > 0)
         {
             ImGui.TextColored(new Vector4(1f, 0.75f, 0.3f, 1f), "需要处理");
@@ -144,6 +157,7 @@ public sealed partial class Plugin
     private void DrawLibraryRow(GenericSequence.ExportEntry entry, string[] formats, bool busy)
     {
         ImGui.PushID(entry.Folder);
+        DrawRemovalTick(entry, busy);
         DrawThumbnail(entry.Preview);
         ImGui.SameLine();
         ImGui.BeginGroup();
@@ -176,6 +190,7 @@ public sealed partial class Plugin
             ImGui.SameLine();
             if (ImGui.SmallButton(verifyFolder == entry.Folder ? "核验中……###rowMore" : "更多…###rowMore")) ImGui.OpenPopup("###rowMenu");
             DrawLibraryMenu(entry, formats, idle);
+            if (removal == Removal.None && removalAsked && removalTicks.Contains(entry.Folder)) DrawRemovalQuestion(busy);
             if (stillFolder == entry.Folder) { ImGui.SameLine(); DrawStillButton(entry.Index, entry.Folder, entry.Folder); }
             if (entry.CanExport && reexportConfirm == entry.Folder)
             {
@@ -211,6 +226,7 @@ public sealed partial class Plugin
         }
         if (entry.Interrupted == null && ImGui.MenuItem(soundCounts.ContainsKey(entry.Folder) ? "重做音效" : "补音效", "", false, idle)) StartSounds([entry]);
         if (ImGui.MenuItem("复制名字")) ImGui.SetClipboardText(entry.Name);
+        if (removal == Removal.None && ImGui.MenuItem("删除这次录制…", "", false, idle && entry.Removable)) { removalTicks.Clear(); removalTicks.Add(entry.Folder); removalAsked = true; }
         ImGui.EndPopup();
     }
 

@@ -318,6 +318,9 @@ public sealed partial class Plugin
         DrawPlayOnRecord();
         DrawPlayer();
         ImGui.Separator();
+        ImGui.TextColored(Heading, "保存位置");
+        DrawPlaces();
+        ImGui.Separator();
         ImGui.TextColored(Heading, "导出");
         DrawExportOptions();
         ImGui.Separator();

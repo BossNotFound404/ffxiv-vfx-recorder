@@ -8,7 +8,7 @@ public sealed partial class Plugin
 {
     private Task<string>? compactTask;       // compressing or cleaning, one at a time
     private CancellationTokenSource? compactStop;
-    private bool compactCleans;
+    private bool compactCleans, compactRemoves;
     private string compactNotice = "";
     private string? compactFolder;
     private GenericSequence.Progress? compactProgress;
@@ -32,7 +32,7 @@ public sealed partial class Plugin
         compactNotice = "";
         if (!CaptureFolder(out string folder, out compactNotice)) return;
         compactFolder = folder;
-        compactCleans = cleans;
+        (compactCleans, compactRemoves) = (cleans, false);
         var assembly = pi.AssemblyLocation;
         var stop = compactStop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         compactTask = Task.Run(() => work(assembly, folder, stop.Token));
@@ -50,6 +50,7 @@ public sealed partial class Plugin
                 : "已停止。压缩好的保留，其余保持原样，下次会接着压缩。";
             if (!stopped) log.Warning(e, "Capture folder work failed");
         }
+        if (compactRemoves) FinishRemoval();
         compactStop?.Dispose();
         compactStop = null;
         compactTask = null;
@@ -138,8 +139,9 @@ public sealed partial class Plugin
         }
         var p = compactProgress;
         ImGui.ProgressBar(p is { Total: > 0 } ? Math.Clamp(p.Done / (float)p.Total, 0, 1) : 0, new Vector2(-1, 0),
-            p is not { Total: > 0 } ? "" : compactCleans ? $"{(p.Phase == "diagnostics" ? "参考画面" : "验证单帧")} · {p.Done}/{p.Total}"
+            p is not { Total: > 0 } ? "" : compactRemoves ? $"{p.Done}/{p.Total}" : compactCleans ? $"{(p.Phase == "diagnostics" ? "参考画面" : "验证单帧")} · {p.Done}/{p.Total}"
                 : $"录制 {p.Phase.Split(' ')[0]} · {p.Done}/{p.Total}");
+        if (compactRemoves) { WrappedPresetText("正在删除，完成后才能录制。"); return; }
         WrappedPresetText(compactCleans ? "正在清理，清理完才能录制。可以随时停止，录制和成品都不受影响。"
             : "正在无损压缩旧录制的原始数据，压缩完才能录制。可以随时停止或关闭游戏，下次会从中断处继续，不会丢失数据。");
         ImGui.BeginDisabled(compactStop is not { IsCancellationRequested: false });

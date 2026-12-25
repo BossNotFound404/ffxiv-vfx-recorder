@@ -8,7 +8,7 @@ namespace VfxRecorder;
 // 0.8.0 (S9): what a recording shows. Written next to the native index before recording starts, so
 // even a take whose export fails can be told apart; the export tool names its files after it and puts
 // them into 素材库/<group>/<name>. The same rules are checked in tools/graphics/recording_name.py.
-internal sealed record RecordingLabel(string Name, string Group, EffectPreset Preset, string GameBuild, DateTimeOffset RecordedAt)
+internal sealed record RecordingLabel(string Name, string Group, EffectPreset Preset, string GameBuild, DateTimeOffset RecordedAt, string Root)
 {
     internal const string Library = "素材库", Schema = "recording-label/1", Suffix = ".label.json";
     // Short enough for After Effects and Windows paths: the name occurs in the folder and in its files.
@@ -17,16 +17,50 @@ internal sealed record RecordingLabel(string Name, string Group, EffectPreset Pr
     private static readonly string[] Devices = ["CON", "PRN", "AUX", "NUL",
         .. Enumerable.Range(1, 9).SelectMany(i => new[] { $"COM{i}", $"LPT{i}" })];
 
-    internal static RecordingLabel Create(string captureFolder, EffectPreset preset, string gameBuild, DateTimeOffset now)
+    internal static RecordingLabel Create(string root, EffectPreset preset, string gameBuild, DateTimeOffset now)
     {
         string group = Clean(preset.Group, MaxGroup, PresetLibrary.DefaultGroup);
         string name = Clean(preset.Name, MaxEffect, "特效") + now.ToString("_yyyyMMdd-HHmm", CultureInfo.InvariantCulture), free = name;
-        for (int n = 2; Directory.Exists(Path.Combine(captureFolder, Library, group, free)); n++)
+        for (int n = 2; Directory.Exists(Path.Combine(root, group, free)); n++)
             free = FormattableString.Invariant($"{name}-{n}");
-        return new(free, group, preset, gameBuild, now);
+        return new(free, group, preset, gameBuild, now, root);
     }
 
-    internal string ExportFolder(string captureFolder) => Path.Combine(captureFolder, Library, Group, Name);
+    internal string ExportFolder => Path.Combine(Root, Group, Name);
+
+    // Where exports go: the folder the user chose, or 素材库 in the capture folder.
+    internal static string LibraryFolder(string captureFolder, string? chosen) =>
+        string.IsNullOrWhiteSpace(chosen) ? Path.Combine(captureFolder, Library) : chosen;
+
+    internal const int MaxRoot = 120;   // leaves room for two names and a file below it
+
+    // Why a folder cannot be the library, or null.
+    internal static string? LibraryProblem(string folder, string? captureFolder)
+    {
+        if (!Path.IsPathFullyQualified(folder) || folder.StartsWith('\\')) return "请选本机某个盘里的文件夹。";
+        folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        if (Path.GetPathRoot(folder) == folder) return "请选一个文件夹，不要直接选整个盘。";
+        if (folder.Contains('%')) return "路径里不能有 % 符号，After Effects 的导入脚本会认错。";
+        if (folder.Length > MaxRoot) return "这个路径太长了，请选离盘符近一点的文件夹。";
+        if (captureFolder != null && string.Equals(folder, Path.TrimEndingDirectorySeparator(Path.GetFullPath(captureFolder)), StringComparison.OrdinalIgnoreCase))
+            return "这里放的是原始数据，请另选一个文件夹，或点「恢复默认」。";
+        return null;
+    }
+
+    // Before a take: a library on a drive that is not there would only show after recording.
+    internal static void RequireWritable(string root)
+    {
+        try
+        {
+            Directory.CreateDirectory(root);
+            string probe = Path.Combine(root, $".vfxrecorder-{Guid.NewGuid():N}.tmp");
+            using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose)) { }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new InvalidDataException($"素材库的位置现在不能写入：{root}。请在「设置」里检查「素材库位置」。");
+        }
+    }
 
     internal void Write(string index, string requestToken)
     {

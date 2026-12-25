@@ -198,9 +198,9 @@ internal static class GenericSequenceChecks
         var preset = new EffectPreset("vfx/a.avfx", "蓝扇/形", "", "绝伊甸");
         var when = new DateTimeOffset(2026, 12, 16, 0, 29, 40, TimeSpan.FromHours(9));
         var first = RecordingLabel.Create(root, preset, "2026.11.25", when);
-        Require(first.Name == "蓝扇／形_20261216-0029" && first.ExportFolder(root) ==
-            Path.Combine(root, "素材库", "绝伊甸", "蓝扇／形_20261216-0029"), "素材名或目录错误。");
-        Directory.CreateDirectory(first.ExportFolder(root));
+        Require(first.Name == "蓝扇／形_20261216-0029" && first.ExportFolder ==
+            Path.Combine(root, "绝伊甸", "蓝扇／形_20261216-0029"), "素材名或目录错误。");
+        Directory.CreateDirectory(first.ExportFolder);
         Require(RecordingLabel.Create(root, preset, "", when).Name == first.Name + "-2", "同一分钟的重名应编号。");
         string index = Path.Combine(root, "draws-1-2.json");
         first.Write(index, "older");
@@ -214,7 +214,8 @@ internal static class GenericSequenceChecks
                 "素材信息文件错误。");
         }
         Require(GenericSequence.OutputPath(take).EndsWith("-generic-AE", StringComparison.Ordinal) &&
-            GenericSequence.OutputPath(take with { Label = first }) == first.ExportFolder(take.Request.Session.Directory), "导出位置错误。");
+            GenericSequence.OutputPath(take with { Label = first }) == first.ExportFolder, "导出位置错误。");
+        Library(directory);
         Require(GenericSequence.ExportArguments(take, "OUT", new(Preview: true)).Contains("--preview"), "预览图参数错误。");
 
         File.WriteAllText(Path.Combine(root, "x_预览.png"), "png");
@@ -229,6 +230,38 @@ internal static class GenericSequenceChecks
         });
         Require(GenericSequence.ReadStill(line, root, 7, "dark", preview: true).Summary.Contains("新的预览图"), "更换预览图结果错误。");
         Expect(() => GenericSequence.ReadStill(line, root, 7, "dark"), "导出目录");
+    }
+
+    // The library's place, what is recorded more than once, and what deleting reports.
+    private static void Library(string directory)
+    {
+        string captures = Path.Combine(directory, "captures"), chosen = Path.Combine(directory, "chosen", "deep");
+        Require(RecordingLabel.LibraryFolder(captures, "") == Path.Combine(captures, "素材库") && RecordingLabel.LibraryFolder(captures, chosen) == chosen, "素材库位置错误。");
+        Require(RecordingLabel.LibraryProblem(@"D:\素材", captures) == null && RecordingLabel.LibraryProblem(Path.Combine(captures, "素材库"), captures) == null, "能用的位置被拒绝了。");
+        foreach (string bad in new[] { @"D:\", "D:", "素材", @"\\nas\x", @"D:\50%", @"D:\" + new string('a', 130), captures, captures.ToUpperInvariant() + "\\" })
+            Require(RecordingLabel.LibraryProblem(bad, captures) != null, "不能用的位置没有被拒绝：" + bad);
+        RecordingLabel.RequireWritable(chosen);
+        Require(Directory.Exists(chosen) && !Directory.EnumerateFileSystemEntries(chosen).Any(), "检查写入后留下了文件。");
+        File.WriteAllText(Path.Combine(directory, "a-file"), "");
+        Expect(() => RecordingLabel.RequireWritable(Path.Combine(directory, "a-file", "x")), "素材库位置");
+
+        string Row(string name, string? group, string? effect, string at, string more = "") => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            folder = @"D:\" + group + @"\" + name, name, index = "", frames = 1, formats = Array.Empty<string>(), raw = "packed", group, effect, recordedAt = at, bytes = 5L << 30, modified = 7,
+        }).TrimEnd('}') + more + "}";
+        var rows = GenericSequence.ParseExports(System.Text.Encoding.UTF8.GetBytes("{\"exports\":[" + string.Join(',',
+            Row("a1", "甲", "vfx/a.avfx", "2026-12-24T23:00:00+09:00"), Row("a3", "甲", "vfx/a.avfx", "2026-12-25T01:00:00+09:00"), Row("a2", "甲", "vfx/a.avfx", "2026-12-25T00:00:00+08:00"),
+            Row("b", "乙", "vfx/a.avfx", "2026-12-25T02:00:00+09:00"), Row("c", "甲", "vfx/c.avfx", "2026-12-25T02:00:00+09:00"),
+            Row("old1", null, "vfx/d.avfx", ""), Row("old2", null, "vfx/d.avfx", ""), Row("n1", "甲", null, ""), Row("n2", "甲", null, ""),
+            Row("p1", "甲", "vfx/p.avfx", ""), Row("p2", "甲", "vfx/p.avfx", "", ",\"interrupted\":\"x\"")) + "]}"));
+        Require(rows[0].Bytes == 5L << 30 && rows[5].RecordedAt == null && rows[5].Taken.ToUnixTimeSeconds() == 7, "素材的大小或时间没有读到。");
+        Require(GenericSequence.Repeats(rows) is [{ } same] && same.Select(e => e.Name).SequenceEqual(["a3", "a2", "a1"]),
+            "只有同一分组里的同一个特效算重复，最新的在前；不能删的不算。");
+        Require(GenericSequence.RemovalText("{\"schema\":\"vfx-recorder-removal-v1\",\"removed\":2,\"bytes\":1048576,\"failed\":0,\"errors\":[]}") is { } fine &&
+            fine.Contains("2 次") && !fine.Contains("没有删除"), "删除结果错误。");
+        Require(GenericSequence.RemovalText("{\"schema\":\"vfx-recorder-removal-v1\",\"removed\":0,\"bytes\":0,\"failed\":1,\"errors\":[\"塔：正被使用\"]}") ==
+            "有 1 次没有删除：塔：正被使用。", "删除失败没有说明。");
+        Expect(() => GenericSequence.RemovalText("{}"), "版本不一致");
     }
 
     // 0.8.0 (S7): the still tool's arguments and its result line.

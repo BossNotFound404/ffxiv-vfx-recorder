@@ -419,7 +419,9 @@ public sealed partial class Plugin
         if (CaptureFolder(out string folder, out string problem))
         {
             var assembly = pi.AssemblyLocation;
-            reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token));
+            string library = shortcutSettings.LibraryFolder;
+            libraryAway = library.Length > 0 && !Directory.Exists(library);
+            reexportScan = Task.Run(() => GenericSequence.ScanExportsAsync(assembly, folder, lifetime.Token, library));
         }
         else reexportNotice = problem;
     }
@@ -535,6 +537,7 @@ public sealed partial class Plugin
             var assembly = pi.AssemblyLocation;
             var options = GenericExportOptions();
             bool withSound = shortcutSettings.ExportSound;
+            string library = RecordingLabel.LibraryFolder(next.Session.Directory, shortcutSettings.LibraryFolder);
             // S10: decided now; played on the framework thread once the add-on has the request.
             PlayRequest? play = (shortcutSettings.PlayOnRecord || BatchActive) && CanPlay ? new(PlayAction.Once, preset.Path, SpawnFor(preset), ScaleFor(preset), preset.Parts) : null;
             next.EffectPath = preset.Path;
@@ -542,7 +545,8 @@ public sealed partial class Plugin
             next.Shot = BeginShot(preset, target.AssetSha256, target.GameBuild);
             next.Work = Task.Run(async () =>
             {
-                var label = RecordingLabel.Create(next.Session.Directory, preset, target.GameBuild, DateTimeOffset.Now);
+                RecordingLabel.RequireWritable(library);
+                var label = RecordingLabel.Create(library, preset, target.GameBuild, DateTimeOffset.Now);
                 var take = await GenericSequence.RecordAsync(next.Session, next.Keys, next.Frames, next.Stop.Token,
                     () => next.SaveRequested, () => { next.Clock.Start(); next.Recording = true; if (play != null) autoPlay = new(play, next); }, label).ConfigureAwait(false);
                 GenericSequence.RequireShown(take);

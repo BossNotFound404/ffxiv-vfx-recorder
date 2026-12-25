@@ -15,6 +15,7 @@ index and keep their fixed file names.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 
 LIBRARY = "素材库"
@@ -54,23 +55,25 @@ def media_name(report):
     return name if valid_name(name) else None
 
 
-def find_index(folder, report):
-    """The raw index of an export: in the nearest folder above it that has the file or its leftovers.
+def find_index(folder, report, captures=None):
+    """The raw index of an export: in the nearest folder above it that has the file or its leftovers,
+    or else in ``captures``, for a library somewhere else.
 
     When several folders have one of that name, the one this export was made from (S9b).
     """
     name = report.get("nativeIndexFile", report.get("nativeIndex", ""))
     if not isinstance(name, str) or not name or Path(name).name != name:
         return folder.parent / "missing-index"
-    found = [parent / name for parent in list(folder.parents)[:DEPTH]
+    places = dict.fromkeys([*list(folder.parents)[:DEPTH], *([Path(captures)] if captures else [])])
+    found = [parent / name for parent in places
              if (parent / name).is_file() or (parent / (name + ".raw-deleted.json")).is_file()]
     if len(found) > 1:
         wanted = report.get("nativeIndexSha256")
-        found = [path for path in found if wanted and _index_hash(path) == wanted] or found
+        found = [path for path in found if wanted and index_hash(path) == wanted] or found
     return found[0] if found else folder.parent / name
 
 
-def _index_hash(index):
+def index_hash(index):
     try:
         if index.is_file():
             return hashlib.sha256(index.read_bytes()).hexdigest()
@@ -79,14 +82,24 @@ def _index_hash(index):
         return None
 
 
-def export_containers(capture_folder):
-    """The folders that may hold exports: the capture folder, the library and its groups."""
+def export_containers(capture_folder, library=None):
+    """(folder, group) of every folder that may hold exports: the capture folder (None), its library
+    ("") with the groups in it, and the same for a library the user has put somewhere else."""
     capture_folder = Path(capture_folder)
-    yield capture_folder
-    library = capture_folder / LIBRARY
-    if not library.is_dir():
-        return
-    yield library
-    for group in sorted(library.iterdir()):
-        if group.is_dir() and not group.name.startswith(".") and not (group / "sequence.json").is_file():
-            yield group
+    seen = {os.path.normcase(os.path.abspath(capture_folder))}
+    yield capture_folder, None
+    for root in (capture_folder / LIBRARY, library and Path(library)):
+        if not root or not root.is_dir():
+            continue
+        groups = [(root, "")] + [(child, child.name) for child in sorted(root.iterdir())
+                                 if child.is_dir() and not child.name.startswith(".") and not (child / "sequence.json").is_file()]
+        for folder, group in groups:
+            key = os.path.normcase(os.path.abspath(folder))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:   # a folder of the user's own may hold others that cannot be opened
+                next(folder.iterdir(), None)
+            except OSError:
+                continue
+            yield folder, group

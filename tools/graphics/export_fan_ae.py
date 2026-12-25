@@ -17,6 +17,7 @@ from pack_fan_operations import move_with_retry, write_manifest
 import export_integrity
 import raw_pack
 import recording_name
+import take_removal
 import video_layers
 
 
@@ -414,7 +415,7 @@ def read_generic_export(folder):
     return report
 
 
-def scan_exports(folder):
+def scan_exports(folder, library=None):
     """List generic exports in a capture folder with their formats and raw-data state (0.7).
 
     0.7.1: "formats" lists only formats passing the light integrity check;
@@ -422,19 +423,11 @@ def scan_exports(folder):
     "interrupted" names the backup of a re-export whose rollback did not finish.
     """
     rows = []
-    for container in recording_name.export_containers(folder):   # S9: also the library and its groups
-        rows += _scan_container(container)
+    for container, group in recording_name.export_containers(folder, library):   # S9: also the library and its groups
+        rows += _scan_container(container, group, folder)
+    take_removal.add_sizes(rows)
     rows.sort(key=lambda row: row["modified"], reverse=True)
     return {"exports": rows}
-
-
-def _library_group(container):
-    """S10: the library group an export folder in `container` belongs to; "" directly in the
-    library, None outside it (exports from before S9 lie next to their raw data)."""
-    container = Path(container)
-    if container.name == recording_name.LIBRARY:
-        return ""
-    return container.name if container.parent.name == recording_name.LIBRARY else None
 
 
 def _shown(child, report):
@@ -450,12 +443,12 @@ def _shown(child, report):
     return {"preview": str(picture) if picture and picture.is_file() else None, "seconds": seconds,
             "recordedAt": label.get("recordedAt") if isinstance(label.get("recordedAt"), str) else None,
             "presetName": preset.get("name") if isinstance(preset.get("name"), str) else None,
+            "effect": preset.get("path") if isinstance(preset.get("path"), str) else None,
             "shot": shot["summary"] if isinstance(shot, dict) and isinstance(shot.get("summary"), str) else None}
 
 
-def _scan_container(folder):
+def _scan_container(folder, group, captures):
     rows = []
-    group = _library_group(folder)
     pending = interrupted_reexports(folder)
     listed = set()
     for child in sorted(Path(folder).iterdir()):
@@ -472,7 +465,7 @@ def _scan_container(folder):
                 rows.append({**pending_row(folder, child.name, pending[child.name], problem), "group": group})
                 listed.add(child.name)
             continue
-        index = recording_name.find_index(child, report)
+        index = recording_name.find_index(child, report, captures)
         try:
             status = raw_status(index)
         except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError):
@@ -632,6 +625,8 @@ def main():
                         help="0.7: export --formats again from the raw data of --index into this existing export folder")
     action.add_argument("--scan-exports", type=Path, metavar="CAPTURE_DIR",
                         help="0.7: list generic exports with their formats and raw-data state as JSON")
+    action.add_argument("--remove-exports", type=Path, metavar="CAPTURE_DIR",
+                        help="0.8: move the exports listed in --list, with their raw data, into the recycle bin")
     action.add_argument("--find-ffmpeg", action="store_true", help="0.7: report the ffmpeg that would be used as JSON")
     action.add_argument("--verify-export", type=Path, metavar="EXPORT_DIR",
                         help="0.7.1: full integrity check of one generic export folder as JSON")
@@ -650,6 +645,8 @@ def main():
                      help="0.7: comma-separated exr,h264,prores (generic recordings; default exr)")
     cli.add_argument("--ffmpeg", help="0.7: ffmpeg.exe path or folder (default: search PATH and common folders)")
     cli.add_argument("--overwrite", action="store_true", help="0.7: with --add-formats, regenerate formats that exist")
+    cli.add_argument("--library", type=Path, help="0.8: with --scan-exports or --remove-exports, a library outside CAPTURE_DIR")
+    cli.add_argument("--list", type=Path, help="0.8: with --remove-exports, a JSON list of export folders")
     cli.add_argument("--json-out", type=Path, help="0.7: with --scan-exports, write the JSON here (stdout is size-limited)")
     cli.add_argument("--exr-precision", choices=("half", "full"), default="half")
     crop = cli.add_mutually_exclusive_group()
@@ -672,7 +669,7 @@ def main():
     if args.review and (args.approved_review or args.first is not None or args.last is not None):
         cli.error("Apply --first or --last when exporting with --out.")
     if not (args.compact_folder or args.scan_exports or args.find_ffmpeg or args.verify_export or
-            args.scan_space or args.clean_space) and args.index is None:
+            args.scan_space or args.clean_space or args.remove_exports) and args.index is None:
         cli.error("--index is required.")
     try:
         formats = video_layers.parse_formats(args.formats)
@@ -691,7 +688,7 @@ def main():
         return
     if args.scan_exports:
         try:
-            text = json.dumps(scan_exports(args.scan_exports), ensure_ascii=False)
+            text = json.dumps(scan_exports(args.scan_exports, args.library), ensure_ascii=False)
             if args.json_out:
                 temp = args.json_out.with_name(args.json_out.name + ".tmp")
                 temp.write_text(text, encoding="utf-8")
@@ -728,6 +725,16 @@ def main():
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             cli.exit(1, f"未能重新导出，原导出目录已恢复为补导出之前的状态。{exc}\n")
         print(json.dumps(summary, ensure_ascii=False))
+        return
+    if args.remove_exports:
+        try:
+            folders = json.loads(args.list.read_bytes()) if args.list else None
+            if not isinstance(folders, list) or not folders or not all(isinstance(f, str) and f for f in folders):
+                raise ValueError("没有选择要删除的素材。")
+            print(json.dumps(take_removal.remove(scan_exports(args.remove_exports, args.library)["exports"], folders, progress),
+                             ensure_ascii=False))
+        except (OSError, ValueError) as exc:
+            cli.exit(1, f"没有删除任何素材。{exc}\n")
         return
     if args.clean_space:
         import space
