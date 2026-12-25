@@ -460,12 +460,10 @@ public sealed partial class Plugin
             ImGui.EndCombo();
         }
         var shown = library.Presets.Where(p => p.Group == batchGroup).ToArray();
-        var recorded = RecordedNames(batchGroup);
-        bool Recorded(EffectPreset p) => recorded.Contains(RecordingLabel.Clean(p.Name, RecordingLabel.MaxEffect, "特效"));
         if (ImGui.SmallButton("全选")) foreach (var p in shown.Where(p => BatchProblem(p) == null)) batchPicked.Add(p.Path);
         ImGui.SameLine();
         if (ImGui.SmallButton("只选没有素材的"))
-            foreach (var p in shown) { if (BatchProblem(p) == null && !Recorded(p)) batchPicked.Add(p.Path); else batchPicked.Remove(p.Path); }
+            foreach (var p in shown) { if (BatchProblem(p) == null && !IsRecorded(p)) batchPicked.Add(p.Path); else batchPicked.Remove(p.Path); }
         ImGui.SameLine();
         if (ImGui.SmallButton("全不选")) foreach (var p in shown) batchPicked.Remove(p.Path);
         if (ImGui.BeginChild("##batchList", new Vector2(-1, ImGui.GetTextLineHeightWithSpacing() * 13), true, ImGuiWindowFlags.None))
@@ -479,7 +477,7 @@ public sealed partial class Plugin
                 ImGui.TableSetupColumn("画面大小");
                 ImGui.TableSetupColumn("说明");
                 ImGui.TableHeadersRow();
-                foreach (var preset in shown) DrawBatchRow(library, preset, Recorded(preset));
+                foreach (var preset in shown) DrawBatchRow(library, preset, IsRecorded(preset));
                 ImGui.EndTable();
             }
         }

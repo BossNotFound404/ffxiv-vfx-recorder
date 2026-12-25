@@ -239,7 +239,14 @@ public sealed partial class Plugin
         ImGui.PopID();
     }
 
-    private bool IsRecorded(EffectPreset preset) => RecordedNames(preset.Group).Contains(RecordingLabel.Clean(preset.Name, RecordingLabel.MaxEffect, "特效"));
+    // Asked for every effect of the list in every frame: the name of its takes is worked out once.
+    private readonly Dictionary<string, string> takeNames = [];
+
+    private bool IsRecorded(EffectPreset preset)
+    {
+        if (!takeNames.TryGetValue(preset.Name, out var name)) takeNames[preset.Name] = name = RecordingLabel.Clean(preset.Name, RecordingLabel.MaxEffect, "特效");
+        return RecordedNames(preset.Group).Contains(name);
+    }
 
     private void DrawOneTakeOffer(EffectPreset preset, bool busy)
     {
