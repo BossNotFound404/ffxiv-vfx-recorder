@@ -22,17 +22,20 @@ public sealed partial class Plugin
             var rows = IdsOf(path).Where(i => i.Sheet == "Omen").Select(i => i.Row).ToArray();
             if (rows.Length > 0)
             {
-                found = new(MarkerShape.Round, [], false);
+                found = new(MarkerShape.Round, [], new(true));
                 omenUses ??= presetData.GetExcelSheet<GameAction>().Where(a => a.Omen.RowId != 0).GroupBy(a => a.Omen.RowId)
                     .ToDictionary(g => g.Key, g => g.Select(a => ((int)a.EffectRange, (int)a.CastType, (int)a.XAxisModifier)).ToArray());
                 var omens = presetData.GetExcelSheet<Omen>();
-                found = EffectSize.Read(rows.SelectMany(r => omenUses.GetValueOrDefault(r) ?? []), rows.Any(r => omens.GetRowOrDefault(r) is { RestrictYScale: false }));
-                if (presetData.GetFile(path) is { } file) found = found with { MadeHeight = EffectSize.MadeHeight(found, EffectScale.FromEffect(file.Data)) };
+                found = EffectSize.Read(rows.SelectMany(r => omenUses.GetValueOrDefault(r) ?? []), 
+                    MarkerHeight.Of(rows.Select(r => (HeightOf(omens.GetRow(r)), omenUses.GetValueOrDefault(r)?.Length ?? 0))));
             }
         }
         catch (Exception error) { log.Warning(error, "Could not read the ranges of the area markers"); }
         return markers[path] = found;
     }
+
+    // The limit is a column the sheet's description has no name for yet.
+    private static MarkerHeight HeightOf(Omen row) => new(row.RestrictYScale, row.ExcelPage.ReadInt8(row.RowOffset + 9));
 
     private EffectDimensions DimensionsFor(EffectPreset preset) => EffectSize.For(MarkerOf(preset.Path), preset.Size, preset.Width, preset.Height);
 
@@ -74,16 +77,16 @@ public sealed partial class Plugin
         if (DrawNumber("高度倍率", now.Height, 0.5f, ref heightDraft) is { } high) SetSize(preset, now.Size, now.Width, high);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(marker == null ? "特效竖直方向放大多少，默认和放大倍率一样。"
-                : "特效竖直方向放大多少。范围提示不跟着范围变：特效文件里能看出来的，默认还原成制作时的比例，看不出来的默认 1 倍。");
+                : "特效竖直方向放大多少。默认按游戏的算法：跟着范围变，大多数到 7.2 倍为止。\n实战里地面有高低差时，游戏还会再加高。");
         ImGui.SameLine();
         ImGui.BeginDisabled(preset.Height == null);
         if (ImGui.SmallButton("恢复默认###height")) SetSize(preset, now.Size, now.Width, null);
         ImGui.EndDisabled();
         ImGui.EndDisabled();
-        if (marker is { MadeHeight: not null } or { FreeHeight: true })
+        if (marker != null)
         {
             ImGui.SameLine();
-            ImGui.TextDisabled(preset.Height != null ? "已记在预设里" : marker.MadeHeight != null ? "从特效文件得出" : "实战高度可能不同，请看着调");
+            ImGui.TextDisabled(preset.Height != null ? "已记在预设里" : "按游戏的算法");
         }
         if (editorSeen && playError == null && !canResize) ImGui.TextDisabled("这个版本的 VFXEditor 不能调整大小，按原始大小播放。");
     }

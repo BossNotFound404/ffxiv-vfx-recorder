@@ -87,7 +87,7 @@ try { _ = new ReplayFile(new byte[2000]); } catch (InvalidDataException) { refus
 Check(refused, "不是录像的文件被拒绝");
 
 // Sizes, and a pack the recorder itself accepts.
-var round = new MarkerInfo(MarkerShape.Round, [], false); var line = new MarkerInfo(MarkerShape.Line, [], false);
+var round = new MarkerInfo(MarkerShape.Round, [], new(true)); var line = new MarkerInfo(MarkerShape.Line, [], new(true));
 Check(PresetMaker.SizeOf(13, 40, 0, round) == (40, null) && PresetMaker.SizeOf(12, 60, 80, line) == (60, 80), "扇形用半径，直线用长和宽");
 Check(EffectSize.For(line, 6, PresetMaker.SizeOf(2, 6, 0, line).Width, null).Scale is { X: 6, Z: 6 }, "直线提示被圆形技能使用时仍是圆的");
 Check(PresetMaker.SizeOf(11, 40, 10, line) == (null, null) && PresetMaker.SizeOf(8, 40, 10, line) == (null, null) && PresetMaker.SizeOf(12, 40, 10, round) == (null, null), "得不出的大小留空");
@@ -226,7 +226,7 @@ sealed class Fake : IGameTables
     public (SceneGroup Group, double X, double Z)? ScenePart(ushort duty, int part) => part is 2 or 3
         ? (new("b1", [new("bg/a/pillar.avfx", 0, 0, 0, 1, 1, 1), new("bg/a/glow.avfx", 0, 1.5, 0, 2, 2, 2)]), 100, 92) : null;
     public SceneGroup? ObjectGroup(uint id) => id == 2015000 ? new("b2", [new("bg/a/object.avfx", 0, 0, 0, 1, 1, 1)]) : null;
-    public MarkerInfo? Marker(string path) => path.StartsWith("vfx/omen/") ? new(MarkerShape.Line, [], false) : null;
+    public MarkerInfo? Marker(string path) => path.StartsWith("vfx/omen/") ? new(MarkerShape.Line, [], new(true)) : null;
 }
 
 sealed class Made

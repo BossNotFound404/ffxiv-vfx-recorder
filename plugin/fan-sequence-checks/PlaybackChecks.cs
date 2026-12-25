@@ -92,25 +92,22 @@ internal static class PlaybackChecks
         var preset = library.Presets.Single(p => p.Path == path);
         Require(preset.KnownSpawn == null, "新预设还没有记录播放位置。");
         // M2: the size, metres for an area marker.
-        var round = EffectSize.Read([(5, 2, 0), (5, 5, 0), (3, 2, 0), (3, 2, 0), (3, 7, 0), (0, 2, 0)], false);
+        var round = EffectSize.Read([(5, 2, 0), (5, 5, 0), (3, 2, 0), (3, 2, 0), (3, 7, 0), (0, 2, 0)], new(true));
         Require(round is { Shape: MarkerShape.Round, Usual: [{ Range: 3, Actions: 3 }, { Range: 5, Actions: 2 }] }, "应按使用次数排列技能范围。");
-        var line = EffectSize.Read([(40, 12, 6), (40, 4, 6), (40, 12, 10), (9, 8, 4), (5, 2, 0), (30, 12, 0)], false);
+        var line = EffectSize.Read([(40, 12, 6), (40, 4, 6), (40, 12, 10), (9, 8, 4), (5, 2, 0), (30, 12, 0)], new(true));
         Require(line is { Shape: MarkerShape.Line, Usual: [{ Range: 40, Width: 6, Actions: 2 }, { Range: 40, Width: 10 }] }, "直线应推荐长和宽，不计冲锋和没有宽度的。");
-        Require(EffectSize.Read([(40, 11, 6)], false) is { Shape: MarkerShape.Cross, Usual.Length: 0 } && EffectSize.Read([], true) is { Shape: MarkerShape.Round, Usual.Length: 0, FreeHeight: true }, "十字和没有技能的提示不应有推荐。");
-        Require(EffectSize.For(EffectSize.Read([(80, 12, 5)], true), null, null, null).Scale == new EffectScale(2.5, 1, 80), "土魔剑应为 2.5 / 1 / 80。");
-        Require(EffectSize.For(line, 1, null, null) == new EffectDimensions(40, 6, 1), "只有长度的旧直线预设应改用推荐值。");
+        Require(EffectSize.Read([(40, 11, 6)], new(true)) is { Shape: MarkerShape.Cross, Usual.Length: 0 } && EffectSize.Read([], new(false)) is { Shape: MarkerShape.Round, Usual.Length: 0, Height.Held: false }, "十字和没有技能的提示不应有推荐。");
+        Require(EffectSize.For(EffectSize.Read([(80, 12, 5)], new(false)), null, null, null).Scale == new EffectScale(2.5, 2.5, 80), "土魔剑不锁高度，应为 2.5 / 2.5 / 80。");
+        Require(EffectSize.For(line, 1, null, null) == new EffectDimensions(40, 6, 5.4), "只有长度的旧直线预设应改用推荐值。");
         Require(EffectSize.For(line, 20, 4, 3).Scale == new EffectScale(2, 3, 20), "填过的长宽高应照用。");
-        Require(EffectSize.For(round, null, null, null).Scale == new EffectScale(3, 1, 3), "范围提示的高度默认应为 1 倍。");
+        Require(EffectSize.For(round, null, null, null).Scale == new EffectScale(3, 5.4, 3), "锁高度的范围提示应为宽度的 1.8 倍。");
+        // As the game's own code: a tower of 2 to 5 metres, a small and a large circle, and a row with a limit.
+        Require(new[] { 0.5, 2, 4, 5, 40 }.Select(new MarkerHeight(true).For).SequenceEqual([1.8, 3.6, 7.2, 7.2, 7.2]), "锁高度的范围提示应限制在 1.8 到 7.2 倍。");
+        Require(new MarkerHeight(false).For(40) == 40 && new MarkerHeight(true, 4).For(10) == 4 && new MarkerHeight(true, 4).For(1) == 1.8, "不锁高度的应和宽度一样；有上限的不应超过。");
+        Require(MarkerHeight.Of([(new(false), 1), (new(true), 11)]).Held && MarkerHeight.Of([(new(false), 0)]) == new MarkerHeight(false), "同一个文件有几行时应取技能最多的一行。");
         Require(EffectSize.For(null, 2, null, null).Scale == new EffectScale(2, 2, 2) && EffectSize.For(null, null, null, null).Scale == EffectScale.One, "其他特效应整体放大。");
         Require(EffectSize.Valid(0) == null && EffectSize.Valid(double.NaN) == null && EffectSize.Valid(201) == null && EffectSize.Valid(5.004) == 5, "特效大小的范围检查错误。");
-        byte[] scale(string tag, float value) => Chunk(tag, BitConverter.GetBytes(value));
-        var arrows = EffectScale.FromEffect(Chunk("AVFX", scale("RvSx", 0.2f), scale("RvSy", 0.125f), scale("RvSz", 0.02f), Chunk("Tex", new byte[5])));
-        var water = EffectSize.Read([(50, 12, 10)], false);
-        water = water with { MadeHeight = EffectSize.MadeHeight(water, arrows) };
-        Require(EffectSize.For(water, null, null, null).Scale == new EffectScale(5, 8, 50), "水箭头应为 5 / 8 / 50。");
-        Require(EffectSize.For(water, 50, 10, 2).Height == 2, "填过的高度应照用。");
-        Require(EffectSize.MadeHeight(round, new(0.2, 0.25, 0.2)) == 4 && EffectSize.MadeHeight(round, new(0.02, 10, 0.02)) == null &&
-            EffectSize.MadeHeight(round, new(0.2, 10, 0.2)) == null && EffectSize.MadeHeight(line, EffectScale.One) == null && EffectSize.MadeHeight(round, new(0.2, 0, 0.2)) == null, "不是按实际大小制作的文件不应给出高度。");
+        Require(EffectSize.For(EffectSize.Read([(50, 12, 10)], new(true)), 50, 10, 2).Height == 2, "填过的高度应照用。");
         library.SetSize(path, 8, 4, 2.5);
         library.SavePreset(path, "头顶标记", "", PresetLibrary.DefaultGroup);
         Require(new PresetLibrary(Path.Combine(directory, "播放位置")).Presets.Single(p => p.Path == path) is { Size: 8, Width: 4, Height: 2.5 }, "大小应记进预设，编辑时不丢。");

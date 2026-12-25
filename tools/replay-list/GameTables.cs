@@ -82,7 +82,8 @@ internal sealed partial class GameTables : IGameTables, IDisposable
         omens ??= game.GetExcelSheet<Omen>()!.Where(o => !o.Path.IsEmpty).ToLookup(o => $"vfx/omen/eff/{o.Path.ExtractText()}.avfx".ToLowerInvariant());
         omenUses ??= actionSheet.Where(a => a.Omen.RowId != 0).ToLookup(a => a.Omen.RowId, a => ((int)a.EffectRange, (int)a.CastType, (int)a.XAxisModifier));
         var rows = omens[path].ToList();
-        return rows.Count == 0 ? null : EffectSize.Read(rows.SelectMany(r => omenUses[r.RowId]), rows.Any(r => !r.RestrictYScale));
+        return rows.Count == 0 ? null : EffectSize.Read(rows.SelectMany(r => omenUses[r.RowId]), 
+            MarkerHeight.Of(rows.Select(r => (new MarkerHeight(r.RestrictYScale, r.ExcelPage.ReadInt8(r.RowOffset + 9)), omenUses[r.RowId].Count()))));
     }
 
     private readonly Dictionary<ushort, Dictionary<int, (SceneGroup, double, double)>> scenes = [];
