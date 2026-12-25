@@ -96,15 +96,20 @@ internal static class GenericSequenceChecks
         Require(GenericSequence.MemoryFull(223, 240) is var full && full.Contains("223") && full.Contains("3.5 秒") && !GenericSequence.MemoryFull(40, 240).Contains("秒数"), "内存用满的说明错误：" + full);
 
         string framed = Path.Combine(folder, "framed.png");
-        File.WriteAllText(Path.Combine(folder, "sequence.json"), """{"width":2560,"height":1440}""");
-        foreach (var (w, h, note) in new[] { (1374, 1440, "边缘"), (2560, 300, "边缘"), (140, 141, "很小"), (900, 200, null), (1239, 608, null) })
+        // The edge is what the export found in every frame, whatever the size of the brightest one.
+        foreach (var (w, h, cut, note) in new[] { (1374, 1440, 0, null), (1374, 1440, 6, "有 6 帧碰到了画面边缘"), (900, 200, 1, "有 1 帧碰到了画面边缘"), (140, 141, 0, "很小"), (900, 200, 0, null), (1239, 608, 0, null) })
         {
+            File.WriteAllText(Path.Combine(folder, "sequence.json"), $$"""{"width":2560,"height":1440,"edge":{"visibleFrames":{{cut}},"strongest":0.5} }""");
             byte[] png = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, (byte)(w >> 8), (byte)w, 0, 0, (byte)(h >> 8), (byte)h];
             File.WriteAllBytes(framed, png);
             string? said = GenericSequence.FramingNote(folder, framed);
             Require(note == null ? said == null : said?.Contains(note) == true, $"{w}×{h} 的提示错误：{said}");
         }
         Require(GenericSequence.FramingNote(folder, null) == null && GenericSequence.FramingNote(folder, framed + ".none") == null, "没有预览图时不应报错。");
+        File.WriteAllText(Path.Combine(folder, "sequence.json"), """{"width":2560,"height":1440,"edge":{"visibleFrames":3,"strongest":0.5}}""");
+        Require(GenericSequence.FramingNote(folder, null)?.Contains("有 3 帧") == true, "没有预览图也应提示碰到边缘。");
+        File.WriteAllText(Path.Combine(folder, "sequence.json"), """{"width":2560,"height":1440}""");
+        Require(GenericSequence.FramingNote(folder, framed) == null, "旧记录没有逐帧结果时不应提示。");
 
         Comparison("draws-1-1");
         Expect(() => GenericSequence.Collect(comparison, session), "另一次游戏启动");

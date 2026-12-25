@@ -307,20 +307,21 @@ internal static class GenericSequence
             m.TryGetProperty("shot", out var shot) ? ReadString(shot, "summary") : ReadString(m, "shotSkipped"));
     }
 
-    // The preview is the brightest frame cut to what is drawn in it: as tall or wide as the picture
-    // means that the effect goes on beyond it (R3b; nobody watches a batch).
+    // Nobody watches a batch (R3b). The export looks at the edge of every frame; how large the effect is
+    // comes from the preview, the brightest frame cut to what is drawn in it.
     internal static string? FramingNote(string folder, string? preview)
     {
         try
         {
+            using var manifest = JsonDocument.Parse(ReadFile(Path.Combine(folder, "sequence.json"), IndexLimit));
+            if (manifest.RootElement.TryGetProperty("edge", out var edge) && ReadInt(edge, "visibleFrames") is > 0 and var cut)
+                return $"特效有 {cut} 帧碰到了画面边缘，超出的部分被切掉了，请把镜头拉远再录";
             if (preview == null) return null;
             Span<byte> head = stackalloc byte[24];
             using (var file = File.OpenRead(preview)) file.ReadExactly(head);
             Require(head[..8].SequenceEqual((ReadOnlySpan<byte>)[137, 80, 78, 71, 13, 10, 26, 10]), "不是 PNG。");
             int width = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(head[16..]), height = System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(head[20..]);
-            using var manifest = JsonDocument.Parse(ReadFile(Path.Combine(folder, "sequence.json"), IndexLimit));
-            int fullWidth = ReadInt(manifest.RootElement, "width"), fullHeight = ReadInt(manifest.RootElement, "height");
-            if (width >= fullWidth || height >= fullHeight) return "特效碰到了画面边缘，超出的部分被切掉了，请把镜头拉远再录";
+            int fullHeight = ReadInt(manifest.RootElement, "height");
             return Math.Max(width, height) < fullHeight / 6 ? $"特效在画面里很小（最亮时约 {width}×{height} 像素），放大会糊，可以把镜头拉近再录" : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) { return null; }

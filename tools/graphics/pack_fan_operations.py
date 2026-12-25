@@ -495,8 +495,8 @@ def tile_picture(ids, tiles, neutral, w, h):
 
 
 def video_frame(path, frame, w, h, find_brightest):
-    """What a frame gives the videos and the search for the brightest one: the same bytes and numbers as from
-    decode_frame, without going over the empty part of the picture. Runs on several threads."""
+    """What a frame gives the videos, the search for the brightest one and the look at the edge: the same bytes and
+    numbers as from decode_frame, without going over the empty part of the picture. Runs on several threads."""
     ids, emission, gain, trans, digest = decode_tiles(path, frame, w, h)
     emission = np.asarray(emission, np.float32)
     layers = {name: (tile_picture(ids, video_layers.quantize(data), neutral, w, h), video_layers.out_of_range(data))
@@ -509,7 +509,9 @@ def video_frame(path, frame, w, h, find_brightest):
                 area = BrightestFrame.area_of(emission, gain, trans)
         except MemoryError as error:
             light = error   # ends the search, not the export
-    return digest, layers, light, area
+    edge = EdgeContact.count(*(EdgeContact.lines(np.frombuffer(layers[name][0], "<u2").reshape(h, w, 3))
+                               for name in ("multiply", "add")))
+    return digest, layers, light, area, edge
 
 
 def cycle_bounds(frames, *, first_only=False):
@@ -537,6 +539,41 @@ def cycle_bounds(frames, *, first_only=False):
         raise ValueError("No whole fan cycle with neutral frames before and after all three draw roles.")
     _, first, last = max(candidates)
     return first, last
+
+
+class EdgeContact:
+    """Whether the effect goes on beyond the picture, asked of the outermost pixels of every frame.
+
+    Set by 103 recordings: a glow of 4 % that is cut off cannot be seen, nor is a spark missed that leaves
+    the picture (up to 7 pixels wide at 1440 lines).
+    """
+
+    VISIBLE = 0.075
+
+    def __init__(self, height):
+        self.wide = max(1, height // 90)
+        self.frames, self.strongest = 0, 0.0
+
+    @staticmethod
+    def lines(picture):
+        return np.concatenate((picture[0], picture[-1], picture[:, 0], picture[:, -1]))
+
+    @classmethod
+    def count(cls, multiply, add):
+        """From quantized lines: how many pixels show something, and the most any of them holds (0 to 1)."""
+        shown = np.maximum(65535 - multiply, add).max(axis=1)
+        return int(np.count_nonzero(shown >= cls.VISIBLE * 65535)), int(shown.max()) / 65535
+
+    @classmethod
+    def measure(cls, gain, emission):
+        return cls.count(*(video_layers.quantize(cls.lines(layer)) for layer in (gain, emission)))
+
+    def add(self, pixels, strongest):
+        self.frames += pixels >= self.wide
+        self.strongest = max(self.strongest, strongest)
+
+    def report(self):
+        return {"visibleFrames": self.frames, "strongest": round(self.strongest, 4)}
 
 
 class BrightestFrame:
@@ -656,6 +693,7 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
         stored = 0
         writers = video_layers.LayerVideos(ffmpeg, videos, w, h, fps, stage, name) if videos else None
         brightest = BrightestFrame(index.parent, w, h) if find_brightest and record["schema"] == GENERIC_SCHEMA else None
+        edge = EdgeContact(h)
         # Videos alone need only the recorded tiles; image sequences go over the whole picture.
         by_tiles = writers is not None and not exr and not coverage
         # Measured: 4.3 times the stored frame while it is worked on, then its two pictures.
@@ -665,9 +703,11 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
         try:
             for i, frame in enumerate(frames):
                 if by_tiles:
-                    sha, layers, light, area = next(ready)
+                    sha, layers, light, area, contact = next(ready)
                 else:
                     emission, gain, trans, sha = decode_frame(index.parent / frame["file"], frame, w, h)
+                    contact = EdgeContact.measure(gain, emission)
+                edge.add(*contact)
                 sample = {"index": frame["index"], "present": frame["present"], "qpc": frame["qpc"], "sha256": sha}
                 if record.get("samplingMode") == "paced_qpc":
                     sample.update(scheduleSlot=frame["scheduleSlot"], selectionQpc=frame["selectionQpc"])
@@ -749,7 +789,7 @@ def export(index, destination, fps, whole_cycle=False, *, first=None, last=None,
                                   "plates; coverage PNG is an approximate preview (1 - mean Multiply).")
             # 0.7: formats are chosen independently; videos hold display values
             # clipped to [0, 1] (see video_layers.py for the locked encoder).
-            report.update(formats=formats, previewSourceTimes=times)
+            report.update(formats=formats, previewSourceTimes=times, edge=edge.report())
             if not exr:
                 report.update(exrPrecision=None, dataWindows=None)
             if videos:

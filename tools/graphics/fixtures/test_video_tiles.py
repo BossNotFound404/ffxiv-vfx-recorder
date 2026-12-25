@@ -55,8 +55,9 @@ class TileTests(unittest.TestCase):
                     emission, gain, trans, digest = ops.decode_frame(path, frame, w, h)
                     emission = np.asarray(emission, np.float32)
                     with self.subTest(size=(w, h), share=share, kind=kind):
-                        got, layers, light, area = ops.video_frame(path, frame, w, h, True)
+                        got, layers, light, area, edge = ops.video_frame(path, frame, w, h, True)
                         self.assertEqual(got, digest)
+                        self.assertEqual(edge, ops.EdgeContact.measure(gain, emission))
                         for name, whole in (("multiply", gain), ("add", emission)):
                             self.assertEqual(layers[name], (video_layers.to_rgb48(whole), video_layers.out_of_range(whole)))
                         if not frame["tileCount"]:
@@ -76,7 +77,7 @@ class TileTests(unittest.TestCase):
             for frame in frames:
                 path = self.root / frame["file"]
                 whole.add(frame, *ops.decode_frame(path, frame, w, h)[:3])
-                tiles.add_measured(frame, *ops.video_frame(path, frame, w, h, True)[2:])
+                tiles.add_measured(frame, *ops.video_frame(path, frame, w, h, True)[2:4])
             self.assertIsNotNone(whole.index)
             self.assertEqual((tiles.index, tiles.light, tiles.problem), (whole.index, whole.light, whole.problem))
 
@@ -84,11 +85,41 @@ class TileTests(unittest.TestCase):
         path, frame = self.frame(64, 48, 0.5)
         search = ops.BrightestFrame(self.root, 64, 48)
         with mock.patch.object(ops.BrightestFrame, "light_of", side_effect=MemoryError("full")):
-            _, layers, light, area = ops.video_frame(path, frame, 64, 48, True)
+            _, layers, light, area, _ = ops.video_frame(path, frame, 64, 48, True)
         self.assertEqual(len(layers["add"][0]), 64 * 48 * 6)
         search.add_measured(frame, light, area)
         self.assertIsNone(search.index)
         self.assertIn("full", search.problem)
+
+    def test_only_the_outermost_pixels_count_as_the_edge(self):
+        w, h = 40, 30
+        gain, emission = np.ones((h, w, 3), np.float32), np.zeros((h, w, 3), np.float32)
+        gain[1:-1, 1:-1], emission[1:-1, 1:-1] = 0, 1
+        self.assertEqual(ops.EdgeContact.measure(gain, emission), (0, 0))
+        for place in ((0, 7), (h - 1, 7), (9, 0), (9, w - 1)):
+            for layer, empty, value, level in ((gain, 1, 0.75, 0.25), (emission, 0, 0.5, 0.5), (gain, 1, 1.5, 0), (emission, 0, 9, 1)):
+                layer[place][1] = value
+                with self.subTest(place=place, value=value):
+                    pixels, strongest = ops.EdgeContact.measure(gain, emission)
+                    self.assertAlmostEqual(strongest, level, 4)
+                    self.assertEqual(pixels, 1 if level else 0)
+                layer[place][1] = empty
+
+    def test_every_frame_is_asked_whether_it_reaches_the_edge(self):
+        contact = ops.EdgeContact(1440)
+        for pixels, strongest in ((0, 0), (0, 0.04), (300, 0.1), (16, 0.6), (0, 0)):
+            contact.add(pixels, strongest)
+        self.assertEqual(contact.report(), {"visibleFrames": 2, "strongest": 0.6})
+
+    def test_what_nobody_would_miss_is_no_contact(self):
+        w, h = 2560, 1440
+        for wide, strength, frames in ((600, 9 / 255, 0), (7, 1, 0), (170, 21 / 255, 1), (70, 0.4, 1)):   # as recorded
+            gain, emission = np.ones((h, w, 3), np.float32), np.zeros((h, w, 3), np.float32)
+            emission[0, 500:500 + wide, 0] = strength
+            contact = ops.EdgeContact(h)
+            contact.add(*ops.EdgeContact.measure(gain, emission))
+            with self.subTest(wide=wide, strength=strength):
+                self.assertEqual(contact.report()["visibleFrames"], frames)
 
     def test_a_damaged_frame_is_refused(self):
         path, frame = self.frame(64, 48, 0.5)
@@ -173,6 +204,7 @@ class ExportTests(unittest.TestCase):
         whole, expected = self.export("whole", coverage=True)   # a coverage sequence still needs every pixel
         self.assertEqual(videos, expected)
         self.assertEqual(len(videos), 4)
+        self.assertEqual(set(fast["edge"]), {"visibleFrames", "strongest"})
         for report in (fast, whole):
             for key in ("coverageWritten", "integrity"):
                 report.pop(key)
