@@ -654,6 +654,12 @@ def main():
                         help="0.7.1: full integrity check of one generic export folder as JSON")
     action.add_argument("--still", type=Path, metavar="EXPORT_DIR",
                         help="0.8: one raw frame of --index as a transparent PNG into EXPORT_DIR/04-still")
+    action.add_argument("--find-loops", type=Path, metavar="EXPORT_DIR",
+                        help="where the effect of --index in EXPORT_DIR can be joined into a loop, as JSON")
+    action.add_argument("--loop", type=Path, metavar="EXPORT_DIR",
+                        help="make a loop of --loop-start to --loop-end as videos in a folder of its own in EXPORT_DIR")
+    cli.add_argument("--loop-start", type=int, default=0, help="with --loop, first frame of the loop on the time line of the videos")
+    cli.add_argument("--loop-end", type=int, default=0, help="with --loop, the frame after its last")
     cli.add_argument("--still-frame", type=int, default=0, help="0.8: with --still, zero-based raw frame")
     cli.add_argument("--still-backing", choices=("dark", "mid", "light"), default="dark",
                      help="0.8: with --still, the background brightness the PNG is fitted to")
@@ -726,6 +732,15 @@ def main():
             still_export.main_json(args)
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             cli.exit(1, f"未能导出静态图。{exc}\n")
+        return
+    if args.find_loops or args.loop:
+        import loop_export
+        progress = ProgressFile(args.progress)
+        atexit.register(progress.close)
+        try:
+            loop_export.main_json(args, formats, progress)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            cli.exit(1, ("没能查找循环点。" if args.find_loops else "未能做成循环。") + f"{exc}\n")
         return
     if args.scan_space:
         import space

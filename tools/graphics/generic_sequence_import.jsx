@@ -204,10 +204,38 @@
         }
     }
 
+    // A loop: the run-in once, then frames start .. end - 1 for as long as the layer is. One expression for
+    // both layers, read back at the join: a wrong one must not pass for a loop.
+    function shorter(seconds) { return Math.round(seconds * 100) / 100; }
+    function repeat(layers, target, fps) {
+        var from = cfg.loop.start, to = cfg.loop.end;
+        try {
+            for (var i = 0; i < layers.length; i++) {
+                layers[i].timeRemapEnabled = true;
+                var remap = layers[i].property("ADBE Time Remapping");
+                remap.expression = "var f = Math.max(0, Math.floor((time - startTime) * " + fps + " + 0.01)); " +
+                    "((f < " + to + " ? f : " + from + " + (f - " + to + ") % " + (to - from) + ") + 0.5) / " + fps + ";";
+                layers[i].outPoint = target.duration;
+                var ticks = [0, to - 1, to, to + (to - from)], wanted = [0, to - 1, from, from];
+                for (var k = 0; k < ticks.length; k++)
+                    if (Math.abs(remap.valueAtTime(ticks[k] / fps, false) - (wanted[k] + 0.5) / fps) > 0.1 / fps) throw Error("读回的时间不对");
+            }
+            target.workAreaStart = 0;
+            target.workAreaDuration = Math.min(target.duration, (from + 3 * (to - from)) / fps);
+            return "\n先放一遍起势（" + shorter(from / fps) + " 秒），之后每 " + shorter((to - from) / fps) + " 秒循环一次。\n" +
+                "multiply 和 add 两层往右拖多长都行。合成现在是 " + target.duration + " 秒，要更长时先在「合成设置」里改长。";
+        } catch (e) {
+            for (var j = 0; j < layers.length; j++) { try { layers[j].timeRemapEnabled = false; } catch (ignored) {} }
+            notes.push("没能设置循环，图层只会放一遍。" + e.message);
+            return "";
+        }
+    }
+
     // R8: the recorder may have put the effect's sounds next to the layers. A sound that cannot be
     // imported is told and leaves the picture as it is.
+    var sounds = (cfg.loop ? root.parent : root).fsName + "/04-audio/";   // a loop has a folder of its own inside the take's
     function soundList() {
-        var list = File(root.fsName + "/04-audio/音效.json");
+        var list = File(sounds + "音效.json");
         if (!list.exists) return [];
         var text = "";
         list.encoding = "UTF-8";
@@ -226,7 +254,7 @@
         for (var i = 0; i < list.length; i++) {
             var item = null;
             try {
-                var file = File(root.fsName + "/04-audio/" + list[i].file);
+                var file = File(sounds + list[i].file);
                 if (!file.exists) throw Error("找不到文件");
                 item = project.importFile(new ImportOptions(file));
                 if (!item.hasAudio) throw Error("里面没有声音");
@@ -247,14 +275,15 @@
         }
         if (early < -0.05) notes.push("有音效比画面早 " + (-early).toFixed(1) + " 秒开始，开头在合成里被截掉了。需要完整的声音时，请把全部图层一起往后移。");
         if (cut) notes.push("有音效比画面长，超出的部分在合成末尾被截掉了。需要完整的声音时，请把合成拉长。");
-        return added ? "\n已放入 " + added + " 个音效" + (off ? "，其中 " + off + " 个是备选，默认关闭，可点图层前的喇叭打开试听" : "") + "。" : "";
+        return added ? "\n已放入 " + added + " 个音效" + (cfg.loop ? "，只在开头放一遍" : "") + (off ? "，其中 " + off + " 个是备选，默认关闭，可点图层前的喇叭打开试听" : "") + "。" : "";
     }
 
     var formats = available();
     if (!formats.length) { alert("导出目录中没有可导入的素材。"); return; }
     var choice = choose(formats);
     if (!choice) return;
-    var chosen = choice.format, brightened = "", sounded = "";
+    var chosen = choice.format, brightened = "", sounded = "", looped = "";
+    var MAIN = cfg.loop ? "01 循环" : "01 实速预览";
 
     app.beginUndoGroup("导入通用特效");
     try {
@@ -279,11 +308,12 @@
             add.mainSource.conformFrameRate = screenFps;
             if (Math.abs(mult.duration * screenFps - cfg.previewFrames) > 0.5 || Math.abs(add.duration * screenFps - cfg.previewFrames) > 0.5)
                 throw Error("视频帧数与记录不符。");
-            realtime = comp(TAKE + "01 实速预览", previewDuration, screenFps);
+            realtime = comp(TAKE + MAIN, cfg.loop ? cfg.loop.seconds : previewDuration, screenFps);
             background(realtime);
             var m = realtime.layers.add(mult); m.name = "multiply（相乘）"; m.blendingMode = BlendingMode.MULTIPLY;
             var a = realtime.layers.add(add); a.name = "add（相加）"; a.blendingMode = BlendingMode.ADD;
             brightened = brighten(a, choice.gain);
+            if (cfg.loop) looped = repeat([m, a], realtime, screenFps);
         } else {
             var seqFps = cfg.sourceFps || screenFps, count = cfg.times.length;
             var mx = importFile(cfg.exr.multiply, count > 1), ax = importFile(cfg.exr.add, count > 1);
@@ -341,6 +371,6 @@
     } finally {
         app.endUndoGroup();
     }
-    alert("已导入「" + LABELS[chosen] + "」，打开了合成「" + TAKE + "01 实速预览」。把灰底换成你的画面即可。" + brightened + sounded +
+    alert("已导入「" + LABELS[chosen] + "」，打开了合成「" + TAKE + MAIN + "」。把灰底换成你的画面即可。" + looped + brightened + sounded +
         (notes.length ? "\n\n注意：\n" + notes.join("\n") : ""));
 })();
