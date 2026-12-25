@@ -412,7 +412,7 @@ public sealed partial class Plugin
             if (output.Mismatch.Length > 0) notes.Add($"灰底自检有 {output.Mismatch.Length} 帧不符，请仔细看");
             if (replays + retakes > 0) notes.Add($"有 {replays + retakes} 次播放没有显示，自动重放后录成");
             if (floor != null) notes.Add(floor);
-            if (cut) notes.Add("录到最长秒数时还在播放；如果它本来会结束，结尾可能没录到");
+            if (cut) notes.Add("录到最长秒数时还在播放：特效本来就会停在这个画面时可以不管，会自己消失的，结尾可能没录到");
             if (plugin.genericPlan?.Plan.LightNotice != null) notes.Add("它照在地面上的光没有录进来");
             if (GenericSequence.FramingNote(output.Folder, output.Preview) is { } framing) notes.Add(framing);
             if (output.VideoNote is { Length: > 0 } video) notes.Add(video.TrimEnd('。'));

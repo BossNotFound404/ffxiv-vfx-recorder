@@ -99,12 +99,14 @@ public sealed partial class Plugin
     {
         var repeats = GenericSequence.Repeats(reexportEntries);
         if (repeats.Length == 0) { WrappedPresetText(reexportScan != null ? "正在读取……" : "没有重复的录制。"); return; }
-        WrappedPresetText($"同一分组里录了不止一次的特效，共 {repeats.Length} 个。勾上的会删除，已默认只留最新的一条。最新的不一定最好，请先看预览图和拍摄信息，想留哪条就取消哪条的勾。");
+        WrappedPresetText($"同一分组里录了不止一次的特效，共 {repeats.Length} 个。名字相近但特效文件不同的，不算重复。勾上的会删除，已默认只留最新的一条。最新的不一定最好，请先看预览图和拍摄信息，想留哪条就取消哪条的勾。");
         foreach (var same in repeats)
         {
             ImGui.SetNextItemOpen(true, ImGuiCond.Appearing);
             int kept = same.Count(e => !removalTicks.Contains(e.Folder));
             if (!ImGui.CollapsingHeader($"{same[0].PresetName ?? same[0].Name}（{GroupLabel(GroupKey(same[0]))}）· 共 {same.Length} 条，留 {kept} 条###same{same[0].Group}{same[0].Effect}")) continue;
+            ImGui.TextDisabled("特效文件：" + Path.GetFileName(same[0].Effect));
+            if (ImGui.IsItemHovered()) Hint(same[0].Effect!);
             foreach (var entry in same) DrawLibraryRow(entry, formats, busy);
         }
     }

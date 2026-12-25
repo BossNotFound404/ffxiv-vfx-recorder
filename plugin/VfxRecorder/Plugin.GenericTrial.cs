@@ -321,7 +321,7 @@ public sealed partial class Plugin
             ImGui.Unindent();
         }
         bool preview = shortcutSettings.ExportPreview;
-        if (ImGui.Checkbox("生成预览图（最亮一帧的透明 PNG，多用几秒到十几秒）", ref preview))
+        if (ImGui.Checkbox("生成预览图（最亮一帧的透明 PNG，多用几秒）", ref preview))
         {
             shortcutSettings.ExportPreview = preview;
             changed = true;
